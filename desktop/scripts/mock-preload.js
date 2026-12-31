@@ -224,6 +224,8 @@ const live = {
     else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
     return { ok: true, full: true };
   },
+  talkSign: async (shows) => { fire('mock:sign', shows); return true; },
+  onTalkAct: on('talk:act'),
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };

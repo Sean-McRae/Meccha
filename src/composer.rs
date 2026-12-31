@@ -226,6 +226,7 @@ impl Composer {
                 }
                 dictate::note_follows(&before, &self.editor.text);
                 if ended.send {
+                    crate::voice_mode::spoke(&paste::expand(&self.editor.text));
                     self.press(&Key::Enter);
                 }
             }

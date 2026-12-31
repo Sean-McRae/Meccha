@@ -29,6 +29,9 @@ export function talkButton() {
   return h('button.icon-btn', { type: 'button', id: 'talk-start', 'aria-label': 'Talk with Meccha', dataset: { tip: 'Talk with Meccha: speak and listen, with everything it can do', tipSide: 'top', keys: 'mod+shift+j' }, onclick: begin }, icon('audio-lines'));
 }
 
+/** What the fox does. */
+const stance = (work) => (talk.state === 'thinking' && work ? 'work' : FOX[talk.state] || 'listen');
+
 const set = (el, text) => {
   if (el.textContent !== text) el.textContent = text;
 };
@@ -95,6 +98,44 @@ export function talkSign() {
   return el;
 }
 
+// ── The sign beside other programs (main/sign.js) ────────────────────────
+
+function installSign() {
+  let shown = false;
+  let last = '';
+  let loud = { levels: [], voice: 0 };
+  const tell = () => {
+    if (!talk.on) {
+      if (shown) window.meccha.talkSign({ on: false });
+      shown = false;
+      last = '';
+      return;
+    }
+    const work = doing();
+    const look = document.documentElement.dataset; // theme.js sets it
+    const { levels, voice } = loud;
+    const now = {
+      on: true, state: stance(work), title: STATES[talk.state] || 'Voice mode',
+      words: (talk.question && talk.question.say) || talk.live || (talk.speaks && talk.own) || work || talk.notice || talk.theirs,
+      muted: talk.state === 'muted', speaks: talk.speaks, dark: look.theme === 'dark', calm: look.motion === 'reduced',
+    };
+    const key = JSON.stringify(now);
+    if (key === last && !levels.length && !voice) return;
+    [shown, last, loud] = [true, key, { levels: [], voice: 0 }];
+    window.meccha.talkSign({ ...now, levels, voice });
+  };
+  for (const name of ['talk', 'message', 'theme', 'motion']) on(name, tell);
+  on('talk-levels', (now) => {
+    loud = now;
+    tell();
+  });
+  window.meccha.onTalkAct((word) => {
+    if (word !== 'show') return tellTalk(word);
+    if (!talksHere()) openChat(talk.chatId);
+    return showLarge(true);
+  });
+}
+
 // ── The view ─────────────────────────────────────────────────────────────
 
 function build() {
@@ -118,6 +159,7 @@ function build() {
 
 export function installTalk() {
   installTalkEvents();
+  installSign();
   const root = $('talk');
   Object.assign(root, { ariaLabel: 'Voice mode' });
   root.setAttribute('role', 'region');
@@ -177,7 +219,7 @@ export function installTalk() {
     if (!talksHere() || !talk.large) return leave();
     if (!ui) enter();
     const work = doing();
-    const now = talk.state === 'thinking' && work ? 'work' : FOX[talk.state] || 'listen';
+    const now = stance(work);
     if (now !== does) {
       does = now;
       fox.does(now);

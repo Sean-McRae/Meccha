@@ -16,7 +16,7 @@ loader-circle lock lock-open log-out maximize-2 message-square message-square-pl
 network notebook-pen octagon-x package palette panel-left panel-left-close panel-left-open panel-right panel-right-close paperclip pause pen-line pencil pin pin-off
 play plug plus power puzzle refresh-cw replace rocket rotate-ccw rotate-cw save scan-search scroll-text search send server settings settings-2 share-2 shield
 shield-alert shield-check shield-off shield-question-mark sliders-horizontal sparkles split square square-pen square-terminal star sun sun-moon table terminal test-tube-diagonal text-select
-trash-2 triangle-alert type undo-2 unplug upload user users volume-2 wand-sparkles waypoints webhook wifi-off wrap-text wrench x zap zoom-in zoom-out
+trash-2 triangle-alert type undo-2 unplug upload user users volume-2 volume-x wand-sparkles waypoints webhook wifi-off wrap-text wrench x zap zoom-in zoom-out
 `.trim().split(/\s+/);
 
 const dir = path.join(__dirname, '..', 'node_modules', 'lucide-static', 'icons');

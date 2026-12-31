@@ -123,6 +123,9 @@ async fn listen(id: &Option<String>, mut told: UnboundedReceiver<Told>) -> Value
                         // program sees what else stands in its box.
                         let sure = value["doubts"].as_array().is_some_and(Vec::is_empty) && value["text"] != "";
                         value["send"] = json!(settings.send && sure);
+                        if settings.send && sure {
+                            crate::voice_mode::spoke(value["text"].as_str().unwrap_or(""));
+                        }
                     }
                     return value;
                 }

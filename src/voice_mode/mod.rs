@@ -14,7 +14,6 @@ mod own;
 mod tests;
 
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -153,18 +152,22 @@ pub(crate) fn stop() {
     send(News::Do(Do::Stop));
 }
 
-/// The last messages that came by voice.
-static SPOKE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// The messages that came by voice in this session.
+static SPOKE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn spoke(words: &str) {
-    const KEPT: usize = 50;
-    let mut spoke = lock(&SPOKE);
-    spoke.push_back(words.trim().to_string());
-    let over = spoke.len().saturating_sub(KEPT);
-    spoke.drain(..over);
+/// The words alone: signs in front may be taken away on the way in.
+fn bare(words: &str) -> &str {
+    words.trim_matches(|c: char| !c.is_alphanumeric())
 }
 
-/// Whether the person's message with these words was spoken. A loudspeaker
+/// These words reach the agent as they were heard, without the person having
+/// read them.
+pub(crate) fn spoke(words: &str) {
+    lock(&SPOKE).push(bare(words).to_string());
+}
+
+/// Whether some of the person's message with these words was spoken: also
+/// where typed words stand beside them, and in doubt. A loudspeaker
 /// or somebody else in the room may have said it: not enough for what only
 /// they themselves may allow.
 #[allow(dead_code)] // For who opens a camera on their word.

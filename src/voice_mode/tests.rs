@@ -22,3 +22,12 @@ async fn a_remark_while_the_mode_is_off_is_not_said() {
     let said = remark(Remark { text: "He waves.".into(), about: "video".into(), answers: false, until: Instant::now() + Duration::from_secs(5), still });
     assert_eq!(said.await, Ok(false));
 }
+
+#[test]
+fn a_message_is_known_as_spoken_beside_typed_words_and_without_its_first_sign() {
+    assert!(!super::by_voice("open the webcam please"));
+    super::spoke("/Open the webcam.");
+    assert!(super::by_voice("Open the webcam."));
+    assert!(super::by_voice("typed before\n\nOpen the webcam.\n\ntyped after"));
+    assert!(!super::by_voice("something else"));
+}

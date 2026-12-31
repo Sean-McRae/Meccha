@@ -20,7 +20,7 @@ All notable changes to Meccha, newest first.
 - **Talk with Meccha and it talks back**, with the same session, model, tools, permissions, helpers and memory as in writing. In the app: Ctrl+Shift+J or the button with the sound lines, a calm view with the fox that listens, works and speaks. In the terminal: `/talk`. What was said and answered stands in the chat, and you can type at any moment, also in the middle of a turn.
 - **It speaks while the answer is still being written, and you can cut in.** It falls silent at once, knows how far you heard it, and goes on from what you said. A "mhm" does not stop it. "Stop" stops the work, "quiet" only the voice.
 - **Its questions are asked aloud and answered by voice.** What allows something is told aloud and answered on the screen; a "no" counts when it is said. With full autonomy nothing is asked.
-- **The microphone is open only while voice mode is on, and that is always to be seen**: in the app above the message box of every chat, in the terminal over the prompt. Speech becomes text on this computer; it speaks with the voices of your system.
+- **The microphone is open only while voice mode is on, and that is always to be seen**: in the app above the message box of every chat and, while another program is in front, on a small sign above it with Mute and End; in the terminal over the prompt. Speech becomes text on this computer; it speaks with the voices of your system.
 - Without a headset Meccha knows its own words by their text. When you speak at the same moment, a short word of yours can be lost.
 - `/talk` was another name of `/inbox` in the terminal. It is voice mode now; `/inbox` stays as it was.
 
