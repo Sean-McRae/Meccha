@@ -699,6 +699,16 @@ impl BrowserInstance {
         if let Some(stand) = stand.clone() {
             cdp.on_input(move || stand.acts());
         }
+        let tabs = Arc::downgrade(&registry);
+        cdp.tabs_by(move |session| {
+            let tabs = tabs.upgrade()?;
+            let mut target = tabs.by_session(session)?;
+            // A frame of another process hangs on the page it is in.
+            while !target.is_page() {
+                target = tabs.by_session(target.parent_session_id.as_deref()?)?;
+            }
+            Some(target.target_id)
+        });
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
             pid,
@@ -928,10 +938,11 @@ impl BrowserInstance {
         self.headless
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
-    /// The cursor drawn over the window; `None` without one to draw on, or
+    /// The cursor drawn over the window, that of the agent whose turn it is;
+    /// `None` without one to draw on, or
     /// when it is turned off.
-    pub fn cursor(&self) -> Option<&Arc<Cursor>> {
-        self.cursor.as_ref()
+    pub fn cursor(&self) -> Option<Arc<Cursor>> {
+        self.cursor.as_ref().map(Cursor::mine)
     }
     pub fn version(&self) -> &Value {
         &self.version

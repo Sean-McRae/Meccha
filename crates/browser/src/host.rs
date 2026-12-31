@@ -47,6 +47,17 @@ pub(crate) fn still_cursor() -> bool {
     CURSOR_TRAVELS.get().is_some_and(|travels| !travels())
 }
 
+static CALLED: OnceLock<fn(&str) -> String> = OnceLock::new();
+
+/// Ask `f` what the agent with a client id is called.
+pub fn agents_are_called(f: fn(&str) -> String) {
+    let _ = CALLED.set(f);
+}
+
+pub(crate) fn called(client: &str) -> String {
+    CALLED.get().map_or_else(|| client.to_string(), |f| f(client))
+}
+
 pub(crate) fn captured(har: &Value) {
     if let Some(f) = ON_CAPTURE.get() {
         f(har);

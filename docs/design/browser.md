@@ -225,6 +225,17 @@ Decisions worth keeping:
   begins and before each click, and what has the keyboard is asked right before
   each key that writes or presses. A part of the page from another site cannot
   be read, so a click there ends the order; keys do go there, unread.
+- **Several agents in one page.** Each has a player and a live picture of its
+  own, and a pointer in a layer and a color of its own. A page has one keyboard,
+  one mouse and one focus, and Chrome names no device with an event: it lets go
+  of a key when the first of two does, and takes any click for the end of a
+  drag. So `input/together.rs` writes down for each tab who holds what, and all
+  input goes by it. A key is up when its last holder lets go. While one holds
+  the button nobody else moves the mouse; while one writes nobody else presses.
+  Who is in the way is waited for half a second and then named. Whoever ends,
+  is stopped or leaves lets go of its own only. Two who write or hover at the
+  same time need a tab each. The overlay writes no text, so a pointer has no
+  name, and as an order must not see it, none is drawn while one runs.
 - It ends when the page goes elsewhere, a dialog opens, the agent acts in that
   tab in another way, the turn is broken off, or nobody looks at it for
   `seconds` (30). Looking, and a script, which needs neither keys nor mouse,

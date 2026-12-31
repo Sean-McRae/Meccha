@@ -35,6 +35,10 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
 - What does not wait for you (a game, a simulation, a live view): play with code is an order your hands follow at
   every new picture while you think. {"action": "play"} tells how to write one and how the running one does;
   stop: true ends it.
+- Several agents in one page (a game for two, a form side by side): switch {tab_id: "main"} takes a helper into
+  the tab of the agent of that name, so tell it whose. Each holds its own keys and gives its own play order. A page
+  has one mouse and one place for the keyboard: drags and typing take turns, and who has to wait is told for whom.
+  Two who write or hover at once need a tab each.
 - Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
   page to come to rest, and say when a request is still open.
 

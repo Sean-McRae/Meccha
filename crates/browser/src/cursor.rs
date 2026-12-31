@@ -3,6 +3,10 @@
 //! rings on a press, turns amber while it holds something, and shows a key
 //! going down beside it for typing and a wheel turning for scrolling.
 //!
+//! **Several agents** in one browser have a pointer each, of its own colour and
+//! in a layer of its own. The overlay writes no text, so who has which colour
+//! is said in the answers. What takes the pointer away takes all of them.
+//!
 //! **Where it is drawn.** By Chrome's inspector overlay (the CDP `Overlay`
 //! domain), the layer DevTools highlights elements on. That layer is painted
 //! over the page by the browser and is no part of the document: no element,
@@ -33,12 +37,14 @@
 use super::actions::common::{element_coordinates, CdpSession};
 use super::host::still_cursor;
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, Sent};
+use super::host::called;
 use super::input::frames::frame_box;
 use super::session::{BrowserEvent, TargetRegistry};
 use super::traits::ActionCtx;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -80,6 +86,10 @@ const LIGHT: Rgb = (0x5e, 0xea, 0xd4);
 const AMBER: Rgb = (0xfb, 0xbf, 0x24);
 const NIGHT: Rgb = (0x0b, 0x13, 0x2b);
 
+/// One for each agent, in the order they come.
+const COLOURS: [(&str, Rgb); 5] =
+    [("teal", LIGHT), ("violet", (0xa7, 0x8b, 0xfa)), ("pink", (0xf4, 0x72, 0xb6)), ("blue", (0x3b, 0x82, 0xf6)), ("green", (0x84, 0xcc, 0x16))];
+
 type Point = (f64, f64);
 type Rgb = (u8, u8, u8);
 
@@ -112,6 +122,9 @@ struct Look {
 
 #[derive(Default)]
 struct State {
+    colour: Rgb,
+    /// Its agent has left.
+    over: bool,
     /// The page session it belongs in.
     session: Option<String>,
     from: Point,
@@ -132,8 +145,9 @@ struct State {
     layers: HashMap<String, String>,
     /// Page sessions with a new document.
     fresh: HashSet<String>,
-    /// Pictures being taken or watched by the agent, fast batches running.
-    covered: usize,
+    /// Pictures being taken or watched by an agent, whichever it is.
+    covered: Arc<AtomicUsize>,
+    /// Fast batches running.
     quiet: usize,
     /// Calls of several steps running.
     brisk: usize,
@@ -160,7 +174,7 @@ impl State {
 
     /// Whether anything may be on screen now.
     fn hidden(&self) -> bool {
-        self.covered > 0 || self.quiet > 0
+        self.over || self.quiet > 0 || self.covered.load(Ordering::SeqCst) > 0
     }
 
     /// Drop what is over; whether something still moves.
@@ -189,7 +203,7 @@ impl State {
                 // fast, so that typing does not wait for pictures.
                 Cue::Typing => {
                     let down = if t < 0.3 { 3.0 } else { 0.0 };
-                    mark(kx, ky + down, 22.0, 20.0 - down, (NIGHT, seen * 9 / 10), (LIGHT, seen))
+                    mark(kx, ky + down, 22.0, 20.0 - down, (NIGHT, seen * 9 / 10), (self.colour, seen))
                 }
                 // A bar that runs the way the page does.
                 Cue::Scroll(dir) => {
@@ -209,7 +223,7 @@ impl State {
             dart[2 * i] = ((x + dx * size) * 2.0).round() as i64;
             dart[2 * i + 1] = ((y + dy * size) * 2.0).round() as i64;
         }
-        Look { dart, fill: if self.held { AMBER } else { LIGHT }, mark: beside }
+        Look { dart, fill: if self.held { AMBER } else { self.colour }, mark: beside }
     }
 }
 
@@ -217,12 +231,26 @@ fn rgba((r, g, b): Rgb, percent: i64) -> Value {
     json!({"r": r, "g": g, "b": b, "a": percent as f64 / 100.0})
 }
 
-/// The cursor of one browser.
+/// The cursor of one agent in a browser.
 pub struct Cursor {
     cdp: CdpClient,
     registry: Arc<TargetRegistry>,
     state: Mutex<State>,
     wake: Notify,
+    /// Whose it is. The first one waits for its agent.
+    who: OnceLock<String>,
+    /// Its place in [`COLOURS`].
+    colour: usize,
+    all: Arc<All>,
+}
+
+/// What the cursors of a browser have in common.
+struct All {
+    /// Each lives as long as the task that draws it.
+    cursors: Mutex<Vec<Weak<Cursor>>>,
+    covered: Arc<AtomicUsize>,
+    focus: broadcast::Receiver<BrowserEvent>,
+    #[allow(clippy::type_complexity)]
     watched: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -237,28 +265,38 @@ enum Why {
     Busy,
 }
 
-/// Keeps the cursor from being drawn until dropped.
+/// Keeps cursors from being drawn until dropped.
 pub struct Covered {
-    cursor: Arc<Cursor>,
+    cursors: Vec<Arc<Cursor>>,
     why: Why,
 }
 
 impl Drop for Covered {
     fn drop(&mut self) {
-        let mut st = self.cursor.state.lock().unwrap();
-        match self.why {
-            Why::Quiet => st.quiet -= 1,
-            Why::Busy => st.busy -= 1,
-            Why::Covered => {
-                st.covered -= 1;
-                st.back_at = Some(Instant::now() + BACK_AFTER);
+        // Those that came meanwhile are covered too.
+        if let (Why::Covered, Some(c)) = (self.why, self.cursors.first()) {
+            c.all.covered.fetch_sub(1, Ordering::SeqCst);
+            self.cursors = c.all.there();
+        }
+        for cursor in &self.cursors {
+            let mut st = cursor.state.lock().unwrap();
+            match self.why {
+                Why::Quiet => st.quiet -= 1,
+                Why::Busy => st.busy -= 1,
+                Why::Covered => st.back_at = Some(Instant::now() + BACK_AFTER),
             }
+            if self.why == Why::Busy && (st.busy > 0 || st.hidden() || !st.placed) {
+                continue;
+            }
+            drop(st);
+            cursor.wake.notify_one();
         }
-        if self.why == Why::Busy && (st.busy > 0 || st.hidden() || !st.placed) {
-            return;
-        }
-        drop(st);
-        self.cursor.wake.notify_one();
+    }
+}
+
+impl All {
+    fn there(&self) -> Vec<Arc<Cursor>> {
+        self.cursors.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -290,17 +328,60 @@ impl Cursor {
         if show == Show::Off || (headless && show != Show::Always) {
             return None;
         }
+        let all = All { cursors: Mutex::default(), covered: Arc::default(), focus, watched: OnceLock::new() };
+        let cursor = Self::draws(cdp, registry, Arc::new(all), OnceLock::new(), 0);
+        cdp.set_cursor(&cursor);
+        Some(cursor)
+    }
+
+    fn draws(cdp: &CdpClient, registry: &Arc<TargetRegistry>, all: Arc<All>, who: OnceLock<String>, colour: usize) -> Arc<Cursor> {
+        let state = State { colour: COLOURS[colour].1, covered: all.covered.clone(), ..State::default() };
         let cursor = Arc::new(Cursor {
             cdp: cdp.clone(),
             registry: registry.clone(),
-            state: Mutex::default(),
+            state: Mutex::new(state),
             wake: Notify::new(),
-            watched: OnceLock::new(),
+            who,
+            colour,
+            all,
         });
-        cdp.set_cursor(&cursor);
+        cursor.all.cursors.lock().unwrap().push(Arc::downgrade(&cursor));
         let pages = cdp.subscribe(EventFilter::methods(["Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired"]));
-        tokio::spawn(cursor.clone().draw(pages, focus));
-        Some(cursor)
+        tokio::spawn(cursor.clone().draw(pages, cursor.all.focus.resubscribe()));
+        cursor
+    }
+
+    /// The one of the agent whose turn it is.
+    pub(crate) fn mine(self: &Arc<Self>) -> Arc<Cursor> {
+        let who = self.cdp.together().whose_turn();
+        if who.is_empty() || self.who.get() == Some(&who) {
+            return self.clone();
+        }
+        let there: Vec<Arc<Cursor>> = self.all.there().into_iter().filter(|c| !c.state.lock().unwrap().over).collect();
+        // Its own, or the first one if that is nobody's yet.
+        if let Some(c) = there.iter().find(|c| c.who.get() == Some(&who)).or_else(|| there.iter().find(|c| c.who.set(who.clone()).is_ok())) {
+            return c.clone();
+        }
+        let used = |i: &usize| there.iter().filter(|c| c.colour == *i).count();
+        let colour = (0..COLOURS.len()).min_by_key(used).unwrap_or(0);
+        for c in &there {
+            let other = c.who.get().map_or("", String::as_str);
+            let (its, new) = (COLOURS[c.colour].0, COLOURS[colour].0);
+            self.cdp.together().say(other, format!("({} works in this browser too. In the window its pointer is {new}, yours is {its}.)", called(&who)));
+            self.cdp.together().say(&who, format!("(In the window your pointer is {new}, and the one of {} is {its}.)", called(other)));
+        }
+        Self::draws(&self.cdp, &self.registry, self.all.clone(), OnceLock::from(who), colour)
+    }
+
+    /// The agent `who` has left, and its pointer with it.
+    pub(crate) fn leaves(&self, who: &str) {
+        for c in self.all.there().iter().filter(|c| c.who.get().is_some_and(|w| w == who)) {
+            let mut st = c.state.lock().unwrap();
+            c.erase(&mut st);
+            st.over = true;
+            drop(st);
+            c.wake.notify_one();
+        }
     }
 
     /// Start towards a point of the page `sid`. How long to wait until the
@@ -327,12 +408,12 @@ impl Cursor {
         st.head_for(to, wait + lead, now);
         drop(st);
         self.wake.notify_one();
-        if self.watched.get().is_some_and(|before_them| !before_them()) { Duration::ZERO } else { wait }
+        if self.all.watched.get().is_some_and(|before_them| !before_them()) { Duration::ZERO } else { wait }
     }
 
     /// How to find out whether the person has the window before them.
     pub(crate) fn watched_by(&self, before_them: impl Fn() -> bool + Send + Sync + 'static) {
-        let _ = self.watched.set(Box::new(before_them));
+        let _ = self.all.watched.set(Box::new(before_them));
     }
 
     /// What a command about to be sent means for the cursor: input is
@@ -404,38 +485,44 @@ impl Cursor {
         }
         st.busy += 1;
         // Drawn when this has been answered.
-        Covered { cursor: self.clone(), why: Why::Busy }
+        Covered { cursors: vec![self.clone()], why: Why::Busy }
     }
 
     /// Off the screen while a batch runs as fast as it can; the cursor is
     /// then where the batch left it.
     pub(crate) fn quiet(self: &Arc<Self>) -> Covered {
-        let mut st = self.state.lock().unwrap();
-        st.quiet += 1;
-        // Nothing to paint again with every frame of the batch either.
-        self.erase(&mut st);
-        drop(st);
-        Covered { cursor: self.clone(), why: Why::Quiet }
+        let cursors = self.all.there();
+        for c in &cursors {
+            let mut st = c.state.lock().unwrap();
+            st.quiet += 1;
+            // Nothing to paint again with every frame of the batch either.
+            c.erase(&mut st);
+        }
+        Covered { cursors, why: Why::Quiet }
     }
 
     /// Off the screen while the agent looks at the tab, and whether it was
     /// on it, or may still be: behind a dialog nothing is taken away until
     /// the dialog is gone.
     pub(crate) async fn cover(self: &Arc<Self>) -> (Covered, bool) {
-        let gone = {
-            let mut st = self.state.lock().unwrap();
-            st.covered += 1;
-            self.erase(&mut st).or_else(|| self.cdp.begin("Overlay.hideHighlight", Value::Null, Some(st.leaving.as_ref()?)).ok())
-        };
-        let covered = Covered { cursor: self.clone(), why: Why::Covered };
-        let drawn = gone.is_some();
-        if let Some(gone) = gone {
+        self.all.covered.fetch_add(1, Ordering::SeqCst);
+        // One that has left may still be on its way off the screen.
+        let cursors = self.all.there();
+        let gone: Vec<(Arc<Cursor>, Sent)> = cursors.iter().filter_map(|c| Some((c.clone(), c.leave()?))).collect();
+        let covered = Covered { cursors: vec![self.clone()], why: Why::Covered };
+        let drawn = !gone.is_empty();
+        for (c, gone) in gone {
             // An error is an answer too: the session is gone, or its overlay.
             if !matches!(gone.answer("Overlay.hideHighlight", PATIENCE).await, Err(CdpError::Timeout { .. })) {
-                self.state.lock().unwrap().leaving = None;
+                c.state.lock().unwrap().leaving = None;
             }
         }
         (covered, drawn)
+    }
+
+    fn leave(&self) -> Option<Sent> {
+        let mut st = self.state.lock().unwrap();
+        self.erase(&mut st).or_else(|| self.cdp.begin("Overlay.hideHighlight", Value::Null, Some(st.leaving.as_ref()?)).ok())
     }
 
     /// Take away what is drawn. Under the lock, so that no picture of the
@@ -540,12 +627,25 @@ impl Cursor {
         }
     }
 
+    /// Its layers go with it.
+    async fn end(&self) {
+        let layers: Vec<String> = self.state.lock().unwrap().layers.drain().map(|(_, layer)| layer).collect();
+        for layer in layers {
+            if let Ok(sent) = self.cdp.begin("Target.detachFromTarget", json!({"sessionId": layer}), None) {
+                let _ = sent.answer("Target.detachFromTarget", PATIENCE).await;
+            }
+        }
+    }
+
     /// The task that draws: at most one picture on its way at a time, so a
     /// busy page gets fewer of them and never a queue.
     async fn draw(self: Arc<Self>, mut pages: EventStream, mut focus: broadcast::Receiver<BrowserEvent>) {
         let mut focus_open = true;
         loop {
             let t0 = Instant::now();
+            if self.state.lock().unwrap().over {
+                return self.end().await;
+            }
             while let Some(sid) = self.missing() {
                 if self.set_up(&sid).await.is_none() {
                     break;
@@ -576,7 +676,8 @@ impl Cursor {
                     None => return,
                 },
                 ev = focus.recv(), if focus_open => match ev {
-                    Ok(BrowserEvent::FocusChanged { target_id }) => {
+                    // The tab another agent goes to is not its own.
+                    Ok(BrowserEvent::FocusChanged { target_id }) if self.who.get().is_none_or(|w| *w == self.cdp.together().whose_turn()) => {
                         if let Some(sid) = self.registry.get(&target_id).and_then(|t| t.session_id) {
                             self.state.lock().unwrap().session = Some(sid);
                         }
@@ -692,10 +793,14 @@ window.report = () => JSON.stringify({seen,
 
     /// Pixels of the pointer's own colour, as a JPEG keeps it too.
     fn teal(data: &str) -> usize {
+        of_colour(data, LIGHT)
+    }
+
+    fn of_colour(data: &str, c: Rgb) -> usize {
         let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
         let near = |a: u8, b: u8| a.abs_diff(b) < 40;
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
-        img.pixels().filter(|p| near(p[0], LIGHT.0) && near(p[1], LIGHT.1) && near(p[2], LIGHT.2)).count()
+        img.pixels().filter(|p| near(p[0], c.0) && near(p[1], c.1) && near(p[2], c.2)).count()
     }
 
     /// The page filmed as a person sees it: a word for each frame that shows
@@ -833,6 +938,37 @@ window.report = () => JSON.stringify({seen,
         let other = d.state.instance().unwrap().focused_page().await.unwrap();
         assert_ne!(other.target_id(), page.target_id());
         assert!(appears(&other).await, "in the new tab");
+        stop::kill_session_bounded(&d.state, 10.0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_agent_has_a_pointer_of_its_own() {
+        let Some(chrome) = chrome() else { return };
+        let data = tempfile::tempdir().unwrap();
+        let (d, page) = open(config(&chrome, data.path()), Show::Always).await;
+        assert_eq!(post(&d, "/handoff", None, json!({"to": "b", "co": true})).await.0, 200);
+        act(&d, None, "mouse_move", json!({"x": 200, "y": 400})).await;
+        act(&d, Some("b"), "mouse_move", json!({"x": 700, "y": 200})).await;
+        let both = async |want: [bool; 2]| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let sent = page.cdp().begin("Page.captureScreenshot", json!({"format": "png"}), Some(page.session_id())).unwrap();
+                let r = sent.answer("Page.captureScreenshot", Duration::from_secs(20)).await.unwrap();
+                let seen = [COLOURS[0].1, COLOURS[1].1].map(|c| of_colour(r["data"].as_str().unwrap(), c));
+                if seen.map(|n| n > 50) == want {
+                    return;
+                }
+                assert!(Instant::now() < end, "{seen:?}, not {want:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        both([true, true]).await;
+        let r = page.send("Page.captureScreenshot", json!({"format": "png"})).await.unwrap();
+        assert_eq!([COLOURS[0].1, COLOURS[1].1].map(|c| of_colour(r["data"].as_str().unwrap(), c)), [0, 0], "a picture for an agent");
+        both([true, true]).await;
+        assert!(page.cdp().together().news("b").join(" ").contains("your pointer is violet"));
+        page.cdp().leaves("b");
+        both([true, false]).await;
         stop::kill_session_bounded(&d.state, 10.0).await;
     }
 

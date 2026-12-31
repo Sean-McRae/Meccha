@@ -4,6 +4,9 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Two agents in one page
+- **Two agents can play or work in one web page at the same time**, each with its own keys, its own order and its own pointer. What one holds down stays down whatever the other does, and who stops lets go of its own keys only. A page has one mouse and one place for the keyboard, so they drag and write in turns; who has to wait is told for whom.
+
 ### Voice
 - **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
 - **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.
@@ -182,7 +185,7 @@ All notable changes to Meccha, newest first.
 
 ### Known limits
 - **Games in the browser are still played badly.** On a very slow computer an order given in the middle of a round acts too late about one time in twelve.
-- **One order at a time.** When several agents want to play or work with keys at once, the newest order takes the hands. The one that has to give way is told now, but two cannot play side by side yet.
+- **One order at a time in a program's window.** When several agents want to play in one window of a desktop program, the newest order takes the hands. The one that has to give way is told now.
 - **"Remember by itself" and "Merge what is twice" are off.** They were shown with a stand-in for a model. With a real one, two rounds did not end in time, so leave them off for now.
 - **A brain opened by its exact name from another folder shows all of it**, codes and passwords included. What was learned in one folder is not offered in another yet.
 - **Stop in the very first moment of a reply**, about a twentieth of a second, can leave a message in the chat that the model never got. Send it again.

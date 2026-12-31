@@ -17,6 +17,7 @@
 //! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is the capture package's [`ScreenshotAction`](crate::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
 //! | [`state`] | `_meccha_mouse_pos`, `_meccha_held_mods` |
+//! | [`together`] | who holds what in a tab where several agents work |
 //! | [`num`] | Python int/float arithmetic for result text |
 
 pub mod keys;
@@ -24,6 +25,7 @@ pub mod windmouse;
 pub mod mouse;
 pub mod reach;
 pub mod touch;
+pub mod together;
 pub mod targeting;
 pub mod frames;
 pub mod focus;

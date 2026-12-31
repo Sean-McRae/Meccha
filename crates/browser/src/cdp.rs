@@ -37,6 +37,7 @@
 
 use super::cursor::Cursor;
 use super::input::press::Gates;
+use super::input::together::{Goes, Hand, Together, Up, PATIENCE};
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -218,6 +219,10 @@ struct Inner {
     acts: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Looks at what is pressed before it is.
     gates: Arc<Gates>,
+    /// Who holds what in a tab, and the tab a session belongs to.
+    together: Together,
+    #[allow(clippy::type_complexity)]
+    tab_of: OnceLock<Box<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     /// Milliseconds every answer comes later, for tests of a slow machine.
     late: AtomicU64,
 }
@@ -305,6 +310,12 @@ impl Inner {
         if event.method == "Target.detachedFromTarget" {
             if let Some(sid) = event.params.get("sessionId").and_then(Value::as_str) {
                 self.left(sid);
+            }
+        }
+        // A new document knows of no key that was pressed before it.
+        if event.method == "Page.frameNavigated" && event.params.pointer("/frame/parentId").is_none() {
+            if let Some(tab) = self.tab_of.get().zip(event.session_id.as_deref()).and_then(|(tab_of, sid)| tab_of(sid)) {
+                self.together.anew(&tab);
             }
         }
         let mut st = self.state.lock().unwrap();
@@ -407,6 +418,8 @@ impl CdpClient {
             cursor: OnceLock::new(),
             acts: OnceLock::new(),
             gates: Arc::default(),
+            together: Together::default(),
+            tab_of: OnceLock::new(),
             late: AtomicU64::new(0),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
@@ -446,6 +459,7 @@ impl CdpClient {
         timeout: Duration,
     ) -> Result<Value, CdpError> {
         if method.starts_with("Input.dispatch") {
+            self.once_free(method, &params, session_id).await?;
             self.inner.gates.before(self, method, &params, session_id).await.map_err(CdpError::Refused)?;
         }
         // A visible window's cursor follows the input and is not in pictures.
@@ -470,6 +484,7 @@ impl CdpClient {
             if !sent.is_empty() {
                 tokio::time::sleep(held).await;
             }
+            self.once_free(MOUSE, &event, sid).await?;
             self.inner.gates.before(self, MOUSE, &event, sid).await.map_err(CdpError::Refused)?;
             if let Some(c) = self.cursor() {
                 covered.push(c.before(MOUSE, &event, sid).await);
@@ -494,9 +509,83 @@ impl CdpClient {
         self.begin(method, params, session_id).map(drop)
     }
 
+    /// [`Self::hand`] from the hands of an agent's order, in this tab: they
+    /// work beside the calls of all. What they may not do now is an error that
+    /// says why.
+    pub fn hand_as(&self, hand: &Hand, tab: &str, method: &str, params: Value, session_id: &str) -> Result<(), CdpError> {
+        self.inner.together.passes(Some(hand), tab, session_id, method, params, |goes| self.goes(goes, method, Some(session_id))).map(drop)
+    }
+
+    /// Who holds what in the tabs of this browser.
+    pub fn together(&self) -> &Together {
+        &self.inner.together
+    }
+
+    /// How to find the tab a session belongs to, that of a frame as well.
+    pub(crate) fn tabs_by(&self, tab_of: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        let _ = self.inner.tab_of.set(Box::new(tab_of));
+    }
+
+    fn tab_of(&self, method: &str, session_id: Option<&str>) -> Option<String> {
+        self.inner.tab_of.get().filter(|_| method.starts_with("Input."))?(session_id?)
+    }
+
+    /// This agent lets go of what it holds, in every tab.
+    pub fn let_go(&self, who: &str) {
+        for Up { hand, tab, session, method, params } in self.inner.together.theirs(who) {
+            let _ = self.hand_as(&hand, &tab, method, params, &session);
+        }
+    }
+
+    /// This agent is done with the browser: nothing of it stays, not its
+    /// pointer either.
+    pub fn leaves(&self, who: &str) {
+        self.let_go(who);
+        if let Some(c) = self.inner.cursor.get().and_then(Weak::upgrade) {
+            c.leaves(who);
+        }
+        // What is still done to tidy up is nobody's.
+        if self.together().whose_turn() == who {
+            self.together().turn("");
+        }
+    }
+
+    /// Until nobody else is in the way of this input, for a moment.
+    async fn once_free(&self, method: &str, params: &Value, session_id: Option<&str>) -> Result<(), CdpError> {
+        let Some(tab) = self.tab_of(method, session_id) else { return Ok(()) };
+        let until = tokio::time::Instant::now() + PATIENCE;
+        while let Err(why) = self.inner.together.free(&tab, method, params) {
+            if tokio::time::Instant::now() >= until {
+                return Err(CdpError::Refused(why));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
     /// Write a command now; its answer is awaited apart. Commands reach a
     /// session in the order they were begun. The cursor is not told.
     pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {
+        match (self.tab_of(method, session_id), session_id) {
+            (Some(tab), Some(sid)) => self.inner.together.passes(None, &tab, sid, method, params, |goes| self.goes(goes, method, Some(sid))),
+            _ => self.write(method, params, session_id),
+        }
+    }
+
+    fn goes(&self, goes: Goes, method: &str, session_id: Option<&str>) -> Result<Sent, CdpError> {
+        match goes {
+            Goes::On(params) => self.write(method, params, session_id),
+            Goes::No(why) => Err(CdpError::Refused(why)),
+            // As if the page had answered.
+            Goes::Nowhere => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Ok(json!({})));
+                Ok(Sent { guard: PendingGuard { inner: self.inner.clone(), id: self.inner.next_id.fetch_add(1, Ordering::Relaxed) }, rx })
+            }
+        }
+    }
+
+    fn write(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {
         if let Some(acts) = self.inner.acts.get().filter(|_| method.starts_with("Input.")) {
             acts();
         }
@@ -535,7 +624,7 @@ impl CdpClient {
 
     /// The cursor drawn in this browser's window, if there is one.
     pub(crate) fn cursor(&self) -> Option<Arc<Cursor>> {
-        self.inner.cursor.get()?.upgrade()
+        Some(self.inner.cursor.get()?.upgrade()?.mine())
     }
 
     /// Called from here on before each input that is sent.

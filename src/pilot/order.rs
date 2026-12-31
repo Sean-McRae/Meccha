@@ -12,14 +12,18 @@
 //! - Never a control: what has the keyboard, and what lies under a click, is
 //!   asked of the page right before, and one that would be pressed or written
 //!   in ends the order.
+//! - Each agent has a player of its own, and several play in one page at
+//!   once. Who holds which key and the mouse there is written down for all of
+//!   them ([`meccha_browser::input::together`]).
 //! - It ends when the page goes elsewhere, when the agent does something else
 //!   there, when the turn is broken off, and when nobody looks at it.
 
 use super::film;
 use super::*;
-use crate::browser::cdp::{CdpClient, EventFilter};
+use crate::browser::cdp::{CdpClient, CdpError, EventFilter};
 use crate::browser::input::dialogs;
 use crate::browser::input::keys::{dom_key, key_event, vk_for};
+use crate::browser::input::together::{Hand, PATIENCE};
 use crate::browser::stream::frames::decode_frame;
 use crate::browser::stream::screencast::{cast_params, ConsumerGuard, SizeGate};
 use crate::tools::browser::client_id_for;
@@ -120,6 +124,8 @@ impl Cast {
 
 /// A tab as the desk of the hands.
 struct Tab {
+    /// The agent whose hands these are.
+    hand: Hand,
     inst: Arc<BrowserInstance>,
     target: String,
     cast: Arc<Cast>,
@@ -146,12 +152,20 @@ impl Tab {
     }
 
     fn modifiers(&self) -> i64 {
-        [("alt", 1), ("ctrl", 2), ("win", 4), ("shift", 8)].iter().filter(|(k, _)| self.keys.iter().any(|d| d.trim_start_matches("right") == *k)).map(|(_, bit)| bit).sum()
+        let own: i64 = [("alt", 1), ("ctrl", 2), ("win", 4), ("shift", 8)].iter().filter(|(k, _)| self.keys.iter().any(|d| d.trim_start_matches("right") == *k)).map(|(_, bit)| bit).sum();
+        own | self.cast.cdp.together().modifiers(&self.hand.who, &self.target)
     }
 
-    /// Everything goes out in this order and nobody waits for an answer.
+    /// Everything goes out in this order and nobody waits for an answer, only
+    /// for another agent's click to be over.
     fn send(&self, method: &str, params: Value) -> Done<()> {
-        self.cast.cdp.hand(method, params, Some(&self.cast.session)).map_err(|e| e.to_string())
+        let until = Instant::now() + PATIENCE;
+        loop {
+            match self.cast.cdp.hand_as(&self.hand, &self.target, method, params.clone(), &self.cast.session) {
+                Err(CdpError::Refused(_)) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                r => return r.map_err(|e| e.to_string()),
+            }
+        }
     }
 
     /// Whether a key that presses, or any that writes, may go out: not to a
@@ -358,9 +372,25 @@ impl Drop for Player {
     }
 }
 
-/// The one of this browser: there is one keyboard for all of its tabs.
+/// Those of this browser: each agent has one, in the tab of its last order.
 #[derive(Default)]
-struct Players(Mutex<Option<Arc<Player>>>);
+struct Players(Mutex<HashMap<String, Arc<Player>>>);
+
+impl Players {
+    fn of(&self, who: &str) -> Option<Arc<Player>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).get(who).cloned()
+    }
+}
+
+/// This agent is done with the browser: its order ends with its player.
+pub(crate) async fn forget(state: &DaemonState, who: &str) {
+    let gone = state.ext::<Players>().0.lock().unwrap_or_else(|p| p.into_inner()).remove(who);
+    if let Some(player) = gone {
+        let session = session_of(who);
+        // While it still has its session with the page.
+        player.does(move |h| h.let_go(&session, "you are done")).await;
+    }
+}
 
 /// Those of every browser, to be told that a session is over.
 static ALL: Mutex<Vec<Weak<Sender<Job>>>> = Mutex::new(Vec::new());
@@ -371,6 +401,7 @@ pub fn let_go(session: &str) {
         let session = session.to_string();
         jobs.upgrade().is_some_and(|j| j.send(Box::new(move |h| h.let_go(&session, "the person stopped you"))).is_ok())
     });
+    crate::tools::browser::let_go(session);
 }
 
 /// How long a picture drawn at this time of the browser's clock was on its way.
@@ -475,7 +506,7 @@ impl Player {
     async fn of(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str) -> Result<Arc<Player>, String> {
         let players = state.ext::<Players>();
         let (pid, target) = (inst.pid(), page.target_id().to_string());
-        let there = players.0.lock().unwrap().clone().filter(|p| p.pid == pid && p.target == target && !p.cast.live.now().over);
+        let there = players.of(who).filter(|p| p.pid == pid && p.target == target && !p.cast.live.now().over);
         if let Some(there) = there {
             return Ok(there);
         }
@@ -483,16 +514,17 @@ impl Player {
         let (cdp, live) = (inst.cdp().clone(), Arc::new(Live::default()));
         tokio::spawn(follow(cdp.clone(), session.clone(), page.session_id().to_string(), Arc::downgrade(&live)));
         let cast = Arc::new(Cast { state: Arc::downgrade(state), cdp, session, rt: Handle::current(), live, on: Mutex::default() });
-        let tab = Tab { inst: inst.clone(), target: target.clone(), cast: cast.clone(), seen: (0, None), drawn: None, keys: Vec::new(), button: None, at: (0, 0) };
+        let tab = Tab { hand: Hand { who: who.to_string(), order: true }, inst: inst.clone(), target: target.clone(), cast: cast.clone(), seen: (0, None), drawn: None, keys: Vec::new(), button: None, at: (0, 0) };
         let (jobs, work) = channel::<Job>();
         let at = cast.clone();
         std::thread::Builder::new().name("play".into()).spawn(move || at_work(tab, at, work)).map_err(|e| e.to_string())?;
         let new = Arc::new(Player { pid, target, jobs: Arc::new(jobs), cast });
         ALL.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&new.jobs));
-        let before = players.0.lock().unwrap().replace(new.clone());
+        let before = players.0.lock().unwrap_or_else(|p| p.into_inner()).insert(who.to_string(), new.clone());
+        // One in another tab ends here, and tells so.
         if let Some(before) = before {
             let session = session_of(who);
-            before.does(move |h| h.gives_way(&session)).await;
+            before.does(move |h| h.let_go(&session, "you gave an order in another tab")).await;
         }
         Ok(new)
     }
@@ -513,7 +545,7 @@ fn session_of(who: &str) -> String {
 /// the tab in front ends. What only looks lets it go on, and so does a script,
 /// which needs neither the keys nor the mouse.
 pub(super) async fn other(state: &DaemonState, inst: &Arc<BrowserInstance>, who: &str) {
-    let player = state.ext::<Players>().0.lock().unwrap().clone();
+    let player = state.ext::<Players>().of(who);
     if let Some(p) = player.filter(|p| Some(&p.target) == inst.focused_target().as_ref()) {
         let session = session_of(who);
         p.does(move |h| h.let_go(&session, "you went on to something else")).await;
@@ -522,7 +554,7 @@ pub(super) async fn other(state: &DaemonState, inst: &Arc<BrowserInstance>, who:
 
 /// That an order of this agent's has ended, told once with whatever comes next.
 pub(super) async fn ended(state: &DaemonState, who: &str) -> Option<String> {
-    let player = state.ext::<Players>().0.lock().unwrap().clone()?;
+    let player = state.ext::<Players>().of(who)?;
     let session = session_of(who);
     let said = player.does(move |h| h.ended(&session)).await.flatten();
     if said.is_some() {
