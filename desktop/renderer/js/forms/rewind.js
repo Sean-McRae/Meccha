@@ -1,9 +1,8 @@
 // Going back: every message of this chat with its time and the files that
-// changed after it, and the changes themselves to look at first. The files are
-// put back by Meccha, which asks what should go back: this list only says
-// where to.
-import { currentChat, state } from '../state.js';
-import { on } from '../bus.js';
+// changed after it, and the changes themselves to look at first. What the
+// window knows stands at once; which points there are to go back to, and what
+// can go back to each, Meccha says.
+import { currentChat } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { openDialog } from '../ui/dialog.js';
@@ -11,6 +10,9 @@ import { toast } from '../ui/toast.js';
 import * as engine from '../chat/engine.js';
 import { activityOf, count } from '../activity.js';
 import { diffView } from '../chat/diff.js';
+import { segmented } from '../settings/kit.js';
+import { markdownView } from '../chat/markdown.js';
+import { actionsOf } from './facts.js';
 import { runQuietly } from './run.js';
 
 const flat = (v) => String(v || '').replace(/\s+/g, ' ').trim();
@@ -25,50 +27,96 @@ export function pointsOf(messages, cwd = '') {
   return out.reverse();
 }
 
-/** The one of Meccha's own list that is this message: its label begins with the time and its words, cut short. */
-export function optionFor(point, points, options) {
-  const words = (label) => flat(label).replace(/^\d{1,2}:\d{2}(\s?[ap]m)?\s*·\s*/i, '').replace(/…$/, '').trim();
-  const fits = (options || []).filter((o) => words(o.label) && point.text.startsWith(words(o.label)));
-  if (fits.length < 2) return fits[0] || null;
-  // The same words said more than once: the first of the list is the latest.
-  return fits[points.filter((p) => p.text === point.text).indexOf(point)] || null;
+const SCOPES = { all: 'Conversation and files', conversation: 'Only the conversation', code: 'Only the files' };
+
+/**
+ * Meccha's own list with what the window knows of each: { id, text, at, files,
+ * names, scopes }. Both begin with the latest, so the same words said twice
+ * find the right one.
+ */
+export function withIds(points, listed) {
+  const left = [...points];
+  return (listed || []).map((p) => {
+    const text = flat(p.prompt);
+    const at = left.findIndex((mine) => mine.text === text);
+    const mine = at < 0 ? null : left.splice(0, at + 1).pop();
+    const scopes = actionsOf(p).map((a) => a.line.split(' ').pop()).filter((s) => SCOPES[s]);
+    return { id: String(p.id), text, at: (mine && mine.at) || Date.parse(p.time) || 0, files: mine ? mine.files : [], names: (p.files || []).map((f) => flat(f.name || f.path)), scopes };
+  });
 }
 
 export function openRewind() {
   const chat = currentChat();
-  const points = chat ? pointsOf(chat.messages, chat.workspace) : [];
+  const known = chat ? pointsOf(chat.messages, chat.workspace) : [];
+  let points = known;
+  let list = [];
   let chosen = null;
+  let scope = 'all';
+
+  const lines = (res) => res.markdown.split('\n').map((l) => l.replace(/^[#>\s-]+/, '').replace(/[*`\\]/g, '').trim()).find(Boolean) || '';
+  const told = (res, good) => toast(lines(res) || (res.ok ? good : 'This did not work.'), { tone: res.ok ? undefined : 'error' });
 
   const row = (point) => {
     const add = point.files.reduce((n, f) => n + f.add, 0);
     const del = point.files.reduce((n, f) => n + f.del, 0);
+    const many = Math.max(point.files.length, (point.names || []).length);
     const time = point.at ? new Date(point.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
-    const pick = h('button.point', { type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', onclick: () => choose(el) }, h('span.ask-tick', icon('check', 12, 3)), h('span.point-time.tnum', time), h('span.point-text', { dir: 'auto' }, point.text), h('span.point-files.tnum', point.files.length ? count(point.files.length, 'file') : 'No files', add ? h('span.add', ` +${add}`) : null, del ? h('span.del', ` −${del}`) : null));
+    const pick = h('button.point', { type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', onclick: () => choose(el) }, h('span.ask-tick', icon('check', 12, 3)), h('span.point-time.tnum', time), h('span.point-text', { dir: 'auto' }, point.text), h('span.point-files.tnum', many ? count(many, 'file') : 'No files', add ? h('span.add', ` +${add}`) : null, del ? h('span.del', ` −${del}`) : null));
     const diff = h('div.point-diff', { hidden: true });
-    const look = point.files.length
-      ? h('button.btn.sm.quiet', { type: 'button', 'aria-expanded': 'false', 'aria-label': `What changed after: ${point.text}`, onclick: () => {
+    const look = many
+      ? h('button.btn.sm.quiet', { type: 'button', 'aria-expanded': 'false', 'aria-label': `What changed after: ${point.text}`, onclick: async () => {
           const open = diff.hidden;
-          if (open && !diff.childElementCount) for (const f of point.files) diff.append(h('p.point-file', f.dir ? `${f.dir}/${f.name}` : f.name), ...f.changes.flatMap((c) => c.parts.map((p) => diffView(p.old, p.new, { path: f.path, line: p.line }))));
           diff.hidden = !open;
           look.setAttribute('aria-expanded', String(open));
+          if (!open || diff.childElementCount) return;
+          if (point.files.length) return void diff.append(...point.files.flatMap((f) => [h('p.point-file', f.dir ? `${f.dir}/${f.name}` : f.name), ...f.changes.flatMap((c) => c.parts.map((p) => diffView(p.old, p.new, { path: f.path, line: p.line })))]));
+          diff.append(h('p.place-none', { role: 'status' }, 'Reading'));
+          const res = await runQuietly(`/rewind ${point.id} diff`, { chat });
+          const view = markdownView();
+          view.update(res.markdown || 'This could not be read.', false);
+          diff.replaceChildren(view.el);
         } }, 'See it')
       : null;
     const el = h('div.point-item', h('div.point-row', pick, look), diff);
-    el.point = point;
-    el.pick = pick;
-    return el;
+    return Object.assign(el, { point, pick });
   };
-  const list = points.map(row);
-  const choose = (el) => {
+
+  const group = h('div.points', { role: 'radiogroup', 'aria-label': 'Points to go back to' });
+  const what = h('div.point-scope', { hidden: true });
+  const note = h('p.place-none', { role: 'status' });
+
+  function choose(el, focus = true) {
     chosen = el.point;
     for (const other of list) {
       other.pick.setAttribute('aria-checked', String(other === el));
       other.pick.tabIndex = other === el ? 0 : -1;
     }
-    el.pick.focus();
-    back.disabled = false;
-  };
-  const group = h('div.points', { role: 'radiogroup', 'aria-label': 'Points to go back to' }, list);
+    if (focus) el.pick.focus();
+    drawScope();
+  }
+
+  function drawScope() {
+    const can = (chosen && chosen.scopes) || [];
+    back.disabled = !can.length;
+    what.hidden = can.length < 2;
+    if (!can.includes(scope)) scope = can.includes('all') ? 'all' : can[0] || 'all';
+    if (!what.hidden) what.replaceChildren(h('span', 'What goes back'), segmented({ label: 'What goes back', value: scope, options: Object.entries(SCOPES).filter(([value]) => can.includes(value)).map(([value, label]) => ({ value, label })), onchange: (value) => (scope = value) }));
+  }
+
+  function draw() {
+    const was = chosen && list.findIndex((el) => el.point === chosen);
+    const held = group.contains(document.activeElement);
+    list = points.map(row);
+    group.replaceChildren(...list);
+    if (!list.length) return;
+    list[0].pick.tabIndex = 0;
+    if (was != null && list[was] && list[was].point.text === chosen.text) choose(list[was], held);
+    else {
+      chosen = null;
+      if (held) list[0].pick.focus();
+    }
+  }
+
   group.addEventListener('keydown', (ev) => {
     const at = list.findIndex((el) => el.pick === document.activeElement);
     const by = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
@@ -76,42 +124,34 @@ export function openRewind() {
     ev.preventDefault();
     if (list[at + by]) choose(list[at + by]);
   });
-  if (list.length) list[0].pick.tabIndex = 0;
 
   const dialog = openDialog({
     title: 'Go back to an earlier point',
     className: 'rewind',
-    body: points.length ? [h('p', 'Choose the message to go back to before. You are then asked what goes back: the conversation, the files, or both.'), group] : h('p', 'Nothing was said in this chat yet, so there is nothing to go back to.'),
-    actions: points.length ? [{ label: 'Take back only the last change', run: () => undo() }, { label: 'Close' }, { label: 'Go back', kind: 'primary', run: () => go() }] : [{ label: 'Close', autofocus: true }],
+    body: known.length ? [h('p', 'Meccha goes back to before the message you choose.'), group, note, what] : h('p', 'Nothing was said in this chat yet, so there is nothing to go back to.'),
+    actions: known.length ? [{ label: 'Take back only the last change', run: () => void runQuietly('/undo', { chat }).then((res) => told(res, 'Taken back')) }, { label: 'Close' }, { label: 'Go back', kind: 'primary', run: () => go() }] : [{ label: 'Close', autofocus: true }],
   });
+  if (!known.length) return;
   const buttons = dialog.querySelectorAll('.dialog-foot .btn');
   const back = buttons[buttons.length - 1];
-  if (points.length) back.disabled = true;
-  if (list.length) list[0].pick.focus();
+  back.disabled = true;
+  draw();
+  list[0].pick.focus();
 
-  async function undo() {
-    const res = await runQuietly('/undo', { chat });
-    toast(res.markdown.split('\n')[0].replace(/[*`\\#]/g, '').trim() || (res.ok ? 'Taken back' : 'This did not work.'), { tone: res.ok ? undefined : 'error' });
-  }
+  if (engine.isRunning(chat.id)) note.textContent = 'Meccha is at work. You can go back when it has finished.';
+  runQuietly('/rewind', { chat }).then((res) => {
+    if (!dialog.isConnected) return;
+    const data = res.data.find((d) => Array.isArray(d.points));
+    note.textContent = data ? '' : lines(res) || 'The points could not be read.';
+    if (!data) return;
+    points = withIds(known, data.points);
+    draw();
+    drawScope();
+  });
 
-  /** Meccha lists its points and asks; the one chosen here is given at once, what goes back stays to be asked. */
   function go() {
-    if (!chosen) return false;
-    const point = chosen;
-    const seen = new Set((chat.asks || []).map((a) => a.id));
-    const off = on('ask', (chatId) => {
-      if (chatId !== chat.id) return;
-      const ask = (state.chats[chatId].asks || []).find((a) => a.kind === 'question' && !seen.has(a.id));
-      if (!ask) return;
-      off();
-      const option = optionFor(point, points, ((ask.questions || [])[0] || {}).options);
-      if (option) engine.answer(chatId, ask.id, { answers: [{ labels: [option.label] }] });
-    });
-    runQuietly('/rewind', { chat }).then((res) => {
-      off();
-      const words = res.markdown.split('\n')[0].replace(/[*`\\#]/g, '').trim();
-      if (words) toast(words, { tone: res.ok ? undefined : 'error' });
-    });
+    if (!chosen || !chosen.id) return false;
+    runQuietly(`/rewind ${chosen.id} ${scope}`, { chat }).then((res) => told(res, 'Gone back'));
     return true;
   }
 }

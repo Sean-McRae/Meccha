@@ -108,7 +108,7 @@ test('what is done with a button really has one', async () => {
   const { FORMS } = await forms;
   const { PAGES } = await import('../renderer/js/forms/pages.js');
   const lines = Object.values(PAGES).flatMap((p) => p.tabs).flatMap((t) => [t.line, ...(t.buttons || []).map((b) => b.line), ...(t.more || []).map((m) => m.line), t.fields && t.fields.line({ thread: 'x', text: 'x', id: 'x', name: 'x', ref: 'x', keep: 'x' })]).filter(Boolean);
-  const rows = new Set(['mission approve', 'mission always', 'mission deny', 'inbox approve', 'inbox deny', 'inbox press', 'undo force', 'tasks stop', 'mission overrule']); // the program gives each row its own
+  const rows = new Set(['mission approve', 'mission always', 'mission deny', 'inbox approve', 'inbox deny', 'inbox reply', 'inbox post', 'inbox press', 'undo force', 'tasks stop', 'mission overrule']); // the program gives each row its own
   const missing = Object.entries(FORMS).filter(([name, f]) => f.at && !rows.has(name) && !lines.some((l) => l.slice(1).startsWith(name))).map(([name]) => name);
   assert.deepEqual(missing, []);
 });

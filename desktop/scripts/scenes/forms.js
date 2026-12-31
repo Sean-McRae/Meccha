@@ -36,12 +36,14 @@ const COMMANDS = {
     { id: 'D1', question: 'Which day counts for a row without a time zone?', decision: 'The day in the place of the hotel', why: 'It is what the guest booked', actions: [act('Overrule: The day in UTC', '/mission overrule D1 The day in UTC'), act('Overrule: Leave such rows out', '/mission overrule D1 Leave such rows out')] },
   ] } },
   '/mission config': { markdown: '- **Commands in this project:** wait for you while you are away\n- **Questions:** wait 20 minutes for you, then two advisers decide\n- **Time:** none set\n- **Hidden checks:** 1' },
-  '/mission status': { markdown: '- **Working for:** 1 h 42 min\n- **Tokens:** 1.2 million\n- **Last proof:** 13 of 13 date tests pass in New York and London' },
+  '/mission status': { markdown: '## Mission', data: { kind: 'mission', goal: MISSION.goal, status: 'active', phase: 'working', criteria: [{ text: 'Plain dates are read as local time', status: 'met', evidence: '13 of 13 date tests pass in New York and London' }, { text: 'Tests pass in three time zones', status: 'open', evidence: '' }], questions: [], decisions: [], held: [], actions: [act('Pause', '/mission pause')] } },
   '/inbox history': { markdown: '- **t12** · dates-scout asked which day counts\n- **t9** · You: leave the logo as it is' },
-  '/inbox': { data: { kind: 'inbox', needs_you: [
-    { id: 't12', question: 'Which of the two date formats does the March file use?', reason: 'dates-scout asks, and works on something else until then', at: at(11), actions: [act('Day first', '/inbox press m14 Day first'), act('Month first', '/inbox press m14 Month first')] },
-  ] } },
-  '/catchup': { data: { kind: 'catchup', changed: [{ label: 'Done', text: 'Plain dates are read as local time, with 13 tests' }, { label: 'Decided', text: 'A row without a time zone counts in the place of the hotel' }, { label: 'Found', text: '581 old rows are a day early' }], timeline: [] } },
+  '/inbox who': { markdown: '## On Talk', data: { kind: 'talk', people: [{ name: 'dates-scout', state: 'working', description: 'Finds where dates are read', scope: 'src', ask: '/inbox post @dates-scout ' }, { name: 'reviewer', state: 'waiting', description: 'Looks for mistakes in what was changed', scope: '', ask: '/inbox post @reviewer ' }] } },
+  '/inbox post @reviewer Look at the export too': { markdown: '✓ Sent to @reviewer' },
+  '/inbox': { markdown: '## Inbox', data: { kind: 'inbox', items: [
+    { id: 'q:m1:Q3', kind: 'question', action: 'Answer: which date format does the March file use?', detail: 'Which of the two date formats does the March file use?', about: 'dates-scout works on something else until then', since: at(11), actions: [act('Day first', '/inbox settle q:m1:Q3 Day first'), act('Month first', '/inbox settle q:m1:Q3 Month first')], answer: '/inbox settle q:m1:Q3 ' },
+  ], missions: [] } },
+  '/catchup': { markdown: '- **Done:** plain dates are read as local time, with 13 tests\n- **Decided:** a row without a time zone counts in the place of the hotel\n- **Found:** 581 old rows are a day early', data: { kind: 'catchup', changed: [{ label: 'Done', text: 'Plain dates are read as local time, with 13 tests' }, { label: 'Decided', text: 'A row without a time zone counts in the place of the hotel' }, { label: 'Found', text: '581 old rows are a day early' }], timeline: [] } },
   '/digest': { markdown: 'No other mission has run since you last looked.' },
   '/subagents': { data: { kind: 'subagents', subagents: [] } },
   '/org status': { markdown: 'This mission has no team. A big one can have a lead, specialists and a board.' },
@@ -52,7 +54,8 @@ const COMMANDS = {
     { path: 'tests/dates-zones.test.ts', state: 'added', added: 33, removed: 0, actions: [act('Show', '/diff tests/dates-zones.test.ts')] },
   ] } },
   '/context': { markdown: '| | Tokens | Share |\n|---|---:|---:|\n| The chat | 81,000 | 41 % |\n| Files it read | 32,000 | 16 % |\n| Tools and rules | 11,000 | 5 % |' },
-  '/rewind': { ms: 200, markdown: '✓ Rewound to before “Write the tests too” · 1 file', ask: { kind: 'question', title: 'Rewind to before…', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: '14:32 · The import puts bookings on the wrong day for people in t…', description: '2 files' }] }] } },
+  '/rewind p1a2b code': { markdown: '✓ Rewound to before “The import puts bookings…” · 2 files' },
+  '/rewind': { ms: 200, markdown: '## Rewind', data: { kind: 'rewind', points: [{ id: 'p1a2b', prompt: fixedDates[0].text, time: at(70), changes: 2, files: [{ path: 'src/dates.ts', name: 'src/dates.ts' }, { path: 'tests/dates-zones.test.ts', name: 'tests/dates-zones.test.ts' }], actions: [act('Conversation and files', '/rewind p1a2b all'), act('Files only', '/rewind p1a2b code'), act('Show what changed', '/rewind p1a2b diff'), act('Conversation only', '/rewind p1a2b conversation')] }] } },
 };
 const rows = (s) => s.waitFor('!!document.querySelector("dialog.place .entry, dialog.place .place-read .md")', 4000);
 
@@ -83,7 +86,18 @@ module.exports = [
     await s.wait(300);
     await s.shot('away');
   }, { live: LIVE, commands: COMMANDS }),
-  ...each('form-team', async (s) => { await open(s, 'team.show'); await s.js('[...document.querySelectorAll(".place-foot .btn")].find((b) => b.textContent === "Write to one").click()'); await s.wait(100); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-team', async (s) => {
+    await open(s, 'team.show');
+    await s.shot();
+    await s.js('[...document.querySelectorAll(".place-foot .btn")].find((b) => b.textContent === "Write to one").click()');
+    await rows(s);
+    await s.js('document.querySelectorAll(".entry-do .btn")[1].click()');
+    await must(s, 'document.activeElement.matches(".entry-type .field")', 'What is written should go to the one it stands beside');
+    await s.type('Look at the export too');
+    await s.shot('write');
+    await s.js('document.querySelector(".entry-type .btn").click()');
+    await s.waitFor('document.querySelectorAll(".entry-note")[1].textContent.includes("Sent to @reviewer") && !document.querySelector(".entry-type")', 4000);
+  }, { live: LIVE, commands: COMMANDS }),
   ...each('form-changes', async (s) => { await open(s, 'changes.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
   ...each('form-context', async (s) => { await open(s, 'context.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
   ...each('form-start', async (s) => {
@@ -97,10 +111,12 @@ module.exports = [
     await s.js('document.querySelector(".point-row > .btn").click()');
     await s.js('document.querySelector(".point").click()');
     await s.wait(200);
+    await must(s, '!document.querySelector(".point-scope").hidden && document.querySelectorAll(".point-scope button").length === 3', 'It should be chosen here what goes back');
     await s.shot('look');
+    await s.js('document.querySelectorAll(".point-scope button")[2].click()');
     await s.js('[...document.querySelectorAll("dialog.rewind .dialog-foot .btn")].pop().click()');
-    await s.waitFor('!!document.querySelector(".toast")', 5000);
-    await must(s, 'document.querySelector(".ask").classList.contains("hidden")', 'The point chosen should answer the first question by itself');
+    await s.wait(1500);
+    await must(s, '(document.querySelector(".toast") || {}).textContent?.includes("2 files")', `It should say what went back: ${await s.js('document.querySelector("#toasts, .toasts")?.textContent + document.querySelector("dialog[open]")?.textContent')}`);
   }, { commands: COMMANDS }),
   {
     name: 'form-reply',
