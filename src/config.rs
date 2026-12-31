@@ -538,7 +538,24 @@ pub use meccha_browser::host::{config_dir, home_dir};
 /// The home folder, a folder that holds it, or a whole disk: no project.
 /// Every program of the person writes in there at any time.
 pub fn is_home_or_above(folder: &Path) -> bool {
-    folder.parent().is_none() || home_dir().starts_with(folder)
+    #[cfg(test)]
+    if HOMES.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|home| home.starts_with(folder)) {
+        return true;
+    }
+    // By its real name too: it may be spelled in other letters, or be a link.
+    let real = |path: &Path| meccha_sys::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = home_dir();
+    folder.parent().is_none() || home.starts_with(folder) || real(&home).starts_with(real(folder))
+}
+
+#[cfg(test)]
+static HOMES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// In tests, `folder` is somebody's home folder from now on.
+#[cfg(test)]
+pub(crate) fn stands_for_home(folder: &Path) {
+    let real = meccha_sys::path::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    HOMES.lock().unwrap_or_else(|p| p.into_inner()).extend([folder.to_path_buf(), real]);
 }
 
 pub fn config_file() -> PathBuf {

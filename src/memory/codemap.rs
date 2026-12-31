@@ -174,8 +174,18 @@ fn mtime_secs(meta: &std::fs::Metadata) -> u64 {
 
 /// Tags of every source file under `cwd` (respecting .gitignore),
 /// re-reading only files whose size or mtime changed. Writes the cache
-/// back only when something changed and Meccha keeps notes on `cwd`.
+/// back only when something changed and Meccha keeps notes on `cwd`. This is
+/// for what Meccha adds by itself (see [`crate::around`]).
 pub fn scan(cwd: &Path) -> BTreeMap<String, FileTags> {
+    scanned(cwd, false)
+}
+
+/// The same for the agent's own question, wherever it works.
+pub fn scan_asked(cwd: &Path) -> BTreeMap<String, FileTags> {
+    scanned(cwd, true)
+}
+
+fn scanned(cwd: &Path, asked: bool) -> BTreeMap<String, FileTags> {
     let mut guard = MEMO.lock().unwrap();
     let memo = guard.get_or_insert_with(HashMap::new);
     let cache = memo.entry(cwd.to_path_buf()).or_insert_with(|| {
@@ -183,8 +193,12 @@ pub fn scan(cwd: &Path) -> BTreeMap<String, FileTags> {
     });
     let mut seen: HashSet<String> = HashSet::new();
     let mut changed = false;
-    let walker = ignore::WalkBuilder::new(cwd).hidden(true).git_ignore(true).git_global(false).parents(true).build();
-    for entry in walker.flatten().take(MAX_FILES * 4) {
+    let mut walk = ignore::WalkBuilder::new(cwd);
+    walk.hidden(true).git_ignore(true).git_global(false).parents(true);
+    if !asked {
+        crate::around::keep_to_work(cwd, &mut walk);
+    }
+    for entry in walk.build().flatten().take(MAX_FILES * 4) {
         if seen.len() >= MAX_FILES {
             break;
         }
@@ -449,7 +463,7 @@ pub fn tool_def() -> crate::provider::ToolDef {
 
 pub fn codemap_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) -> crate::tools::ToolOutcome {
     let tokens = input.get("tokens").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_TOKENS).clamp(128, 8192);
-    let mut files = scan(&ctx.cwd);
+    let mut files = scan_asked(&ctx.cwd);
     let unread = ctx.permissions.unread();
     files.retain(|rel, _| !unread.leaves_out(&ctx.cwd.join(rel)));
     let mut focus = Focus::default();

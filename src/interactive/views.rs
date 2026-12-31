@@ -426,7 +426,7 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
         print_resumed(agent, color);
         return fox;
     }
-    let files = collect_project_files(&agent.runtime.cwd, 300);
+    let files = if crate::config::is_home_or_above(&agent.runtime.cwd) { Vec::new() } else { collect_project_files(&agent.runtime.cwd, 300) };
     let segments: &[&str] = match workspace_kind(&agent.runtime.cwd, &files) {
         Workspace::Home if out_width() >= 88 => {
             &["You're in your home directory", "start Meccha in a project folder for best results"]

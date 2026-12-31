@@ -4,6 +4,7 @@ pub mod agent_control;
 pub mod alerts;
 pub mod app;
 pub mod approvals;
+pub mod around;
 pub mod attention;
 pub mod catchup;
 /// The browser is its own crate, so editing the rest does not rebuild it.

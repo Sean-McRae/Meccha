@@ -278,6 +278,8 @@ pub(crate) fn is_suggestable_file(path: &str) -> bool {
 /// `.gitignore`, skips hidden, cache, and binary files.
 pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
     let mut out = Vec::new();
+    // In a home folder there is no end to it: what is found in a moment.
+    let until = crate::config::is_home_or_above(cwd).then(|| std::time::Instant::now() + crate::around::LONGEST);
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(true)
         .git_ignore(true)
@@ -288,6 +290,9 @@ pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
         })
         .build();
     for entry in walker.flatten() {
+        if until.is_some_and(|until| std::time::Instant::now() > until) {
+            break;
+        }
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }

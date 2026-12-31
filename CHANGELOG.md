@@ -2,6 +2,16 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Speed
+- **In your home folder a command starts at once.** Before a command Meccha copies what it may change, so that you can undo it. In a home folder that meant thousands of files that had nothing to do with it. Now it keeps what the command names, and says that the rest is not covered. Nothing Meccha looks up by itself goes through your home folder any more.
+- **No folder holds a command up for longer than about a second**, however large it is or slow the disk. What could not be copied in time is named when you undo.
+
+### Security
+- **Keys, passwords and browser profiles are never copied for undoing.** If a command deletes one, Meccha tells you that it cannot bring it back.
+- **Undoing a command in your home folder no longer touches what other programs changed meanwhile.**
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop
