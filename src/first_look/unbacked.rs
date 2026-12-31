@@ -490,6 +490,10 @@ impl Seen {
         ]);
         for (start, end, said) in each(version, text, |_, end| !no_version.is_match(&text[end..])) {
             let number = said.rsplit(' ').next().unwrap_or(said).trim_start_matches('v');
+            // `On 03.05.2026` is a day.
+            if re!(r"^\d\d?\.\d\d?\.\d{4}$").is_match(number) {
+                continue;
+            }
             // A name in small letters may be any word: only in a quick answer.
             if self.words.contains(number) || (!quick && said.starts_with(char::is_lowercase)) || self.reckons(sentence(text, start, end)) {
                 continue;
