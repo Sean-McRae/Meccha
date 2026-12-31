@@ -250,10 +250,14 @@ module.exports = [
     },
   }),
   scene('keyboard', fixedDates.slice(0, 2), {
-    async run({ js, key, shot, wait }) {
-      await js(`document.querySelector('.work-line').focus()`);
+    async run({ js, key, shot, wait, win }) {
+      // A window nobody sees has no focus: tell the page that it does.
+      win.webContents.debugger.attach();
+      await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await js(`document.querySelectorAll('.work-line')[1].focus()`);
       await key('Tab');
-      await wait(100);
+      await key('Tab');
+      await wait(200);
       await shot('focus');
     },
   }),
@@ -266,10 +270,20 @@ module.exports = [
       ],
     }),
   ], { chat: { title: 'Publish the package' } }),
+  scene('denied-allow', [
+    user('Tag it and send it.'),
+    reply([tool('Bash', { command: 'git tag v2.4.0' }, 'Permission denied', { status: 'denied' }), text('Both steps need your yes.')], {
+      denials: [
+        { tool: 'Bash', input: { command: 'git tag v2.4.0' }, reason: 'Bash requires approval', summary: 'git tag v2.4.0', toolUseId: 'a' },
+        { tool: 'Bash', input: { command: `cd ${ATLAS.replace(/\\/g, '/')} && git push origin v2.4.0\ngit push origin main` }, reason: 'Bash requires approval', summary: 'git push origin v2.4.0', toolUseId: 'b' },
+        { tool: 'mcp__issues__create_issue', input: { title: 'Release 2.4.0', labels: ['release'] }, reason: 'mcp__issues__create_issue requires approval', summary: 'Release 2.4.0', toolUseId: 'c' },
+      ],
+    }),
+  ]),
   scene('denied-one', [user('Publish it.'), reply([tool('Bash', { command: 'npm publish' }, 'Permission denied', { status: 'denied' }), text('Publishing needs your yes.')], { denials: [{ tool: 'Bash', input: { command: 'npm publish' }, reason: '', summary: 'npm publish', toolUseId: 'a' }] })], { chat: { untrusted: true }, size: '720x520' }),
   scene('failed', [
     user('Why is the nightly import so slow?'),
-    reply([], { error: true, meta: null, failure: { title: 'The model server is not answering. Check that it is running, then try again.', detail: 'connect ECONNREFUSED models.example.com:443\nTried 5 times in 42 seconds.', action: 'settings.open' } }),
+    reply([], { error: true, meta: null, failure: { title: 'The model server is not answering', detail: 'Nothing answers at https://models.example.com. Check that the server is running, then try again.', raw: 'connect ECONNREFUSED models.example.com:443\nTried 5 times in 42 seconds.', action: 'settings.open' } }),
   ], {
     async run({ js, shot, wait }) {
       await shot();

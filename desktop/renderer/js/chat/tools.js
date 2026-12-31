@@ -209,11 +209,14 @@ export function summarize(blocks, root = '') {
     out.added += added;
     out.removed += removed;
   }
-  if (!tools.length) return out;
+  if (!tools.length) {
+    const took = blocks.reduce((sum, b) => sum + (b.endedAt && b.startedAt ? b.endedAt - b.startedAt : 0), 0);
+    return took >= 1000 ? { ...out, lead: `Thought for ${formatDuration(took)}` } : out;
+  }
   if (tools.length === 1) {
     const step = describeStep(tools[0], root);
     const tried = !succeeded(tools[0]);
-    return { ...out, icon: step.icon, lead: tried ? triedWords(step, tools[0].status) : step.done, target: step.path ? fileName(step.path) : step.target, mono: step.mono };
+    return { ...out, icon: step.icon, lead: tried ? triedWords(step, tools[0].status) : step.done, target: step.path ? fileName(step.path) : step.target, mono: step.mono, where: step.where || '' };
   }
   const groups = new Map();
   const happened = tools.filter((b) => b.status !== 'denied');
@@ -501,7 +504,7 @@ export function stepDetail(block, root) {
   }
   if ((step.kind === 'search' || step.kind === 'find') && !bad) {
     const { files, note } = searchHits(block.result, step.kind === 'find' ? 'files_with_matches' : input.output_mode);
-    if (input.path || input.glob) add(h('div.step-note', `In ${[input.path && relPath(input.path, root), input.glob].filter(Boolean).join(', ')}`));
+    if (input.glob && step.kind === 'search') add(h('div.step-note', `Only in files like ${input.glob}`));
     if (files.length) {
       const max = files.some((f) => f.hits.length) ? 8 : 12;
       const row = (f) => h('li', h('div.hit-file', fileLink(f.path, root), f.count ? h('span.dir', plural(f.count, 'match', 'matches')) : null), f.hits.slice(0, 5).map((x) => h('div.hit', h('span.no', String(x.line)), h('code', cut(x.text, 300)))), f.hits.length > 5 ? h('div.hit', h('span.no'), h('span.dir', `${f.hits.length - 5} more`)) : null);
@@ -531,7 +534,7 @@ export function stepDetail(block, root) {
     add(h('div.step-file.selectable', link(url, title || url)));
     if (title) add(h('div.step-note.selectable', url));
     if (input.prompt) add(h('div.step-note.selectable', `Looking for: ${flat(input.prompt)}`));
-    add(textBox(String(block.result || '').replace(/^(URL|Content-Type|Title): .*\n/gm, '').trim() || (block.status === 'running' ? 'Loading' : 'Empty page'), { max: 10, cls: 'wrap' }));
+    add(textBox(String(block.result || '').replace(/^(URL|Content-Type|Title): .*\n/gm, '').trim() || (block.status === 'running' ? 'Loading' : 'Empty page'), { max: 10, cls: 'wrap prose' }));
     return el;
   }
   const items = step.kind === 'plan' && !bad ? planItems(block) : null;
@@ -743,8 +746,8 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     drawBody();
   });
 
-  const wordsEl = ({ lead, target, mono }) => {
-    words.replaceChildren(h('span.lead', lead), target ? h('span.target', { class: mono ? 'mono' : '', dir: mono ? 'ltr' : 'auto' }, cut(target, 200)) : '');
+  const wordsEl = ({ lead, target, mono, where }) => {
+    words.replaceChildren(h('span.lead', lead), target ? h('span.target', { class: mono ? 'mono' : '', dir: mono ? 'ltr' : 'auto' }, cut(target, 200)) : '', where ? h('span.where', `in ${where}`) : '');
   };
 
   const drawLine = () => {
@@ -775,7 +778,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
       if (next === lineKey) return;
       lineKey = next;
       wordsEl(sum);
-      time.textContent = took >= 1000 && (blocks[0].type === 'thinking' || /^(command|agent)$/.test(kindOf(blocks[0]))) ? formatDuration(took) : '';
+      time.textContent = took >= 1000 && /^(command|agent)$/.test(kindOf(blocks[0])) ? formatDuration(took) : '';
       const alone = blocks.filter((b) => b.type === 'tool').length === 1;
       const flag = (count, tone, one, many) => (count ? h('span.flag', { class: tone }, alone ? one : `${count} ${many}`) : '');
       flags.replaceChildren(changeCount(sum) || '', flag(sum.failed, 'error', 'failed', 'failed'), flag(sum.denied, 'denied', 'not allowed', 'not allowed'), flag(sum.stopped, 'stopped', 'stopped', 'stopped'));

@@ -252,6 +252,11 @@
   font-size: var(--fs-ui);
 }
 
+/* In the column of the marks beside the work */
+.reply-stopped > svg {
+  margin-inline: 2px;
+}
+
 .reply-stopped .btn {
   margin-left: 2px;
 }
@@ -268,6 +273,12 @@
 .reply-failure .failure-title {
   line-height: 26px;
   font-weight: 500;
+}
+
+.failure-detail {
+  margin-bottom: 2px;
+  color: var(--text-2);
+  line-height: 1.5;
 }
 
 .failure-actions {
@@ -387,6 +398,18 @@
   margin-left: 5px;
 }
 
+.refused-call {
+  max-height: 220px;
+  margin: 4px 0;
+  padding: 7px 10px;
+  overflow: auto;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  font: var(--code-size) / 1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .refused-why {
   color: var(--text-3);
   font-size: var(--fs-small);
@@ -415,7 +438,8 @@
 
 .trust-bar {
   flex: none;
-  width: min(var(--reading), 100% - 2 * var(--s6));
+  /* As wide as the column beside its scrollbar */
+  width: min(var(--reading), 100% - 2 * var(--s6) - 24px);
   margin: var(--s1) auto var(--s2);
 }
 

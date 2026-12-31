@@ -30,8 +30,11 @@ export function safeTarget(raw) {
   const url = String(raw || '').trim();
   if (/^https?:\/\/[^\s]+$/i.test(url) || /^mailto:[^\s@]+@[^\s@]+$/i.test(url)) return { link: url };
   let path = url;
-  if (/^file:\/\//i.test(url)) path = url.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/([a-z]:)/i, '$1');
-  else if (/^[a-z][a-z0-9+.-]+:/i.test(url)) return null; // javascript:, data:, vbscript:, ...
+  if (/^file:\/\//i.test(url)) {
+    path = url.replace(/^file:\/\/(?:localhost)?/i, '');
+    if (!path.startsWith('/')) return null; // on another machine
+    path = path.replace(/^\/([a-z]:)/i, '$1');
+  } else if (/^[a-z][a-z0-9+.-]+:/i.test(url)) return null; // javascript:, data:, vbscript:, ...
   path = path.replace(/[?#].*$/, '').replace(/:\d+(?::\d+)?$/, '');
   try {
     path = decodeURIComponent(path);
@@ -258,6 +261,23 @@ export function inline(source, live = false) {
   return joined(pair(items, live));
 }
 
+/** 'rtl' when the first letter reads that way. A list or a quote needs it said:
+    dir="auto" does not look into parts that have a direction of their own. */
+const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
+function direction(nodes) {
+  for (const node of nodes) {
+    if (typeof node === 'string') {
+      const letter = /\p{L}/u.exec(node);
+      if (letter) return RTL.test(letter[0]) ? 'rtl' : 'ltr';
+    } else if (node.c && node.t !== 'code') {
+      const found = direction(node.c);
+      if (found) return found;
+    }
+  }
+  return '';
+}
+const rtl = (nodes) => (direction(nodes) === 'rtl' ? { dir: 'rtl' } : {});
+
 // ── Blocks ───────────────────────────────────────────────────────────────
 
 const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`]*)$/;
@@ -340,6 +360,10 @@ function list(lines, start, live) {
   let loose = false;
   let i = start;
   while (i < lines.length) {
+    if (live && i === lines.length - 1 && UNDECIDED.test(lines[i])) {
+      i += 1;
+      break;
+    }
     const m = ITEM.exec(expand(lines[i]));
     if (!m || m[1].length > base + 1 || /\d/.test(m[2]) !== ordered || RULE.test(lines[i])) break;
     const offset = m[1].length + m[2].length + (m[3] && m[3].length <= 4 ? m[3].length : 1);
@@ -379,7 +403,7 @@ function list(lines, start, live) {
     const done = task[1] !== ' ';
     return n('li', { class: done ? 'task done' : 'task', dir: 'auto' }, [n('span', { class: 'task-box', role: 'img', 'aria-label': done ? 'Done' : 'To do' }, []), n('div', { class: 'task-text' }, inner)]);
   });
-  const attrs = { dir: 'auto' };
+  const attrs = rtl(nodes);
   if (loose) attrs.class = 'loose';
   if (items.length && items.every((x) => x.task)) attrs.class = `${attrs.class ? 'loose ' : ''}tasks`;
   const from = ordered ? parseInt(first[2], 10) : 1;
@@ -447,7 +471,7 @@ function blocks(lines, live = false) {
       const alert = /^\[!([A-Z]+)\]\s*$/.exec(own[0]);
       const label = alert && ALERTS[alert[1]];
       const inner = blocks(label ? own.slice(1) : own, live && i >= lines.length);
-      push(n('blockquote', { dir: 'auto' }, label ? [n('p', { class: 'alert-label' }, [label]), ...inner] : inner), at);
+      push(n('blockquote', rtl(inner), label ? [n('p', { class: 'alert-label' }, [label]), ...inner] : inner), at);
       continue;
     }
     if (ITEM.test(line) && depthOf(line) < 4) {

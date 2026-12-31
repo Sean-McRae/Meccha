@@ -336,6 +336,7 @@ function tryAgain(msg, chat) {
 }
 
 function failureEl(failure, msg, chat, last) {
+  // title and detail are for the person, raw is what the CLI or the server said.
   // failure.action: an action's id, or { id, label, arg }.
   const wanted = typeof failure.action === 'string' ? { id: failure.action } : failure.action;
   const known = wanted && getAction(wanted.id || wanted.action);
@@ -343,7 +344,7 @@ function failureEl(failure, msg, chat, last) {
     'div.notice.danger.reply-failure',
     { role: 'alert' },
     icon('circle-alert', 16),
-    h('div.grow', h('div.failure-title', failure.title || 'The reply failed'), failure.detail ? disclosure('Details', () => h('pre.reply-notes.selectable', failure.detail)) : null),
+    h('div.grow', h('div.failure-title', failure.title || 'The reply failed'), failure.detail ? h('div.failure-detail.selectable', failure.detail) : null, failure.raw && failure.raw !== failure.detail ? disclosure('Details', () => h('pre.reply-notes.selectable', failure.raw)) : null),
     last
       ? h(
           'div.failure-actions',
@@ -356,10 +357,20 @@ function failureEl(failure, msg, chat, last) {
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start an agent:', skill: 'Use the skill' };
 
+/** All of what a yes would let through, uncut: nobody can agree to what they do not see. */
+function wholeCall({ tool, input }) {
+  if (!input || typeof input !== 'object') return '';
+  if (typeof input.command === 'string') return input.command;
+  return /^mcp__/.test(tool) ? JSON.stringify(input, null, 2) : '';
+}
+
 function denialsEl(denials, chat) {
   const row = (d) => {
     const step = describeStep({ type: 'tool', name: d.tool, input: d.input, summary: d.summary, status: 'denied', result: '' }, chat.workspace);
-    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), step.target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, step.target) : null), d.reason ? h('div.refused-why', d.reason) : null));
+    const whole = wholeCall(d);
+    const short = whole && whole.length <= 80 && !/[\r\n]/.test(whole);
+    const target = step.kind === 'command' ? (short ? whole : '') : step.target;
+    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason ? h('div.refused-why', d.reason) : null));
   };
   const actions = h('div.refusal-actions');
   const hint = h('p.refusal-hint');
@@ -386,9 +397,13 @@ function denialsEl(denials, chat) {
     const all = allowed.length === denials.length;
     hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. The rest needs other permissions.`;
     actions.replaceChildren(
-      button('Allow and continue', (ev) => {
-        ev.currentTarget.disabled = true;
-        engine.allowAndContinue(chat.id, allowed);
+      button('Allow and continue', async (ev) => {
+        const yes = ev.currentTarget;
+        yes.disabled = true;
+        const res = await engine.allowAndContinue(chat.id, allowed);
+        if (!res || !res.error) return;
+        yes.disabled = false;
+        toast(res.error, { tone: 'error' });
       }),
       ...others('quiet')
     );
@@ -505,7 +520,7 @@ function follow(dt) {
   if (left < 1) return false;
   if (!smooth() || left > scroller.clientHeight * 1.5) toEnd();
   else {
-    scroller.scrollTop += Math.max(1, left * (1 - Math.exp(-dt / 70)));
+    scroller.scrollTop += Math.max(1, left * (1 - Math.exp(-dt / 50)));
     lastTop = scroller.scrollTop;
   }
   return distance() >= 1;
