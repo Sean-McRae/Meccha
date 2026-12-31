@@ -244,15 +244,22 @@ function start(place, model, options, stdin = 'ignore') {
     env.TERM = 'xterm-256color';
   }
   if (place.trace) [program, line] = ['strace', ['-f', '-qq', '-y', '-e', 'trace=getdents64', '-o', place.trace, program, ...line]];
-  const child = spawn(program, line, { cwd: place.folder, env, stdio: [stdin, 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(program, line, { cwd: place.folder, env, stdio: [stdin, 'pipe', 'pipe'], windowsHide: true, detached: !!place.trace });
   let out = '', err = '';
   const heard = new Set();
   child.stdout.on('data', (d) => { out += d; heard.forEach((f) => f()); });
   child.stderr.on('data', (d) => (err += d));
   const over = new Promise((r) => child.on('exit', (code) => r(code)));
-  const kill = setTimeout(() => child.kill(), 60_000);
+  // What watches a program does not end with one signal, nor end it.
+  const end = () => {
+    try {
+      if (place.trace) process.kill(-child.pid, 'SIGKILL');
+      else child.kill();
+    } catch { /* it ended by itself */ }
+  };
+  const kill = setTimeout(end, 60_000);
   over.then(() => clearTimeout(kill));
-  return { child, began, over, said: () => ({ out, err }), until: (test) => new Promise((r) => { const f = () => { if (test(out)) { heard.delete(f); r(); } }; heard.add(f); f(); over.then(r); }) };
+  return { child, began, over, end, said: () => ({ out, err }), until: (test) => new Promise((r) => { const f = () => { if (test(out)) { heard.delete(f); r(); } }; heard.add(f); f(); over.then(r); }) };
 }
 
 const readMarks = (place) => {
@@ -683,7 +690,12 @@ const parts = {
         run.child.stdin.write('\r');
         for (let i = 0; i < 100 && model.ended.length < 2; i++) await wait(100);
         await wait(1500);
-        run.child.kill();
+        run.child.stdin.write('/exit');
+        await wait(500);
+        run.child.stdin.write('\r');
+        await Promise.race([run.over, wait(3000)]);
+        run.end();
+        await run.over;
       } else {
         await run.until((said) => said.includes('"type":"ready"'));
         out.ready = now() - run.began;
