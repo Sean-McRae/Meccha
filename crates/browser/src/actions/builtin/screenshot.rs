@@ -2,7 +2,7 @@
 //! place (same registry slot) with its own frame-store version.
 
 use super::{bu_action, spec};
-use crate::actions::common::{focused_session, BuError, BuResult};
+use crate::actions::common::{BuError, BuResult};
 use crate::actions::fs::{with_fs, FileSystem};
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::traits::{ActionCtx, ActionResult, ParamKind, ParamSpec};
@@ -27,8 +27,8 @@ bu_action!(Screenshot, "screenshot", DESCRIPTION, PARAMS, false, screenshot);
 
 /// browser-use: BrowserSession.take_screenshot(full_page=False)
 pub async fn take_screenshot(ctx: &ActionCtx) -> BuResult<Vec<u8>> {
-    let (_, s) = focused_session(ctx).await?;
-    let r = s
+    let r = ctx
+        .page
         .send("Page.captureScreenshot", json!({"format": "png", "captureBeyondViewport": false}))
         .await?;
     let data = r

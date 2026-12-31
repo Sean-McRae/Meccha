@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/desk", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/desk", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -38,6 +38,7 @@ embeddings = []
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
 meccha-desk = { path = "crates/desk" }
+meccha-ears = { path = "crates/ears" }
 meccha-instrument = { path = "crates/instrument" }
 meccha-office = { path = "crates/office" }
 meccha-paint = { path = "crates/paint" }
@@ -118,6 +119,9 @@ opt-level = 2
 [profile.dev.package.meccha-desk]
 opt-level = 2
 
+[profile.dev.package.meccha-ears]
+opt-level = 2
+
 [profile.dev.package.meccha-paint]
 opt-level = 2
 
@@ -138,6 +142,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.meccha-things]
+opt-level = 2
+
+[profile.dev.package.meccha-voice]
 opt-level = 2
 
 [profile.dev.package.meccha-watch]

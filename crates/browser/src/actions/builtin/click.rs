@@ -58,6 +58,9 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
 /// browser-use: Tools._detect_new_tab_opened
 async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -> String {
     sleep(0.05).await;
+    if let Some(beside) = &ctx.instance.beside {
+        let _ = tokio::time::timeout(Duration::from_secs(5), beside.opening.lock()).await;
+    }
     let new_tab = page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id));
     if let Some(t) = new_tab {
         let id4 = tab_id(&t.target_id);
@@ -596,13 +599,15 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
-                sleep(0.05).await;
-                let mut post = s.call_value(oid, CHECKED_JS, &[]).await?;
-                if &post == pre {
-                    s.send("Runtime.callFunctionOn", json!({"functionDeclaration": CLICK_JS, "objectId": oid}))
-                        .await?;
+                // One that takes a moment is waited for, never clicked again:
+                // that would set it back.
+                let mut post = Value::Null;
+                for _ in 0..6 {
                     sleep(0.05).await;
                     post = s.call_value(oid, CHECKED_JS, &[]).await?;
+                    if &post != pre {
+                        break;
+                    }
                 }
                 Ok(post)
             }
@@ -621,21 +626,9 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         Ok(Some(m))
     }
     .await;
-    let result = match result {
-        Ok(m) => Ok(m),
-        Err(e) => {
-            let fallback = async {
-                js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await?;
-                sleep(0.1).await;
-                Ok::<(), BuError>(())
-            }
-            .await;
-            match fallback {
-                Ok(()) => Ok(None),
-                Err(_) => Err(BuError::exception(format!("Failed to click element: {}", e.message()))),
-            }
-        }
-    };
+    // The press may have gone through before the error came: a second click
+    // by another way is the agent's to decide.
+    let result = result.map_err(|e| BuError::exception(format!("Failed to click element: {}", e.message())));
     // finally: refocus the agent target and release a paused debugger.
     if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), ctx.instance.focused_page()).await {
         let _ = page

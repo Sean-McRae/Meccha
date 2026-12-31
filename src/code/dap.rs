@@ -683,16 +683,23 @@ async fn frame_id(session: &Session, input: &Value) -> Result<i64, String> {
 /// what running it without a debugger would be (`python3 app.py --x`,
 /// `./target/debug/app`).
 pub fn launch_command(input: &Value) -> Option<String> {
-    let program = str_arg(input, "program")?;
-    let runner: &[&str] = match language_of(Path::new(program)) {
+    // Started in another folder, its arguments are read from there; the
+    // program itself is found from the project (`start`).
+    let folder = str_arg(input, "cwd");
+    let mut program = str_arg(input, "program")?.to_string();
+    if folder.is_some() {
+        program = crate::config::resolve_user_path(&program, &crate::shell::judge_cwd()).display().to_string();
+    }
+    let runner: &[&str] = match language_of(Path::new(&program)) {
         Some("python") => &["python3"],
         Some("javascript" | "javascriptreact" | "typescript" | "typescriptreact") => &["node"],
         Some("go") => &["go", "run"],
         _ => &[],
     };
     let args = input.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
-    let words: Vec<String> = runner.iter().map(|w| w.to_string()).chain(std::iter::once(program.to_string())).chain(args).collect();
-    Some(words.iter().map(|w| super::shell_word(w)).collect::<Vec<_>>().join(" "))
+    let words: Vec<String> = runner.iter().map(|w| w.to_string()).chain(std::iter::once(program)).chain(args).collect();
+    let command = words.iter().map(|w| super::shell_word(w)).collect::<Vec<_>>().join(" ");
+    Some(super::started_in(folder, command))
 }
 
 async fn start(ctx: &ToolContext, input: &Value, attach: bool, timeout: Duration) -> ToolOutcome {

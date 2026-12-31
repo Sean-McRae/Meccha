@@ -1,5 +1,6 @@
 //! A recording client for the PulseAudio native protocol, enough to list
-//! microphones and record from one. PipeWire's `pipewire-pulse` and WSLg
+//! microphones and record from one; `crates/ears` speaks it too, to hear what
+//! loudspeakers play. PipeWire's `pipewire-pulse` and WSLg
 //! serve the same protocol.
 //!
 //! A packet is a 20-byte header (length, channel, offset, flags; big-endian)
@@ -20,11 +21,11 @@ use std::time::{Duration, Instant};
 
 use super::{gone, none_found, Env, ErrorKind, Heard, Microphone, Source, VoiceError};
 
-pub(crate) const VERSION: u32 = 21;
-pub(crate) const CONTROL: u32 = u32::MAX;
-const NONE: u32 = u32::MAX;
+pub const VERSION: u32 = 21;
+pub const CONTROL: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 /// 32-bit floats, little-endian.
-pub(crate) const FLOAT32: u8 = 5;
+pub const FLOAT32: u8 = 5;
 /// The largest packet worth believing.
 const MAX_PACKET: usize = 16 << 20;
 const COOKIE: usize = 256;
@@ -35,7 +36,7 @@ const MOMENT: Duration = Duration::from_millis(50);
 /// Sound per packet: short, for a smooth waveform.
 const PACKET_MS: u32 = 20;
 
-pub(crate) mod command {
+pub mod command {
     pub const ERROR: u32 = 0;
     pub const REPLY: u32 = 2;
     pub const CREATE_RECORD_STREAM: u32 = 5;
@@ -44,6 +45,8 @@ pub(crate) mod command {
     pub const GET_SERVER_INFO: u32 = 20;
     pub const GET_SOURCE_INFO: u32 = 23;
     pub const GET_SOURCE_INFO_LIST: u32 = 24;
+    pub const DELETE_RECORD_STREAM: u32 = 6;
+    pub const GET_SINK_INPUT_INFO_LIST: u32 = 30;
     pub const SUBSCRIBE: u32 = 35;
     pub const RECORD_STREAM_KILLED: u32 = 65;
     pub const SUBSCRIBE_EVENT: u32 = 66;
@@ -57,7 +60,7 @@ const WATCH_SOURCES: u32 = 2;
 // ── Tagged values ───────────────────────────────────────────────────────
 
 #[derive(Default)]
-pub(crate) struct Writer(pub Vec<u8>);
+pub struct Writer(pub Vec<u8>);
 
 impl Writer {
     pub fn command(command: u32, request: u32) -> Writer {
@@ -138,7 +141,7 @@ fn malformed(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the sound server sent {what} that Meccha cannot read"))
 }
 
-pub(crate) struct Reader<'a>(pub &'a [u8]);
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
@@ -206,12 +209,21 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 
+    /// The kind of sound a stream carries, with its details left out.
+    pub fn format(&mut self) -> io::Result<()> {
+        self.tag(b'f')?;
+        self.tag(b'B')?;
+        self.take(1)?;
+        self.properties()?;
+        Ok(())
+    }
+
     pub fn usec(&mut self) -> io::Result<u64> {
         self.tag(b'U')?;
         Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap_or_default()))
     }
 
-    fn volumes(&mut self) -> io::Result<Vec<u32>> {
+    pub fn volumes(&mut self) -> io::Result<Vec<u32>> {
         self.tag(b'v')?;
         let n = self.take(1)?[0];
         (0..n).map(|_| self.raw_u32()).collect()
@@ -303,17 +315,18 @@ impl Socket {
 }
 
 /// Something the server sent that is not the answer to a request.
-enum Message {
-    Sound(Vec<u8>),
+pub enum Message {
+    /// The stream it belongs to, and the sound.
+    Sound(u32, Vec<u8>),
     Command(u32, Vec<u8>),
 }
 
-struct Connection {
+pub struct Connection {
     socket: Socket,
     packets: Packets,
     requests: u32,
     /// Arrived while waiting for an answer.
-    waiting: VecDeque<Message>,
+    pub waiting: VecDeque<Message>,
 }
 
 /// Where the server may be, in the order to try, from the person's own
@@ -386,7 +399,7 @@ fn no_server(env: Env) -> VoiceError {
     VoiceError::new(ErrorKind::NoSoundSystem, message, fix)
 }
 
-fn broken(err: io::Error) -> VoiceError {
+pub fn broken(err: io::Error) -> VoiceError {
     VoiceError::new(ErrorKind::MicrophoneGone, format!("The sound server stopped answering ({err})"), "Check that sound works on this machine, then start voice again")
 }
 
@@ -401,11 +414,16 @@ fn refused(code: u32) -> VoiceError {
 
 impl Connection {
     fn open(env: Env) -> Result<Connection, VoiceError> {
+        Connection::open_as(env, "audio-input-microphone")
+    }
+
+    /// `icon`: what the desktop shows beside our name.
+    pub fn open_as(env: Env, icon: &str) -> Result<Connection, VoiceError> {
         let socket = addresses(env).iter().find_map(|a| connect(a).ok()).ok_or_else(|| no_server(env))?;
         let mut connection = Connection { socket, packets: Packets::default(), requests: 0, waiting: VecDeque::new() };
         connection.ask(command::AUTH, |w| w.u32(VERSION).bytes(&cookie(env)))?;
         connection.ask(command::SET_CLIENT_NAME, |w| {
-            w.properties(&[("application.name", "Meccha"), ("application.icon_name", "audio-input-microphone")])
+            w.properties(&[("application.name", "Meccha"), ("application.icon_name", icon)])
         })?;
         Ok(connection)
     }
@@ -419,11 +437,11 @@ impl Connection {
     }
 
     /// The next packet, or `None` when `until` has passed.
-    fn receive(&mut self, until: Instant) -> io::Result<Option<Message>> {
+    pub fn receive(&mut self, until: Instant) -> io::Result<Option<Message>> {
         loop {
             if let Some((channel, payload)) = self.packets.next()? {
                 if channel != CONTROL {
-                    return Ok(Some(Message::Sound(payload)));
+                    return Ok(Some(Message::Sound(channel, payload)));
                 }
                 let command = Reader(&payload).u32()?;
                 return Ok(Some(Message::Command(command, payload[5..].to_vec())));
@@ -445,7 +463,7 @@ impl Connection {
     }
 
     /// Sends a request and waits for its answer (without the request number).
-    fn ask(&mut self, command: u32, body: impl FnOnce(Writer) -> Writer) -> Result<Vec<u8>, VoiceError> {
+    pub fn ask(&mut self, command: u32, body: impl FnOnce(Writer) -> Writer) -> Result<Vec<u8>, VoiceError> {
         let request = self.send(command, body).map_err(broken)?;
         let until = Instant::now() + PATIENCE;
         loop {
@@ -466,7 +484,7 @@ impl Connection {
         }
     }
 
-    fn sources(&mut self) -> Result<Vec<SourceInfo>, VoiceError> {
+    pub fn sources(&mut self) -> Result<Vec<SourceInfo>, VoiceError> {
         let payload = self.ask(command::GET_SOURCE_INFO_LIST, |w| w)?;
         let mut reader = Reader(&payload);
         let mut all = Vec::new();
@@ -477,6 +495,11 @@ impl Connection {
     }
 
     fn default_source(&mut self) -> Result<Option<String>, VoiceError> {
+        Ok(self.defaults()?.1)
+    }
+
+    /// The names of the loudspeaker and the microphone in use.
+    pub fn defaults(&mut self) -> Result<(Option<String>, Option<String>), VoiceError> {
         let payload = self.ask(command::GET_SERVER_INFO, |w| w)?;
         let mut r = Reader(&payload);
         let mut read = || {
@@ -484,20 +507,20 @@ impl Connection {
                 r.string()?; // server, version, user, host
             }
             r.spec()?;
-            r.string()?; // default sink
-            r.string()
+            Ok((r.string()?, r.string()?))
         };
         read().map_err(broken)
     }
 }
 
-struct SourceInfo {
-    index: u32,
-    name: String,
-    description: String,
-    muted: bool,
-    /// Records what a loudspeaker plays, not a microphone.
-    monitor: bool,
+pub struct SourceInfo {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    pub muted: bool,
+    /// Records what this loudspeaker plays: its number and name. A microphone
+    /// has none.
+    pub monitor: Option<(u32, String)>,
 }
 
 impl SourceInfo {
@@ -510,8 +533,8 @@ impl SourceInfo {
         r.u32()?; // module
         let silent = r.volumes()?.iter().all(|v| *v == 0);
         let muted = r.bool()? || silent;
-        let monitor = r.u32()? != NONE;
-        r.string()?; // the monitored loudspeaker
+        let loudspeaker = (r.u32()?, r.string()?.unwrap_or_default());
+        let monitor = Some(loudspeaker).filter(|(index, _)| *index != NONE);
         r.usec()?;
         r.string()?; // driver
         r.u32()?; // flags
@@ -527,6 +550,14 @@ impl SourceInfo {
             r.u32()?;
         }
         r.string()?; // port in use
+        // PipeWire tells the formats too, which PulseAudio does only from the
+        // next version of the protocol on.
+        if r.0.first() == Some(&b'B') {
+            r.take(1)?;
+            for _ in 0..r.take(1)?[0] {
+                r.format()?;
+            }
+        }
         Ok(SourceInfo { index, name, description, muted, monitor })
     }
 }
@@ -546,7 +577,7 @@ fn microphones(sources: &[SourceInfo], default: Option<&str>) -> Vec<Microphone>
         is_default: Some(s.name.as_str()) == default,
         muted: s.muted,
     };
-    sources.iter().filter(|s| !s.monitor).map(microphone).collect()
+    sources.iter().filter(|s| s.monitor.is_none()).map(microphone).collect()
 }
 
 /// An open microphone.
@@ -714,7 +745,7 @@ impl Source for Recording {
             };
             match message {
                 None => return Ok(Heard::Nothing),
-                Some(Message::Sound(bytes)) => return Ok(self.sound(&bytes)),
+                Some(Message::Sound(_, bytes)) => return Ok(self.sound(&bytes)),
                 Some(Message::Command(command, payload)) => {
                     if let Some(heard) = self.command(command, &payload).map_err(broken)? {
                         return Ok(heard);

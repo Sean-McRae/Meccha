@@ -1075,9 +1075,9 @@ impl Agent {
         // the list, shaped by the tier, with ToolSearch's catalog.
         let offered = |def: &ToolDef| {
             let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
-            // Wait is for unattended runs only: an attended session never
-            // sees it, so its tool list is unchanged.
-            (name != "Wait" || self.runtime.unattended)
+            // Wait is for work that goes on by itself: an unattended run, or
+            // a mission. Other sessions' tool lists are unchanged.
+            (name != "Wait" || self.runtime.unattended || self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()))
                 // Board exists only while an organization runs, so other
                 // turns' tool lists are unchanged.
                 && (name != "Board" || crate::org::active(&self.state).is_some())
@@ -2901,8 +2901,7 @@ impl Agent {
         if !unattended && !bypassed {
             return None;
         }
-        let permissions = self.permissions.clone();
-        let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
+        let reason = self.effect_of(name, input)?;
         self.hold_for_user(name, input, &reason, Reach::Once)
     }
 
@@ -2928,12 +2927,17 @@ impl Agent {
         commands && self.permissions.project_command(name, input) || !likes.is_empty() && self.permissions.check_with(likes, name, input) == Decision::Allow
     }
 
+    /// What a call does outside the project, on the page it is for.
+    fn effect_of(&self, name: &str, input: &Value) -> Option<String> {
+        let placed = crate::tools::browser::placed(&self.session_id, name, input);
+        crate::permissions::external_effect(name, &placed, &self.runtime.cwd, &|p| self.permissions.within_workspace(p))
+    }
+
     /// How far the user's approval of this call may go.
     fn reach_of(&self, name: &str, input: &Value) -> Reach {
-        let permissions = self.permissions.clone();
         if self.permissions.project_command(name, input) {
             Reach::Project
-        } else if crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p)).is_some() {
+        } else if self.effect_of(name, input).is_some() {
             Reach::Once
         } else {
             Reach::Like
@@ -3021,7 +3025,7 @@ impl Agent {
     fn hold_for_user(&self, name: &str, input: &Value, reason: &str, reach: Reach) -> Option<String> {
         self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live())?;
         // Why it waits is what it would do, not that a rule asks.
-        let effect = crate::permissions::external_effect(name, input, &self.runtime.cwd, &|p| self.permissions.within_workspace(p));
+        let effect = self.effect_of(name, input);
         let reason = effect.unwrap_or_else(|| reason.to_string());
         let root = self.root_session_dir();
         let already = self
@@ -3820,6 +3824,24 @@ impl Agent {
         })
     }
 
+    /// What a model hears that worked, stops, and has steps open on its own
+    /// list: many only say what they would do next. Not where it asked the
+    /// person something, nor in a mission, whose own gate sees to it.
+    fn steps_left(&self, said: &str, turn_start: usize) -> Option<String> {
+        let asks = said.trim_end().lines().last().is_some_and(|line| line.contains(['?', '\u{ff1f}']));
+        let worked = self.messages.get(turn_start..).unwrap_or(&[]).iter().any(|m| m.content.iter().any(|b| matches!(b, Block::ToolUse { name, .. } if name != "TodoWrite")));
+        if self.depth > 0 || asks || !worked || self.permissions.current_mode() == PermissionMode::Plan || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
+            return None;
+        }
+        let todos = self.state.todos.lock().unwrap();
+        let open: Vec<String> = todos
+            .iter()
+            .filter(|t| matches!(t.get("status").and_then(Value::as_str), Some("pending" | "in_progress")))
+            .map(|t| format!("- {}", t.get("content").and_then(Value::as_str).unwrap_or("").trim()))
+            .collect();
+        (!open.is_empty()).then(|| format!("{GO_ON_OPEN}\nThe person has what you wrote. Your own list still has open steps:\n{}\nGo on with the next one now. If a step is done or not wanted any more, say so in the list. If all that was asked for is done, reply with only OK; if only the person can say how it goes on, ask them.\n</work_goes_on>", open.join("\n")))
+    }
+
     /// Check a visual result with a fresh critic before the person sees it;
     /// its findings, if any.
     async fn run_visual_check(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &visual_check::VisualJob) -> Option<String> {
@@ -4154,6 +4176,8 @@ impl Agent {
             .unwrap_or(false);
         let mut criteria_met = self.criteria_met();
         let mut empty_response_retries = 0usize;
+        // Pauses in a row because the model gave no answer.
+        let mut no_answer = 0usize;
         // Replies in a row that were only thought, and whether the last went back.
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
@@ -4514,6 +4538,18 @@ impl Agent {
                             }
                         }
                     }
+                    // A reply nobody could read, where others could be read
+                    // before it: as an empty one, a bad sample.
+                    let garbled = matches!(err.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::Invalid(_)));
+                    if garbled && turns > 0 && empty_response_retries < MAX_EMPTY_RESPONSES {
+                        empty_response_retries += 1;
+                        self.emit_tx(tx, AgentEvent::Notice(format!("The model's reply could not be read · asking again ({empty_response_retries} of {MAX_EMPTY_RESPONSES})…")));
+                        continue;
+                    }
+                    let limits = &self.runtime.provider.retry;
+                    if autonomy::may_pass(&err, limits.max_retries.is_some() || limits.max_retry_time.is_some()) && self.outlast(tx, &mut no_answer, &format!("No answer from the model: {err:#}")).await {
+                        continue;
+                    }
                     subtype = "error_during_execution".to_string();
                     final_text = format!("Provider error: {err:#}");
                     break;
@@ -4565,6 +4601,10 @@ impl Agent {
                     }
                     continue;
                 }
+                if self.outlast(tx, &mut no_answer, &format!("The model returned {empty_response_retries} empty replies in a row")).await {
+                    empty_response_retries = 0;
+                    continue;
+                }
                 subtype = "error_empty_response".to_string();
                 final_text = format!(
                     "Stopped: the model returned {MAX_EMPTY_RESPONSES} empty replies in a row. Session, mission and task state are saved; send another prompt (or resume) to continue."
@@ -4572,6 +4612,7 @@ impl Agent {
                 break;
             }
             empty_response_retries = 0;
+            no_answer = 0;
             only_thought = (0, false);
 
             // A name slightly off (case, a namespace, a leaked template
@@ -4752,6 +4793,12 @@ impl Agent {
                     let text = std::mem::take(&mut final_text);
                     heard = if running.is_some() { told_them(text) } else { crate::last_word::Said::answer(text) };
                     self.push_harness_message(tx, running.or(lost).unwrap_or_default());
+                    continue;
+                }
+                // Its own list says that there is more to do.
+                if let Some(left) = self.steps_left(&final_text, turn_start).filter(|l| !response.cut_off() && told.insert(l.clone())) {
+                    heard = told_them(std::mem::take(&mut final_text));
+                    self.push_harness_message(tx, left);
                     continue;
                 }
                 stop_reason = Some(response.stop_reason.clone());
@@ -5704,7 +5751,8 @@ impl Agent {
             }
             *last_open = signature;
             // Whether anything at all was done since the first nudge: one
-            // that only repeats that it cannot go on is not asked further.
+            // that only repeats that it cannot go on is not asked further,
+            // unless somebody is there to see the pauses and stop it.
             let worked = {
                 let mut guard = self.state.mission.lock().unwrap();
                 guard.as_mut().is_some_and(|m| {
@@ -5746,7 +5794,7 @@ impl Agent {
             }
             // Standing still is no question for the user: begin again another
             // way, and only when that gets nowhere either, end and say so.
-            if !human_blocked && worked {
+            if !human_blocked && (worked || self.goes_on()) {
                 if let Some(next) = self.try_afresh(tx, final_text).await {
                     *nudges = 0;
                     return MissionGateAction::Continue(next);
@@ -5898,7 +5946,7 @@ impl Agent {
             crate::mission::set_waiting_for_answer(true);
         }
         while Instant::now() < until {
-            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() {
+            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() || watched && crate::input::setup_waits() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -8030,10 +8078,10 @@ pub(crate) mod tests {
                 look(),
                 look(),
                 todo("second step"),
-                text("planned"),
+                text("planned, shall I begin?"),
                 tool("ToolSearch", json!({"query": "select:TaskCreate"})),
                 tool("ToolSearch", json!({"tool": "TaskCreate", "input": {"subject": "follow-up task", "description": "later"}})),
-                text("ok"),
+                text("ok, anything else?"),
             ])
             .await;
             let mut agent = agent_with(dir.path(), &server.url, 200_000, |runtime| {
@@ -8603,6 +8651,60 @@ pub(crate) mod tests {
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
         assert_eq!((&last[1]["content"], &last[3]["content"]), (&json!([{"type": "thinking", "thinking": "", "signature": "all-of-it"}]), &json!([{"type": "thinking", "thinking": "", "signature": "and-more"}])));
         assert!(last[2]["content"].to_string().contains("That thought is kept"));
+    }
+
+    /// A model that says what it would do next, and stops, goes on; one that
+    /// asks the person, or has nothing open, is left alone.
+    #[tokio::test]
+    async fn work_with_open_steps_does_not_end_at_an_announcement() {
+        let list = |status: &str| Reply::Tool { name: "TodoWrite".into(), input: json!({"todos": [{"content": "Write the tests", "status": status, "activeForm": "Writing the tests"}]}) };
+        let look = || Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.rs"}) };
+        let say = |t: &str| Reply::Text(t.into());
+        let run = |replies: Vec<Reply>| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockServer::start(replies).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            let result = agent.run_turn("write it with tests", &None).await;
+            (result.result, agent.messages.iter().filter(|m| m.text().starts_with(GO_ON_OPEN)).count())
+        };
+        let (said, told) = run(vec![list("pending"), look(), say("Next I will write the tests."), list("completed"), say("The tests are written.")]).await;
+        assert_eq!(told, 1, "{said}");
+        assert!(said.contains("The tests are written."), "{said}");
+        // The same list again is not pointed out twice.
+        let (_, told) = run(vec![list("pending"), look(), say("Next I will write the tests."), say("I would write them now.")]).await;
+        assert_eq!(told, 1);
+        for replies in [vec![list("pending"), look(), say("Shall I write the tests too?")], vec![list("completed"), look(), say("Done.")], vec![list("pending"), say("That is the plan.")]] {
+            assert_eq!(run(replies).await.1, 0);
+        }
+    }
+
+    /// A reply nobody can read is one bad sample, not the end of the work.
+    #[tokio::test]
+    async fn garbled_replies_in_the_middle_of_work_are_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbled = || Reply::Chunks { content_type: Some("application/json".into()), pieces: vec![b"this is no reply".to_vec()], gap: std::time::Duration::ZERO };
+        let mut replies = vec![Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.rs"}) }];
+        replies.extend((0..5).map(|_| garbled()));
+        replies.push(Reply::Text("done".into()));
+        let server = MockServer::start(replies).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("go", &None).await;
+        assert_eq!((result.subtype.as_str(), result.result.as_str()), ("success", "done"));
+    }
+
+    /// What is held for the person when it is called directly is not done
+    /// from inside a program that calls tools.
+    #[tokio::test]
+    async fn a_script_does_not_do_what_waits_for_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(dir.path(), "http://127.0.0.1:9", 100_000, |rt| rt.unattended = true);
+        let push = json!({"command": "git push origin main"});
+        *agent.state.mission.lock().unwrap() = Some(crate::harness::Mission::new("Ship it"));
+        agent.permissions.set_mode(PermissionMode::BypassPermissions);
+        let nested = crate::tools::registry::guarded_call(&agent.tool_context(), "Bash", &push).await;
+        assert!(nested.is_error && nested.output.contains("waits for the person's word"), "{}", nested.output);
+        let quiet = crate::tools::registry::guarded_call(&agent.tool_context(), "Bash", &json!({"command": "echo hi"})).await;
+        assert!(!quiet.output.contains("waits for the person"), "{}", quiet.output);
     }
 
     #[tokio::test]

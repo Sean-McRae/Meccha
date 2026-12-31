@@ -1,0 +1,170 @@
+# Hearing what the computer plays (crates/ears), on real systems: programs of
+# the system play made-up tones and a spoken text, and Meccha has to hear them.
+name: Ears
+
+on:
+  push:
+    branches: [main, "try/**"]
+    paths:
+      - "crates/ears/**"
+      - "crates/voice/**"
+      - "crates/watch/**"
+      - "src/tools/listen.rs"
+      - ".github/workflows/ears.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ears-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # The speech model keeps up only with a program built as it is shipped.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  MECCHA_EARS_TEST: "1"
+  MECCHA_EARS_TEXT: "Good morning and welcome to the second lesson. Today we look at how rivers shape the land. Water carries sand and stones down to the sea. Please write down three questions for tomorrow. Thank you for listening."
+
+jobs:
+  linux:
+    name: Linux, ${{ matrix.server }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server: PulseAudio
+            on: ubuntu-22.04
+            packages: pulseaudio
+          - server: PipeWire
+            on: ubuntu-24.04
+            packages: pipewire pipewire-pulse wireplumber
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: A sound server and a voice
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pulseaudio-utils dbus-x11 flite ${{ matrix.packages }}
+          flite -voice slt -t "$MECCHA_EARS_TEXT" -o "$RUNNER_TEMP/speech.wav"
+          echo "MECCHA_EARS_SPEECH=$RUNNER_TEMP/speech.wav" >> "$GITHUB_ENV"
+          echo "MECCHA_EARS_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ears
+          cache-directories: ~/.local/share/meccha/voice
+          cache-on-failure: true
+      - run: cargo test --locked -p meccha-ears --no-run
+      - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
+      - name: Real sound
+        env:
+          # The action itself, in the whole program, once.
+          WHOLE: ${{ matrix.server == 'PulseAudio' && '1' || '' }}
+        run: |
+          cat > "$RUNNER_TEMP/sound.sh" <<'EOS'
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          if command -v pipewire-pulse >/dev/null; then
+            pipewire & sleep 1; wireplumber & pipewire-pulse & sleep 3
+          else
+            pulseaudio --start --exit-idle-time=-1
+          fi
+          pactl load-module module-null-sink sink_name=loudspeaker
+          pactl set-default-sink loudspeaker
+          pactl info
+          cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1 || failed=1
+          if [ -n "$WHOLE" ]; then
+            CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
+          fi
+          exit ${failed:-0}
+          EOS
+          dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # GitHub's machines have no loudspeaker: a made-up one.
+      - uses: LABSN/sound-ci-helpers@55846af113d30a2e6aa99be178b41a59ea92c759
+      - name: A voice
+        shell: pwsh
+        run: |
+          powershell -NoProfile -Command {
+            Add-Type -AssemblyName System.Speech
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech.wav")
+            $s.Speak($env:MECCHA_EARS_TEXT)
+            $s.Dispose()
+          }
+          "MECCHA_EARS_SPEECH=$env:RUNNER_TEMP\speech.wav" >> $env:GITHUB_ENV
+          "MECCHA_EARS_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe" >> $env:GITHUB_ENV
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ears
+          cache-directories: ~/AppData/Local/meccha/voice
+          cache-on-failure: true
+      - run: cargo test --locked -p meccha-ears --no-run
+      - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
+      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
+
+  macos:
+    name: macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: LABSN/sound-ci-helpers@55846af113d30a2e6aa99be178b41a59ea92c759
+        continue-on-error: true
+      - name: A voice
+        run: |
+          say -o "$RUNNER_TEMP/speech.wav" --data-format=LEI16@22050 "$MECCHA_EARS_TEXT"
+          echo "MECCHA_EARS_SPEECH=$RUNNER_TEMP/speech.wav" >> "$GITHUB_ENV"
+          echo "MECCHA_EARS_CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+          system_profiler SPAudioDataType
+      # macOS asks a person whether a program may hear the system's sound.
+      # Nobody sits at GitHub's machine: its answer is written down.
+      - name: The answer to macOS's question
+        run: |
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            for who in /bin/bash /opt/hca/hosted-compute-agent /opt/hca/start_hca.sh /usr/local/opt/runner/provisioner/provisioner /usr/local/opt/runner/runprovisioner.sh; do
+              sudo sqlite3 "$db" "insert or replace into access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier, flags) values ('kTCCServiceAudioCapture', '$who', 1, 2, 4, 1, 0, 'UNUSED', 0)" || true
+            done
+          done
+          sudo killall tccd || true
+      - name: Install Rust
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ears
+          cache-directories: ~/Library/Application Support/meccha/voice
+          cache-on-failure: true
+      - run: cargo test --locked -p meccha-ears --no-run
+      - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
+      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1

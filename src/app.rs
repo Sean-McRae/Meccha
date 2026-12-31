@@ -2203,6 +2203,11 @@ fn hide_arguments() {
 }
 
 pub fn main() {
+    // The ears on this desktop of a Meccha inside WSL.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(meccha_ears::remote::FLAG) {
+        meccha_ears::remote::helper();
+    }
     // `meccha __sandbox …` applies the OS sandbox and execs a command; it
     // never starts the runtime.
     crate::tools::sandbox::maybe_run_helper();

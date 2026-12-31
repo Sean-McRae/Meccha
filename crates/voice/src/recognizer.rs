@@ -39,11 +39,14 @@ pub struct Recognizer {
     /// Speech the model passed over, by its first and last step, and what
     /// it says.
     skipped: Vec<(usize, usize, Vec<Word>)>,
+    /// Whether to say when each word was said, and what that was last.
+    pub timed: bool,
+    times: Vec<(f64, f64)>,
 }
 
 impl Recognizer {
     pub fn new(model: Arc<SpeechModel>, request: Request, vocabulary: Vec<String>) -> Recognizer {
-        Recognizer { model, request, draft: Vec::new(), terms: prepare(vocabulary), judged: HashMap::new(), skipped: Vec::new() }
+        Recognizer { model, request, draft: Vec::new(), terms: prepare(vocabulary), judged: HashMap::new(), skipped: Vec::new(), timed: false, times: Vec::new() }
     }
 
     /// Writes terms of the vocabulary where they fit what was said better
@@ -144,11 +147,22 @@ fn words_of(model: &SpeechModel, heard: &Heard, request: &Request) -> Result<Vec
 
 impl Listener for Recognizer {
     fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> Result<Vec<Word>, Error> {
+        self.times.clear();
         let Some(heard) = self.model.hear(sound)? else { return Ok(Vec::new()) };
         self.draft = self.model.write(&heard, &self.request, &self.draft)?;
         let words = words(&self.model.vocabulary, &self.draft);
         let words = self.with_terms(&heard, words)?;
-        self.with_skipped(&heard, words, sound, speech)
+        let words = self.with_skipped(&heard, words, sound, speech)?;
+        self.times.clear();
+        if self.timed && !words.is_empty() {
+            let steps = self.model.aligner.times(&words, &heard.evidence).unwrap_or_default();
+            self.times = steps.into_iter().map(|(from, to)| (from as f64 * STEP as f64, (to + 1) as f64 * STEP as f64)).collect();
+        }
+        Ok(words)
+    }
+
+    fn times(&self) -> Vec<(f64, f64)> {
+        self.times.clone()
     }
 }
 

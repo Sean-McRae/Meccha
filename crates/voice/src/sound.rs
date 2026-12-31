@@ -36,7 +36,8 @@ impl OneChannel {
     }
 }
 
-/// A windowed-sinc resampler from any rate to [`RATE`], fed piece by piece:
+/// A windowed-sinc resampler from any rate to another ([`RATE`] unless said
+/// otherwise), fed piece by piece:
 /// flat to 7.2 kHz, and about 80 dB down where frequencies would fold back.
 pub struct Resampler {
     /// Input samples per output sample is `step / phases`.
@@ -70,12 +71,16 @@ fn bessel(x: f64) -> f64 {
 
 impl Resampler {
     pub fn new(from: u32) -> Resampler {
-        let from = from.max(1) as usize;
-        let common = gcd(from, RATE);
-        let (step, phases) = (from / common, RATE / common);
+        Resampler::between(from, RATE as u32)
+    }
+
+    pub fn between(from: u32, to: u32) -> Resampler {
+        let (from, to) = (from.max(1) as usize, to.max(1) as usize);
+        let common = gcd(from, to);
+        let (step, phases) = (from / common, to / common);
         // The lower of the two rates limits what can be kept. The filter
         // passes 90% of that band and stops at its edge.
-        let limit = (RATE.min(from)) as f64 / 2.0;
+        let limit = to.min(from) as f64 / 2.0;
         let (cutoff, width) = (0.95 * limit / from as f64, 0.1 * limit / from as f64);
         // Kaiser's formulas for 80 dB.
         let (beta, taps) = (7.857, ((80.0 - 7.95) / (14.36 * width)).ceil() as usize | 1);

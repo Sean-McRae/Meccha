@@ -55,6 +55,24 @@ const FIRST_PAUSE: Duration = if cfg!(test) { Duration::from_millis(20) } else {
 fn pause_after(more: usize) -> Duration {
     FIRST_PAUSE * (1 << more.min(5))
 }
+
+/// The first pause of a mission whose model gives no answer; each further
+/// one in a row is twice as long, up to about half an hour.
+const NO_ANSWER_PAUSE: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(30) };
+
+/// Whether a request that failed for good may still go through later: a key
+/// that is renewed, a model that is loaded again, a server that is mended.
+/// One the server cannot read is the same the next time, and tries the
+/// person has limited end where they said.
+pub(super) fn may_pass(err: &anyhow::Error, limited: bool) -> bool {
+    use crate::provider::{ProviderError, RetryClass};
+    err.downcast_ref::<ProviderError>().is_some_and(|e| match (e, e.retry_class()) {
+        (ProviderError::Http { status: 400 | 413 | 422, .. }, _) | (_, RetryClass::Overflow) => false,
+        (_, RetryClass::Transient) => !limited,
+        _ => true,
+    })
+}
+
 /// The same failure this often in a row, with nothing new between, is
 /// standing still even where the agent never stops by itself.
 pub(super) const STANDING: u64 = 12;
@@ -218,6 +236,22 @@ impl Agent {
     /// daemon does the pausing and the going on.
     pub(super) fn goes_on(&self) -> bool {
         self.interactive && !self.state.daemon.in_daemon()
+    }
+
+    /// The model gives no answer, for the time being. A mission somebody can
+    /// stop pauses, says so, and tries again less and less often, or as soon
+    /// as the person writes or changes the model; `true` when it goes on.
+    pub(super) async fn outlast(&self, tx: &Option<UnboundedSender<AgentEvent>>, before: &mut usize, why: &str) -> bool {
+        let live = self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        if !live || self.depth > 0 || !self.goes_on() || self.state.clock.work_left().is_some_and(|left| left.is_zero()) {
+            return false;
+        }
+        let pause = NO_ANSWER_PAUSE * (1 << (*before).min(6));
+        *before += 1;
+        self.emit_tx(tx, AgentEvent::Notice(format!("{why} · the mission is kept and tries again in {} · write or change the /model to go on sooner, esc stops", crate::mission::short_duration(pause.as_secs() as i64))));
+        let _ = self.persist_harness_state();
+        self.wait_for_deadline(pause).await;
+        true
     }
 
     /// The work stands still: close the attempt, keep the best version, and
