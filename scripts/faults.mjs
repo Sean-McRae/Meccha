@@ -30,6 +30,7 @@ const faults = [
   ["crates", desk + "order.rs", ".empty() && !past(o);", ".empty();", "meccha-desk", "what_fell_past_did_not_end_there"],
   ["crates", desk + "order.rs", "item.steps >= 3 {", "item.steps >= 1 {", "meccha-desk", "what_jumps_now_and_then_did_not_come"],
   ["crates", desk + "order.rs", "g.moved && o.seen == t", "g.moved && o.seen > t", "meccha-desk", "two_halves_are_one_thing"],
+  ["crates", desk + "order.rs", "o.seen == t && whole &&", "o.seen == t &&", "meccha-desk", "a_thing_does_not_become_a_frame"],
   ["crates", desk + "order.rs", "const leave = b.reach + 6 + pace * every", "const leave = -b.reach", "meccha-desk", "the_good_is_met_and_the_bad_is_not"],
   ["crates", desk + "hands/play.rs", "            if keys.contains(&key) {\n", "            if keys.is_empty() {\n", "meccha-desk", "the_next_order_takes_over_without_a_gap"],
   ["crates", desk + "hands/play.rs", "p.order.hears(heard);", "p.order.hears(heard.map(|_| Vec::new()));", "meccha-desk", "a_sound_wakes_an_order"],

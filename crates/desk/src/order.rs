@@ -170,12 +170,15 @@ impl Named {
         let (stay, mut gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.all).into_iter().partition(|i| t - i.seen < FLICKER);
         self.all = stay;
         // Something drawn across one makes two of it for a while: when they are
-        // one again the other half has gone nowhere.
+        // one again the other half has gone nowhere. A frame around it all is
+        // no such whole.
+        let long = |r: &Rect| r.w.max(r.h);
         gone.retain(|g| {
             let ((x, y), (vx, vy), dt) = (middle(&g.at.rect), speed_of(&g.track), t - g.seen);
             let whole = self.all.iter_mut().find(|o| {
                 let (a, b) = middle(&o.at.rect);
-                g.moved && o.seen == t && (x + vx * dt - a).hypot(y + vy * dt - b) < o.at.rect.w.max(o.at.rect.h) as f64
+                let whole = long(&o.at.rect) <= long(&g.at.rect) * 2 + 12;
+                g.moved && o.seen == t && whole && (x + vx * dt - a).hypot(y + vy * dt - b) < long(&o.at.rect) as f64
             });
             match whole {
                 Some(o) if o.moved => self.count.came = self.count.came.saturating_sub(1),
@@ -937,6 +940,24 @@ mod tests {
         }
         assert!(o.seen().contains("stone (#888899): at 105, 197 (10x14) down 200/s; so far 1 came"), "{}", o.seen());
         assert!(!o.seen().contains("elsewhere"), "{}", o.seen());
+    }
+
+    /// A thin frame of its color turns up around where a stone was.
+    #[test]
+    fn a_thing_does_not_become_a_frame() {
+        let o = catches("log(stone.length)");
+        for i in 0..30 {
+            let y = 100 + i * 10;
+            let stone: Vec<(i32, i32)> = (y <= 270).then_some((100, y)).into_iter().collect();
+            let mut p = falls(&[], &stone, 170);
+            if stone.is_empty() {
+                for r in [Rect::new(5, 150, 160, 1), Rect::new(5, 297, 160, 1), Rect::new(5, 150, 1, 148), Rect::new(164, 150, 1, 148)] {
+                    paint(&mut p, r, [136, 136, 153]);
+                }
+            }
+            o.step(p, i as f64 * 0.05);
+        }
+        assert!(o.seen().contains("stone (#888899): 1 in sight, none that moves; so far 1 came, 1 elsewhere"), "{}", o.seen());
     }
 
     /// A line of text that grows with its number moves nothing.
