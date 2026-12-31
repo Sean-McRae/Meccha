@@ -4061,10 +4061,12 @@ the agent's; `"cookie_banners": true` under `browser`
 itself, which accepts where that is the quickest way past one.
 
 **Beside the person.** A browser with a window opens behind their windows and
-stays there (`crates/browser/src/beside`): tabs are opened in the background,
-pages are told that they have the focus, and a small extension of Meccha's own
-picks the tab in its window, because `Page.bringToFront` and
-`Target.activateTarget` also take the keyboard. `show_window` is the one action
+stays there (`crates/browser/src/beside`). `Page.bringToFront` and
+`Target.activateTarget` take the keyboard, and so does a mouse press or a
+dialog in the tab a window shows, though in no other. So the window shows a tab
+that rests, the work goes on in the tabs behind it, whose pages are told that
+they have the focus and run at full speed, and a small extension of Meccha's own
+shows a tab only while a picture of it is taken or somebody follows it live. `show_window` is the one action
 that brings it to the front. A tab the person is in is left alone, and looked at
 again before it is taken up. What a page opens itself (`window.open`) Chrome
 still puts in front.

@@ -84,8 +84,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q >/dev/null
-          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 libxtst6 openbox >/dev/null
-          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash -c 'openbox & sleep 2; $TESTS'
+          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 libxtst6 mutter >/dev/null
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash -c 'mutter --x11 >/dev/null 2>&1 & sleep 3; $TESTS'
       - if: runner.os == 'Windows'
         shell: bash
         run: $TESTS

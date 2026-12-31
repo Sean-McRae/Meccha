@@ -303,7 +303,7 @@ async fn steps_end_where_the_page_surprises() {
     let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "resolve_dialog", "accept": true}]))).await;
     assert!(out.contains("\nYes"), "{out}");
     let out = a.no("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;
-    assert!(out.contains("Sure?") && out.contains("not_run"), "{out}");
+    assert!(out.contains("step 2: a dialog came up") && out.contains("Sure?") && !out.contains("tab_lost"), "{out}");
     a.ok("resolve_dialog", json!({"accept": false})).await;
     a.ok("dialog_mode", json!({"mode": "accept"})).await;
     let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;

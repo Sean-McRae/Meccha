@@ -33,8 +33,33 @@ async function front() {
 chrome.windows.onFocusChanged.addListener(front);
 chrome.tabs.onActivated.addListener(front);
 
-// Make a tab the one its window shows. In the window the person has in front
-// nothing is turned under their hands: there the tab gets a window of its own.
+// The tab a window shows while the work goes on in the others: a press or a
+// dialog in the one that is shown brings its window to the front.
+const RESTING = chrome.runtime.getURL("resting.html");
+
+// A window to work in, when there is none. Whether it had to be made.
+globalThis.room = async () => {
+  if ((await chrome.windows.getAll({ windowTypes: ["normal"] })).length) return false;
+  await chrome.windows.create({ url: RESTING, focused: false });
+  return true;
+};
+
+globalThis.rest = async (target) => {
+  const id = await tabOf(target);
+  if (id === undefined) return "gone";
+  const tab = await chrome.tabs.get(id);
+  if (!tab.active) return "rests";
+  if ((await chrome.windows.get(tab.windowId)).focused) return "theirs";
+  const tabs = await chrome.tabs.query({ windowId: tab.windowId });
+  const resting = tabs.find((t) => (t.url || t.pendingUrl) === RESTING)
+    ?? (await chrome.tabs.create({ windowId: tab.windowId, url: RESTING, index: 0, active: false }));
+  await chrome.tabs.update(resting.id, { active: true });
+  return "rests";
+};
+
+// Make a tab the one its window shows, for a picture of it. In the window the
+// person has in front nothing is turned under their hands: there the tab gets
+// a window of its own.
 globalThis.pick = async (target) => {
   const id = await tabOf(target);
   if (id === undefined) return "gone";

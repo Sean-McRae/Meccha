@@ -363,6 +363,9 @@ impl Drive<'_> {
 
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
+        if let Some(why) = crate::browser::input::dialogs::blocked_by(self.state, &self.inst) {
+            return self.reply(Outcome::failed(why), String::new());
+        }
         let mut held = None;
         if let Ok(page) = self.focused().await {
             held = hold::calm(self.state, &page).await;
@@ -511,6 +514,11 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
+        }
         let held = hold::calm(self.state, page).await;
         let out = self.settled(page, before, watch, outcome, notes).await;
         if let Some(h) = held {
@@ -527,6 +535,11 @@ impl Drive<'_> {
                 same_tab = false;
                 Watch::open(self.state, &self.inst, &now).arrive(self.state).await;
             }
+        }
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
         }
         let mut looked = self.look().await;
         let quiet = |l: &Result<(Arc<View>, Map<String, Value>), String>, before: &Option<Arc<View>>| match (l, before) {

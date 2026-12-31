@@ -3,6 +3,6 @@
   "name": "Meccha's tabs",
   "description": "Shows the tab Meccha works in without bringing the window to the front, and sees which one you are in.",
   "version": "1",
-  "permissions": ["debugger", "idle"],
+  "permissions": ["debugger", "idle", "tabs"],
   "background": { "service_worker": "worker.js" }
 }

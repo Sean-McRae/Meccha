@@ -48,6 +48,10 @@ class X11:
         x.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
         x.XSetSelectionOwner.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
         self.clip = x.XInternAtom(self.d, b"CLIPBOARD", 0)
+        # When they last did something, as every toolkit tells the window
+        # manager, which keeps others from coming in between by it.
+        self.did = x.XInternAtom(self.d, b"_NET_WM_USER_TIME", 0)
+        x.XChangeProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong, c_int, c_int, c_void_p, c_int]
         x.XSelectInput(self.d, self.w, 1 | 1 << 16 | 1 << 17 | 1 << 21)
         x.XMapRaised(self.d, self.w)
         x.XSync(self.d, 0)
@@ -75,6 +79,8 @@ class X11:
         while self.x.XPending(self.d):
             self.x.XNextEvent(self.d, ev)
             kind = ctypes.cast(ev, ctypes.POINTER(ctypes.c_int))[0]
+            if kind == 2:
+                self.x.XChangeProperty(self.d, self.w, self.did, 6, 32, 0, ctypes.byref(ev, 56), 1)
             if not count:
                 continue
             if kind == 2:

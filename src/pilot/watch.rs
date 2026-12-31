@@ -325,7 +325,8 @@ impl Watch {
             .collect()
     }
 
-    fn blocked(&self, state: &DaemonState) -> bool {
+    /// A dialog is open: the page answers nothing until that is answered.
+    pub fn blocked(&self, state: &DaemonState) -> bool {
         dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
     }
 

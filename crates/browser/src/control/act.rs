@@ -743,6 +743,10 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         out.insert("no_change_since_last_action".into(), json!(same));
         s.last_action_signal = current;
     }
+    // A page that waits for an answer cannot say where it is.
+    if state.instance().is_some_and(|inst| dialogs::pending_dialog(&state, &inst).is_some()) {
+        return (200, Value::Object(out));
+    }
     let active = active_url(&state).await;
     if active.starts_with("http") || name == "navigate" {
         state.session.lock().unwrap().last_url = Some(active);

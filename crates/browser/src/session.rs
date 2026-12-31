@@ -78,9 +78,10 @@ impl TargetInfo {
         let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_string);
         // What the start screen puts in the window's title bar is no page's title.
         let title = s("title").filter(|t| !super::pages::start::is_title(&s("url").unwrap_or_default(), t));
+        let kind = s("type").unwrap_or_default();
         Some(TargetInfo {
             target_id: s("targetId")?,
-            kind: s("type").unwrap_or_default(),
+            kind: if super::beside::rests(&s("url").unwrap_or_default()) { "resting".into() } else { kind },
             url: s("url").unwrap_or_default(),
             title: title.unwrap_or_default(),
             opener_id: s("openerId"),
@@ -1036,14 +1037,13 @@ impl BrowserInstance {
             tab["browserContextId"] = json!(place);
         }
         let mut opens = false;
-        if self.beside.is_some() {
+        if let Some(beside) = &self.beside {
             // Where the person works nothing comes over it, nor takes the
             // keyboard.
-            let ours = |t: &TargetInfo| match place {
-                Some(place) => t.browser_context_id.as_deref() == Some(place),
-                None => t.browser_context_id.as_ref().is_none_or(|p| !self.places.lock().unwrap().0.contains(p)),
+            opens = match place {
+                Some(place) => !self.registry.snapshot().iter().any(|t| t.is_page() && t.browser_context_id.as_deref() == Some(place)),
+                None => !beside.room(self).await && !self.registry.snapshot().iter().any(TargetInfo::is_page),
             };
-            opens = !self.registry.snapshot().iter().any(|t| t.is_page() && ours(t));
             tab["background"] = json!(true);
             tab["newWindow"] = json!(opens);
         }
@@ -1315,11 +1315,20 @@ impl Page {
     /// A command on this page's session with an explicit deadline.
     pub async fn send_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         self.check()?;
-        self.instance
+        let shown = match &self.instance.beside {
+            Some(beside) => beside.picture(&self.instance, &self.target_id, method).await.map(|taken| (beside, taken)),
+            None => None,
+        };
+        let done = self
+            .instance
             .cdp
             .send_timeout(method, params, Some(&self.session_id), timeout)
             .await
-            .map_err(|e| self.classify(e))
+            .map_err(|e| self.classify(e));
+        if let Some((beside, _taken)) = shown {
+            beside.afterwards(&self.instance, &self.target_id);
+        }
+        done
     }
 
     /// Events from this page's session only (`filter`'s scope is replaced).
@@ -1476,7 +1485,7 @@ impl Page {
     /// window stays where it is ([`super::beside`]).
     pub async fn bring_to_front(&self) -> Result<()> {
         match &self.instance.beside {
-            Some(beside) => beside.pick(&self.instance, &self.target_id).await,
+            Some(beside) => beside.work(&self.instance, &self.target_id).await,
             None => drop(self.send("Page.bringToFront", Value::Null).await?),
         }
         self.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))
@@ -1489,6 +1498,9 @@ impl Page {
     pub async fn show(&self) -> Result<()> {
         if self.instance.headless {
             return Err(BrowserError::Launch("this browser has no window; start {headless: false, force: true} opens one".into()));
+        }
+        if let Some(beside) = &self.instance.beside {
+            beside.keep();
         }
         self.send("Page.bringToFront", Value::Null).await.map(drop)
     }

@@ -173,7 +173,7 @@ async fn nothing_the_browser_does_disturbs_the_person() {
         inst.met(page.target_id(), false).await.unwrap();
         looks.push(t0.elapsed());
     }
-    for (what, times) in [("to have the tab shown", &mut picks), ("to see where the person is", &mut looks)] {
+    for (what, times) in [("to have the tab out of the way", &mut picks), ("to see where the person is", &mut looks)] {
         times.sort();
         println!("{what}: typical {:?}, worst {:?}", times[20], times[39]);
         assert!(times[20] < Duration::from_millis(60), "{what}: {times:?}");
