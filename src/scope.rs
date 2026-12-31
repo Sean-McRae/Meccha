@@ -936,12 +936,21 @@ pub fn refused(ctx: &ToolContext) -> Option<String> {
 /// `query` as it may leave this machine. Only one that holds an address has
 /// to wait for what is known of the request.
 pub async fn searchable(ctx: &ToolContext, query: &str) -> Option<String> {
-    if !query.split_whitespace().any(|w| Target::read(w.trim_start_matches("site:")).is_some()) {
-        return Some(query.to_string());
+    if !query.split_whitespace().any(|w| !names_a_thing(w) && Target::read(w.trim_start_matches("site:")).is_some()) {
+        return without_addresses(query, &ctx.state.scope.tested());
     }
     ask_now(ctx);
     ctx.state.scope.heard().await;
     without_addresses(query, &ctx.state.scope.tested())
+}
+
+/// Node.js, package.json: a bare word that ends as files and programs do and
+/// as no address on the web can, there being no such top-level domain. Those
+/// that are one as well (.net, .rs, .py, .sh, .md, .zip) stay addresses.
+fn names_a_thing(word: &str) -> bool {
+    const ENDS: &[&str] = &["js", "mjs", "jsx", "tsx", "json", "css", "html", "yaml", "toml", "cpp", "csv", "xml", "txt", "exe", "dll"];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    !word.contains([':', '/', '@']) && word.rsplit_once('.').is_some_and(|(_, end)| ENDS.iter().any(|e| end.eq_ignore_ascii_case(e)))
 }
 
 /// A search tells an outside service what is being worked on: never the
