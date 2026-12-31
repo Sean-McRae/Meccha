@@ -107,8 +107,8 @@ impl Shown {
                 match self.desk.portrait(id) {
                     Ok(Some(picture)) => picture,
                     // Where it can only be seen as the screen shows it, it
-                    // must be the one on top.
-                    Ok(None) => match windows.iter().take_while(|w| w.id != id).find(|w| !w.shell && !w.minimised && !w.rect.meet(&window.rect).empty()) {
+                    // must be the one on top. Its own menus belong to it.
+                    Ok(None) => match windows.iter().take_while(|w| w.id != id).find(|w| !w.shell && !w.minimised && !(w.popup && w.pid == window.pid && guard::persons(w).is_none()) && !w.rect.meet(&window.rect).empty()) {
                         Some(_) => return Look::Unseen(at, "another window covers it".into()),
                         None => match self.desk.capture(window.rect) {
                             Ok(picture) => picture,
