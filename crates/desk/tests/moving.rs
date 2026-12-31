@@ -212,7 +212,8 @@ fn a_list_too_quick_for_a_press_is_paused_first() {
 }
 
 /// Presses by their place in pictures that are one to five seconds old. What
-/// a picture shows there is known from the program itself.
+/// a picture shows there is known from the program itself. After one that was
+/// held back the stand-in does what the answer says, once.
 fn by_place(kind: &str, many: usize) {
     let (_app, out) = list(kind, "wild");
     let told = |what: &str| -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.strip_prefix(what)?.parse().ok()).collect() };
@@ -245,6 +246,7 @@ fn by_place(kind: &str, many: usize) {
     let mut places: Vec<(i32, i32)> = nodes.iter().filter(|n| n.name == "Accept" && n.role == "button" && !n.rect.empty()).map(|n| n.rect.center()).collect();
     places.sort_by_key(|p| p.1);
     assert!(places.len() > 5, "{places:?}");
+    let in_view = places.iter().filter(|p| p.1 < w.rect.y + w.rect.h - 70).count() as u32;
     pause(&mut s, false);
     gaps();
     let mut seed = 23u64;
@@ -254,8 +256,7 @@ fn by_place(kind: &str, many: usize) {
     };
     // The number of a picture, when it was taken, its scale and the top row.
     let mut shots: std::collections::VecDeque<(u32, Instant, f64, u32)> = Default::default();
-    let (mut right, mut wrong, mut silent, mut none, mut held, mut took, mut ages) = (0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new());
-    while right + wrong + none + held.len() < many {
+    let shoot = |s: &mut Session| -> Option<(u32, Instant, f64, u32)> {
         let r = s.0.run(&ask(json!({"action": "screenshot", "window": LIST})), &mut All);
         std::thread::sleep(Duration::from_millis(40));
         if let (Some(p), Some((began, taken))) = (&r.shown.picture, *TAKEN.lock().unwrap()) {
@@ -264,9 +265,19 @@ fn by_place(kind: &str, many: usize) {
             let all = tops.lock().unwrap().clone();
             if let Some((_, first)) = all.iter().rev().find(|t| t.0 <= began).filter(|_| !all.iter().any(|t| near(t.0))) {
                 let number = r.text.split("Picture ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or_else(|| panic!("{}", r.text));
-                shots.push_back((number, taken, p.w as f64 / w.rect.w as f64, *first));
+                return Some((number, taken, p.w as f64 / w.rect.w as f64, *first));
             }
         }
+        None
+    };
+    let (mut right, mut wrong, mut silent, mut none, mut held, mut took, mut ages) = (0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new());
+    // By the age of the picture in whole seconds: right, held back.
+    let mut by_age = [[0; 2]; 6];
+    // The very next call after one held back: right, held back again, and
+    // where the row had left the list.
+    let mut next = [0; 3];
+    while right + wrong + none + held.len() < many {
+        shots.extend(shoot(&mut s));
         shots.retain(|s| s.1.elapsed() < Duration::from_secs(5));
         let old: Vec<_> = shots.iter().filter(|s| s.1.elapsed() > Duration::from_secs(1)).copied().collect();
         if old.is_empty() {
@@ -280,7 +291,9 @@ fn by_place(kind: &str, many: usize) {
         // Its answer brings no new picture.
         let input = json!({"action": "click", "x": (at.0 - w.rect.x) as f64 * k, "y": (at.1 - w.rect.y) as f64 * k, "picture": number});
         let began = Instant::now();
-        ages.push(taken.elapsed().as_millis());
+        let age = taken.elapsed();
+        ages.push(age.as_millis());
+        let by_age = &mut by_age[(age.as_secs() as usize).min(5)];
         let r = s.0.run(&Ask { sees: false, ..ask(input.clone()) }, &mut All);
         took.push(began.elapsed().as_millis());
         let end = Instant::now() + Duration::from_millis(if r.error { 200 } else { 3_000 });
@@ -289,8 +302,45 @@ fn by_place(kind: &str, many: usize) {
         }
         let now = told("accept ")[had..].to_vec();
         match now.as_slice() {
-            [d] if *d == n && !r.error => right += 1,
-            [] if r.error => held.push(r.text.lines().next().unwrap_or("").to_string()),
+            [d] if *d == n && !r.error => {
+                right += 1;
+                by_age[0] += 1;
+            }
+            [] if r.error => {
+                let why = r.text.lines().next().unwrap_or("").to_string();
+                by_age[1] += 1;
+                // The [index] it names for that row, else a new picture.
+                let named = why.split('[').skip(1).find(|p| p.split(')').next().is_some_and(|p| p.ends_with(&format!("(Request {n}"))));
+                let named: Option<u32> = named.and_then(|p| p.split(']').next()?.parse().ok());
+                let input = match named {
+                    Some(i) => Some(json!({"action": "click", "target": i})),
+                    None => (0..8).find_map(|_| shoot(&mut s)).filter(|(.., first)| first - n < in_view.min(places.len() as u32)).map(|(number, _, k, first)| {
+                        let at = places[(first - n) as usize];
+                        json!({"action": "click", "x": (at.0 - w.rect.x) as f64 * k, "y": (at.1 - w.rect.y) as f64 * k, "picture": number})
+                    }),
+                };
+                held.push(why);
+                if let Some(input) = input {
+                    let r = s.0.run(&Ask { sees: false, ..ask(input.clone()) }, &mut All);
+                    let end = Instant::now() + Duration::from_millis(if r.error { 200 } else { 3_000 });
+                    while told("accept ").len() == had && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    match told("accept ")[had..] {
+                        [d] if d == n && !r.error => next[0] += 1,
+                        [] => {
+                            next[1] += 1;
+                            println!("HELD BACK AGAIN, {input}: {}", r.text.lines().next().unwrap_or(""));
+                        }
+                        _ => {
+                            wrong += 1;
+                            println!("WRONG ROW at the next call, {input}: {n} was meant, done was {:?}: {}", &told("accept ")[had..], r.text);
+                        }
+                    }
+                } else {
+                    next[2] += 1;
+                }
+            }
             [] => {
                 none += 1;
                 println!("NOTHING came of {input}: {}", r.text);
@@ -321,9 +371,15 @@ fn by_place(kind: &str, many: usize) {
     let mut why: std::collections::BTreeMap<String, usize> = Default::default();
     held.iter().for_each(|h| *why.entry(h.chars().filter(|c| !c.is_ascii_digit()).take(150).collect()).or_default() += 1);
     why.iter().for_each(|(h, n)| println!("HELD BACK {n} times: {h}"));
+    let ages: Vec<String> = by_age.iter().enumerate().skip(1).map(|(i, [r, h])| format!("{i} to {} s: {r} right, {h} held back", i + 1)).collect();
+    println!("BY AGE {kind}, {}: {}", std::env::consts::OS, ages.join("; "));
+    println!("AFTER one held back by place, {kind}, {}: the very next call got there {}, was held back again {}; {} had left the list", std::env::consts::OS, next[0], next[1], next[2]);
     assert_eq!((wrong, none), (0, 0));
     if kind == "still" {
         assert!(held.is_empty(), "what stands still is pressed where the picture shows it");
+    } else if kind != "crowd" {
+        assert!(by_age[1][0] > by_age[1][1], "most rows of a picture up to two seconds old have to be found again");
+        assert!(next[0] >= next[1] * 4, "the answer did not lead there");
     }
 }
 
@@ -403,30 +459,42 @@ fn work(kind: &str) {
         assert!(did().contains(&n), "round {round}: {n} was meant, done was {:?}", did());
         assert!(did().iter().all(|d| asked.contains(d)), "round {round}: asked were {asked:?}, done was {:?}", did());
     }
-    // By its place in a picture that is older than the last row: not done, and
-    // it says what lies there now.
-    let mut refused = 0;
+    // By its place in a picture that is older than the last row: the row that
+    // the picture showed there gets it, or none.
+    let (mut found, mut refused) = (0, 0);
     for _ in 0..4 {
         let button = |s: &mut Session| {
             let id = window(s.0.desk(), LIST).id;
             let nodes = s.0.desk().tree(id, 4_000).unwrap().nodes;
             nodes.iter().filter(|n| n.name == "Accept" && n.role == "button").nth(2).unwrap().rect.center()
         };
-        let at = button(&mut s);
-        let shot = s.ok(json!({"action": "screenshot", "window": LIST})).shown.picture.unwrap();
+        let third = |s: &mut Session| rows(&s.ok(json!({"action": "state", "window": LIST})).text)[2].0;
+        // All of one moment.
+        let (at, shot, n) = loop {
+            let (n, at) = (third(&mut s), button(&mut s));
+            let shot = s.ok(json!({"action": "screenshot", "window": LIST})).shown.picture.unwrap();
+            if button(&mut s) == at && third(&mut s) == n {
+                break (at, shot, n);
+            }
+        };
         let w = window(s.0.desk(), LIST);
         let k = shot.w as f64 / w.rect.w as f64;
         std::thread::sleep(THOUGHT);
         let before = did().len();
         let r = s.call(json!({"action": "click", "x": (at.0 - w.rect.x) as f64 * k, "y": (at.1 - w.rect.y) as f64 * k}));
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(r.error && (r.text.contains("went on since the picture") && r.text.contains("(Request ") || r.text.contains("keeps changing")), "{}", r.text);
-        assert_eq!(did().len(), before, "it was pressed all the same");
-        refused += 1;
+        std::thread::sleep(Duration::from_millis(if r.error { 150 } else { 500 }));
+        let now = did()[before..].to_vec();
+        if r.error {
+            assert!(r.text.contains("othing was") && now.is_empty(), "{now:?}: {}", r.text);
+            refused += 1;
+        } else {
+            assert!(now == [n], "{n} was shown there, done was {now:?}: {}", r.text);
+            found += 1;
+        }
     }
     let mut gaps = gaps();
     gaps.sort_by(f64::total_cmp);
-    println!("\nMOVING {kind}, {}: {} of 12 done to the row that was meant, to another without a word 0, to another or to none and said so {another}; {refused} of 4 places in an old picture held back; from the last look to the act {:.1} ms, at worst {:.1} ms", std::env::consts::OS, 12 - another, gaps[gaps.len() / 2], gaps[gaps.len() - 1]);
+    println!("\nMOVING {kind}, {}: {} of 12 done to the row that was meant, to another without a word 0, to another or to none and said so {another}; of 4 places in an old picture {found} pressed the row it showed, {refused} held back; from the last look to the act {:.1} ms, at worst {:.1} ms", std::env::consts::OS, 12 - another, gaps[gaps.len() / 2], gaps[gaps.len() - 1]);
 }
 
 #[test]
