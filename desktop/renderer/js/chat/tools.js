@@ -103,6 +103,7 @@ const OWN_WORDS = {
   Watch: ['Watching', 'Watched', 'eye'],
   Generate: ['Generating', 'Generated', 'wand-sparkles'],
   Paint: ['Painting', 'Painted', 'palette'],
+  LookUp: ['Looking up', 'Looked up', 'globe'],
 };
 
 const connectorOf = (name) => {
@@ -120,6 +121,9 @@ function kindOf(block) {
   if (kind === 'create' && /^(Updated|Wrote|Replaced|No change)/.test(block.result || '')) return 'edit';
   return kind;
 }
+
+/** What a look before the work is about: [words]. Empty when nothing has to be looked up. */
+const lookedUp = (input) => (Array.isArray(input.look) ? input.look : []).map((one) => flat(one && one.for)).filter(Boolean);
 
 /** One step in words. `target` may be long; the row cuts it. */
 export function describeStep(block, root = '') {
@@ -163,6 +167,11 @@ export function describeStep(block, root = '') {
   if (own) {
     [step.live, step.done, step.icon] = own;
     if (block.name === 'TaskCreate') step.target = flat(input.subject);
+    else if (block.name === 'LookUp') {
+      step.target = lookedUp(input).join(', ');
+      if (step.target) step.sum = 'looked things up';
+      else Object.assign(step, { live: 'Deciding what to look up', done: 'Found nothing to look up' });
+    }
     else if (kind === 'other' && /^(MemorySearch|Compare|Watch|Generate|Paint)$/.test(block.name)) step.target = flat(input.query || fileName(input.result || input.file || input.to || '') || input.name || block.summary);
     step.many = spaced(block.name);
   } else if (kind === 'other') {
@@ -234,7 +243,7 @@ export function summarize(blocks, root = '', { count = true } = {}) {
     groups.set(key, group);
   }
   const all = [...groups.values()];
-  const words = (g) => (OWN_WORDS_BY_NAME.has(g.many) ? lower(g.done.replace(/:$/, '')) : KINDS[g.kind].many(g.things.size, g.many));
+  const words = (g) => g.sum || (OWN_WORDS_BY_NAME.has(g.many) ? lower(g.done.replace(/:$/, '')) : KINDS[g.kind].many(g.things.size, g.many));
   // One or two files read better by name.
   if (all.length === 1 && all[0].path && all[0].things.size <= 2) {
     return { ...out, icon: all[0].icon, lead: `${all[0].done} ${[...all[0].things].map(fileName).join(' and ')}` };
@@ -467,7 +476,7 @@ function picture(path) {
   return img;
 }
 
-/** The last lines a running command wrote. */
+/** The last lines a running command wrote, or how far another step says it is. */
 const tailOf = (block) => cleanOutput((block.tail || []).join('\n')).replace(/\s+$/, '').split('\n').filter((line, i, all) => line.trim() || all.length > 1);
 
 const DECIDED = { allow: 'You said yes', always: 'You said yes, and not to ask again', deny: 'You said no', stop: 'You stopped it' };
@@ -581,11 +590,19 @@ function detail(block, root) {
     add(h('div.report', renderMarkdown(input.plan)));
     return el;
   }
+  const said = block.status === 'running' ? tailOf(block) : [];
+  if (block.name === 'LookUp' && !bad) {
+    const about = lookedUp(input);
+    if (about.length) add(h('ul.selectable', about.map((words) => h('li', { dir: 'auto' }, words))));
+    add(said.length ? textBox(said.join('\n'), { cls: 'wrap prose' }) : resultEl(block.result) || h('div.work-step-note', 'Nothing to show yet'));
+    return el;
+  }
   const given = step.kind === 'skill' ? null : fields(input);
   if (given) add(given);
   const result = bad ? textBox(block.result || 'No reason given', { cls: 'wrap bad' }) : resultEl(block.result);
   if (result) add(given ? label(bad ? 'What went wrong' : 'Result') : null, result);
-  if (!given && !result) add(h('div.work-step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
+  if (said.length) add(textBox(said.join('\n'), { cls: 'wrap prose' }));
+  if (!given && !result && !said.length) add(h('div.work-step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
   return el;
 }
 
@@ -828,13 +845,14 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     crew.replaceChildren(...(many ? agents.slice(0, 5).map((b) => h('li', { dir: 'auto' }, cut(describeStep(b, root).target, 120))) : []), ...(agents.length > 5 ? [h('li', `and ${agents.length - 5} more`)] : []));
   };
 
-  /** The last lines of a command that runs, under the quiet line. */
+  /** The last lines of a step that runs, under the quiet line. What it does on this computer stands above the message box. */
   const drawTail = () => {
-    const running = state.live && !open ? blocks.filter((b) => b.type === 'tool' && b.status === 'running' && kindOf(b) === 'command' && (b.tail || []).length) : [];
-    const lines = running.length === 1 ? tailOf(running[0]).slice(-4) : [];
+    const running = state.live && !open ? blocks.filter((b) => b.type === 'tool' && b.status === 'running' && kindOf(b) !== 'computer' && (b.tail || []).length) : [];
+    const lines = running.length === 1 ? tailOf(running[0]).slice(kindOf(running[0]) === 'command' ? -4 : -5) : [];
     const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => /^\s*/.exec(l)[0].length));
     const text = lines.map((l) => cut(l.slice(indent), 200)).join('\n');
     tail.hidden = !text.trim();
+    tail.classList.toggle('in-words', !!text && kindOf(running[0]) !== 'command');
     if (tail.textContent !== text) tail.textContent = text;
   };
 
