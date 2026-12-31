@@ -956,6 +956,10 @@ dialog:is(.settings, .first-run) > .menu {
   gap: var(--s2) var(--s3);
 }
 
+.state-line + .state-line {
+  margin-top: var(--s3);
+}
+
 .state-line > .grow {
   flex: 1 1 min(180px, calc(100% - 32px));
   min-width: 0;
