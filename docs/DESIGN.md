@@ -3790,6 +3790,56 @@ or a proxy, and its `voice` settings are never read. Model addresses are
 pinned in the source to one revision with a SHA-256 each (`download.rs`);
 a file gets its name only after its checksum matched.
 
+## Ears
+
+`crates/ears` hears what the computer plays: a video, a game, a song, a
+voice message, an alert. `src/tools/listen.rs` offers it as the action
+`listen` of `Computer`.
+
+```text
+what is played ─► one clock ─► measures (crates/watch) ─► facts, picture
+  win, pulse,       mix.rs  └► speech (crates/voice) ───► timed lines
+  mac, remote                  listening.rs                 say.rs
+```
+
+**Never a microphone.** The crate can only open what is played, by its types
+and not by a check that could be left out:
+
+| System | How | What keeps microphones out |
+| --- | --- | --- |
+| Linux | PulseAudio's protocol, which PipeWire serves too: the monitor of the loudspeaker in use, or one program's stream in it | A record stream takes a `Monitor`, made only from a source the server calls the monitor of a loudspeaker. The answer's source is compared, and the stream may not be moved |
+| Windows | WASAPI loopback; for one program process loopback (Windows 10 version 2004 on), with all it started | `Speaker` is made only from a device whose direction is "render", and opened only as a loopback |
+| macOS | A tap on processes (14.2 on) in a device of Meccha's own | That device's list of parts is empty but for the tap |
+| WSL | `meccha.exe --ears-helper` listens on Windows and sends the sound through its pipe | The same code there |
+
+`tests::no_way_to_a_microphone` reads the crate's sources: no name with
+which a system opens a microphone may stand there, and what opens sound
+stands in one place each.
+
+**One clock.** Streams come and go; `mix.rs` puts them where they were
+played and fills the rest with silence, so the samples are also the time.
+
+**An hour costs time, not memory.** Measures are kept by the minute in short,
+words as text. Sound that waits for the recogniser lies in the session's
+scratch folder once it is more than ten minutes, in a file that is gone when
+nobody has it open. Words are written once for each stretch of speech; only
+while somebody waits for certain words is the open stretch heard again and
+again.
+
+**Words** are written by the model on this machine, also where the person's
+own voice goes to a server. Without the model there are the facts, and one
+line that says how to get it; nothing is downloaded unasked.
+
+**Who is asked.** A program's sound is allowed by itself, apart from acting
+in it: `Computer(sound of Firefox)`, once per program and session, or by
+rule. Programs and pages for calls are asked for each time, and the question
+says that other people are heard. Free are a page in Meccha's own browser
+that is no call, and asking again what a listening has heard. `placed` puts
+the program on the call for the permission engine; `run` looks again.
+
+**Its end.** The person's stop, the end of the session and `on: false` close
+the sound. `listen::now(session)` says whom a session hears just now.
+
 ## Security model
 
 Meccha's defenses preserve capability: nothing the user could do before is

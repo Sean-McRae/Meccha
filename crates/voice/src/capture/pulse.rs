@@ -550,6 +550,14 @@ impl SourceInfo {
             r.u32()?;
         }
         r.string()?; // port in use
+        // PipeWire tells the formats too, which PulseAudio does only from the
+        // next version of the protocol on.
+        if r.0.first() == Some(&b'B') {
+            r.take(1)?;
+            for _ in 0..r.take(1)?[0] {
+                r.format()?;
+            }
+        }
         Ok(SourceInfo { index, name, description, muted, monitor })
     }
 }

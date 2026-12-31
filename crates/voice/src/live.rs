@@ -474,6 +474,7 @@ mod tests {
                     frames.extend([0.0; 12]);
                 }
             }
+            frames.extend([0.0; 8]);
             let mut dictation = Dictation::new(Clocked(Numbers { passes: Vec::new(), live: false }, Vec::new()));
             let mut all = Vec::new();
             for part in frames.chunks(every) {

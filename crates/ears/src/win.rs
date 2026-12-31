@@ -98,7 +98,6 @@ struct Bytes {
     reserved: [u16; 3],
     size: u32,
     data: *const c_void,
-    rest: [usize; 2],
 }
 
 /// VT_BLOB.
@@ -125,7 +124,7 @@ impl Tap {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 { ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE } },
         };
-        let packed = Bytes { kind: BYTES, reserved: [0; 3], size: std::mem::size_of_val(&params) as u32, data: (&raw const params).cast(), rest: [0; 2] };
+        let packed = Bytes { kind: BYTES, reserved: [0; 3], size: std::mem::size_of_val(&params) as u32, data: (&raw const params).cast() };
         let (tx, rx) = sync_channel(1);
         let ready: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
         // SAFETY: `packed` has the layout of a PROPVARIANT of this kind, and it

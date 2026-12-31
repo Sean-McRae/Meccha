@@ -247,6 +247,15 @@ pub(crate) fn one_open() -> Option<Arc<crate::browser::BrowserInstance>> {
     [ASIDE.get(), HUB.get()].into_iter().flatten().filter_map(|h| h.state().instance()).find(|i| i.is_alive())
 }
 
+/// The browser with this session's page: it, the page's address, its tab.
+pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserInstance>, String, String)> {
+    let hub = open_hub(session_id)?;
+    let inst = hub.state().instance().filter(|i| i.is_alive())?;
+    let tab = hub.tab_of(&client_id_for(session_id))?;
+    let address = inst.registry().get(&tab)?.url.clone();
+    Some((inst, address, tab))
+}
+
 /// The hub this session's calls go to.
 fn hub_of(session_id: &str) -> Arc<Hub> {
     if crate::permissions::is_looker(session_id) { aside() } else { hub() }

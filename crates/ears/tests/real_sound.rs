@@ -3,7 +3,6 @@
 //! person's computer.
 
 use meccha_ears::{say, Listening, Options, Played, Target, Written, RATE};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -145,6 +144,7 @@ fn one_program_is_heard_without_the_other() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_delay_is_short() {
+    use std::io::Write;
     if !wanted() {
         return;
     }
@@ -198,11 +198,18 @@ fn a_microphone_is_never_heard() {
     pactl(&["set-default-source", "microphone"]);
     pactl(&["set-default-sink", &speaker]);
     let mut c = Command::new("paplay");
-    let _voice = Player(c.args(["--device=room", "--client-name=EarsRoom"]).arg(tone(2100.0, 12.0)).spawn().unwrap());
+    let _voice = Player(c.args(["--device=room", "--client-name=EarsRoom"]).arg(tone(2100.0, 25.0)).spawn().unwrap());
     // It does record: the tone is there for a program that opens it.
-    let taken = Command::new("timeout").args(["2", "parecord", "--device=microphone", "--raw", "--format=float32le", "--rate=48000", "--channels=2"]).output().unwrap().stdout;
-    let taken: Vec<f32> = taken.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    assert!(strength(&taken, 2100.0) > -30.0, "the microphone of this test hears the tone: {:.0} dB", strength(&taken, 2100.0));
+    let mut there = -200.0;
+    for _ in 0..4 {
+        let taken = Command::new("timeout").args(["2", "parecord", "--device=microphone", "--raw", "--format=float32le", "--rate=48000", "--channels=2"]).output().unwrap().stdout;
+        let taken: Vec<f32> = taken.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        there = strength(&taken, 2100.0);
+        if there > -30.0 {
+            break;
+        }
+    }
+    assert!(there > -30.0, "the microphone of this test hears the tone: {there:.0} dB, {}", pactl(&["list", "short", "sources"]));
     let mut ears = meccha_ears::open(&Target::Everything).unwrap();
     let sound = hear(ears.as_mut(), 3.0);
     println!("the microphone's tone in what is heard: {:.0} dB", strength(&sound, 2100.0));
@@ -241,7 +248,7 @@ fn speech_becomes_timed_lines() {
     let scribes = voice.clone();
     let kept = std::env::temp_dir().join("meccha-ears-kept.wav");
     let options = Options { words: true, keep: Some(kept.clone()), scratch: std::env::temp_dir() };
-    let one = play(&file, "EarsAlpha");
+    let one = play(&later(&file, 3), "EarsAlpha");
     let ears = Listening::start(Target::Own { name: "it".into(), pid: one.pid() }, options, Box::new(move || scribes.scribe(None))).unwrap();
     let last: String = text.split_whitespace().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
     ears.eager(true);
@@ -264,6 +271,22 @@ fn speech_becomes_timed_lines() {
     // What was kept is the same sound.
     let again = meccha_watch::watch(&kept, &Default::default()).unwrap();
     assert!(again.text.starts_with("Sound: "), "{}", again.text);
+}
+
+/// A WAV file with silence before it: so its beginning is not missed.
+fn later(file: &Path, seconds: usize) -> PathBuf {
+    let mut bytes = std::fs::read(file).unwrap();
+    let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+    let number = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let more = number(&bytes, 28) * seconds;
+    let long = bytes.len() - data - 8;
+    bytes.splice(data + 8..data + 8, std::iter::repeat_n(0, more));
+    bytes[data + 4..data + 8].copy_from_slice(&((long + more) as u32).to_le_bytes());
+    let whole = bytes.len() as u32 - 8;
+    bytes[4..8].copy_from_slice(&whole.to_le_bytes());
+    let path = std::env::temp_dir().join("meccha-ears-speech.wav");
+    std::fs::write(&path, bytes).unwrap();
+    path
 }
 
 fn fetch(voice: &meccha_voice::Voice) {

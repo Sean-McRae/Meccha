@@ -22,6 +22,8 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # The speech model keeps up only with a program built as it is shipped.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "3"
   CARGO_PROFILE_TEST_DEBUG: "0"
   MECCHA_EARS_TEST: "1"
   MECCHA_EARS_TEXT: "Good morning and welcome to the second lesson. Today we look at how rivers shape the land. Water carries sand and stones down to the sea. Please write down three questions for tomorrow. Thank you for listening."
