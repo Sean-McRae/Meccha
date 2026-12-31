@@ -46,6 +46,8 @@ try:
                 os.remove(here + "/" + f)  # what the task is made of is not for the agent to read
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC", "OPENAI", "MECCHA", "CLAUDE"))}
     env.update(MECCHA_CONFIG_DIR=c)
+    if os.environ.get("WITHOUT"):  # remarks left out, to measure what they are good for: WITHOUT=mission
+        env["MECCHA_NO_REMARK"] = os.environ["WITHOUT"]
     if way == "flat":
         env["MECCHA_BRAIN"] = "flat"
     began, over = time.time(), threading.Event()
