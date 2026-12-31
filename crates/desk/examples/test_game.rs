@@ -132,9 +132,12 @@ mod game {
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => unsafe {
+                let all = g.boxes();
+                // Painting calls this again.
+                drop(lock);
                 let mut p = PAINTSTRUCT::default();
                 let dc = BeginPaint(w, &mut p);
-                for (x, y, wide, high, c) in g.boxes() {
+                for (x, y, wide, high, c) in all {
                     let brush = CreateSolidBrush(COLORREF(c));
                     let (l, t) = ((x - wide / 2.0).round() as i32, (y - high / 2.0).round() as i32);
                     FillRect(dc, &RECT { left: l, top: t, right: l + wide as i32, bottom: t + high as i32 }, brush);

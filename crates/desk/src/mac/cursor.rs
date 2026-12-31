@@ -136,7 +136,7 @@ pub fn run() {
         // In nobody's pictures, on every space, not among the windows one
         // goes through.
         say!(window, c"setSharingType:", 0 => usize => ());
-        say!(window, c"setCollectionBehavior:", (1usize | 1 << 4 | 1 << 6 | 1 << 8) => usize => ());
+        say!(window, c"setCollectionBehavior:", 1usize | 1 << 4 | 1 << 6 | 1 << 8 => usize => ());
         say!(window, c"setContentView:", view => Ptr => ());
         let calm = say!(say!(class(c"NSWorkspace"), c"sharedWorkspace" => Ptr), c"accessibilityDisplayShouldReduceMotion" => bool);
         let mode = Cf::string("kCFRunLoopDefaultMode");
