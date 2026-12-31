@@ -66,6 +66,22 @@ dialog.settings {
   overflow-y: auto;
 }
 
+.nav-group {
+  display: grid;
+  gap: 2px;
+}
+
+.nav-group + .nav-group {
+  margin-top: var(--s3);
+}
+
+.nav-group h3 {
+  padding: 0 10px 3px;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+}
+
 .nav-item {
   display: flex;
   align-items: center;
@@ -915,10 +931,6 @@ dialog:is(.settings, .first-run) > .menu {
   color: var(--text-2);
 }
 
-.voice-state {
-  padding: var(--s1) 0;
-}
-
 /* ── Capabilities ─────────────────────────────────────────────────────── */
 
 .cap-bar {
@@ -1115,4 +1127,305 @@ dialog:is(.settings, .first-run) > .menu {
 .settings > #toasts {
   top: auto;
   bottom: 16px;
+}
+
+/* ── What the Meccha program knows: rows of facts ─────────────────────── */
+
+.known {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  padding: 10px 0;
+  /* A memory can hold hundreds: only what is on screen is laid out. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 57px;
+}
+
+.known + .known {
+  border-top: 1px solid var(--line);
+}
+
+.known > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.known.ok > svg {
+  color: var(--ok);
+}
+
+.known.warn > svg {
+  color: var(--warn);
+}
+
+.known.bad > svg {
+  color: var(--danger);
+}
+
+.known-words {
+  flex: 1;
+  min-width: 0;
+}
+
+.known-name {
+  color: var(--text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.known.code .known-name {
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+}
+
+.known-detail,
+.known-state {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.known-state {
+  flex: none;
+  max-width: 45%;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.known-acts {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.known-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin-top: var(--s3);
+}
+
+.known-none {
+  padding: var(--s8) var(--s6);
+}
+
+.known-said {
+  margin: var(--s2) 0;
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.known-said > * {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.known-said > * > :first-child {
+  margin-top: 0;
+}
+
+.known-said :is(h1, h2, h3) {
+  margin: var(--s4) 0 var(--s1);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+}
+
+.with-act {
+  display: flex;
+  gap: var(--s2);
+  margin: var(--s3) 0;
+}
+
+.with-act > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.known-search {
+  margin-bottom: var(--s3);
+}
+
+.known-more {
+  margin-bottom: var(--s4);
+}
+
+.cap-list > :is(div, section):not(:empty) ~ .set-section,
+.cap-list > :is(div, section):not(:empty) ~ div > .set-section {
+  margin-top: var(--s6);
+}
+
+.state-line + .knowns,
+.check-sum + .knowns {
+  margin-top: var(--s3);
+}
+
+.settings-page > div:empty {
+  display: none;
+}
+
+.settings-page > :is(div, section):not(:empty) ~ .set-section,
+.settings-page > :is(div, section):not(:empty) ~ div:has(> .set-section) {
+  margin-top: var(--s8);
+}
+
+/* The first list belongs to the search above it. */
+.settings-page > .known-search ~ div > div > .set-section:first-child {
+  margin-top: var(--s5);
+}
+
+/* ── Parts that are read when they are opened ─────────────────────────── */
+
+.fold + .fold {
+  border-top: 1px solid var(--line);
+}
+
+.fold > summary {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: 10px 0;
+  border-radius: var(--r-xs);
+  list-style: none;
+}
+
+.fold > summary > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+  transition: transform var(--t-fast) var(--ease);
+}
+
+.fold[open] > summary > svg {
+  transform: rotate(90deg);
+}
+
+.fold-words {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fold-title {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.fold > summary:hover .fold-title {
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong, currentColor);
+  text-underline-offset: 3px;
+}
+
+.fold-detail {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.fold-body {
+  padding: 0 0 var(--s4) var(--s6);
+}
+
+.fold-act {
+  margin-top: var(--s3);
+}
+
+/* ── A question of the program, asked over the settings ───────────────── */
+
+dialog.set-ask {
+  width: min(520px, calc(100vw - 48px));
+}
+
+.set-ask .q-choices {
+  display: grid;
+  gap: var(--s1);
+  max-height: min(380px, 50vh);
+  margin: var(--s2) -3px;
+  padding: 3px;
+  overflow-y: auto;
+}
+
+.q-choice {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 9px var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--raised, transparent);
+  color: var(--text);
+  text-align: left;
+}
+
+.q-choice:hover {
+  background: var(--hover);
+}
+
+.q-choice-words {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.q-choice-label {
+  font-weight: 500;
+}
+
+.q-choice-detail {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.q-choice-mark {
+  visibility: hidden;
+}
+
+.q-choice:is([aria-pressed='true'], [aria-current]) .q-choice-mark {
+  visibility: visible;
+}
+
+.set-ask .q-words {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.set-ask .q-code {
+  max-height: 180px;
+  padding: var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  font-size: var(--fs-small);
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.set-ask .q-warning {
+  display: flex;
+  gap: 6px;
+  color: var(--warn);
+  font-size: var(--fs-small);
+}
+
+.q-own {
+  display: flex;
+  gap: var(--s2);
+  margin-top: var(--s2);
+}
+
+.q-own > .field {
+  flex: 1;
+}
+
+dialog.reading {
+  width: min(640px, calc(100vw - 48px));
+}
+
+dialog.reading .dialog-body {
+  overflow-y: auto;
 }

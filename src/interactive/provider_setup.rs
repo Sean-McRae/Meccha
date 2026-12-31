@@ -102,6 +102,9 @@ fn address(raw: &str) -> std::result::Result<String, String> {
 /// Ask for an address in a field of its own until it is one; `typed` is what
 /// was written elsewhere already.
 fn ask_address(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool) -> Option<String> {
+    if crate::live::on() {
+        return ask_address_elsewhere(dialog, typed, placeholder, color);
+    }
     let mut field = LineEditor::default();
     let mut wrong = None;
     if !typed.is_empty() {
@@ -125,6 +128,19 @@ fn ask_address(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool)
                 wrong = None;
             }
         }
+    }
+}
+
+/// The same as a question, for a program that draws it.
+fn ask_address_elsewhere(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool) -> Option<String> {
+    let mut text = typed.to_string();
+    loop {
+        let wrong = match address(&text) {
+            Ok(url) => return Some(url),
+            Err(_) if text.is_empty() => Vec::new(),
+            Err(why) => vec![why],
+        };
+        text = step(dialog, &wrong, "Server address", vec![Choice::new("Address").editable(placeholder)], 0, color)?.1;
     }
 }
 
@@ -444,10 +460,14 @@ pub(crate) async fn connect_provider(agent: &mut Agent, reason: Option<&str>, co
 async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> bool {
     let name = display_name(&config);
     let host = url_host(&config.base_url);
-    write_out(&theme::status_note(&format!("Connecting to {host}…"), color));
+    if live::on() {
+        page::note(&format!("Connecting to {host}…"));
+    } else {
+        write_out(&theme::status_note(&format!("Connecting to {host}…"), color));
+    }
     let checked = probe(&config, Duration::from_secs(20)).await;
     // Take the "Connecting" line back.
-    if std::io::stdout().is_terminal() {
+    if !live::on() && std::io::stdout().is_terminal() {
         write_out("\x1b[1A\x1b[2K");
     }
     let mut unreachable: Option<String> = None;

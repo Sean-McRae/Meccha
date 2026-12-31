@@ -67,7 +67,7 @@ const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\Ap
 const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
 
 const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
-const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, text: '', markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
+const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
 const CONTEXT = `### What fills the context
 
 124,000 of 200,000 tokens, 62 % full.
@@ -89,7 +89,7 @@ const MEMORY = `### What Meccha remembers here
 - Tests in three time zones: set \`TZ\` before \`npm test\`.
 
 \`/memory forget 2\` takes one away, \`/learn <lesson>\` adds one.`;
-const REWIND = ask({ id: 'a7', kind: 'question', tool: '', toolUseId: '', title: 'Go back to an earlier point', text: 'The files Meccha changed since then go back too.', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: 'Now', description: 'Leave everything as it is', current: true }, { label: 'Write the tests too', description: '2 files changed since' }, { label: 'Bookings land on the wrong day', description: '3 files changed since' }] }] });
+const REWIND = ask({ id: 'a7', kind: 'question', tool: '', toolUseId: '', title: 'Go back to an earlier point', text: 'The files Meccha changed since then go back too.', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: '14:32 · Write the tests too', description: '2 files changed since' }, { label: '14:05 · Bookings land on the wrong day', description: '3 files changed since' }] }] });
 const KEY = ask({ id: 'a8', kind: 'question', tool: '', toolUseId: '', title: 'Connect a model', questions: [{ header: '', question: 'Where does the model run?', multi: false, other: false, options: [{ label: 'On this computer', description: 'Nothing leaves it', current: true }, { label: 'At a provider', description: 'Needs a key', input: { placeholder: 'Paste the key', secret: true } }] }] });
 const LINE = ask({ id: 'a9', kind: 'input', tool: 'Bash', title: '', prompt: 'Overwrite dist/report.html? (yes/no)', secret: false, input: { command: 'npm run report' } });
 const SECRET = ask({ id: 'a10', at: now + 1, kind: 'input', tool: 'Bash', title: 'git push waits for you', prompt: 'Passphrase for the key “work”:', secret: true });
@@ -100,8 +100,16 @@ module.exports = [
   ...each('live-ask', withChat(fixedDates), async (s) => {
     await give(s, { asks: [PUSH, EDIT], live: live() });
     await s.wait(300);
-    await must(s, 'document.activeElement.matches("[data-choice=allow]")', 'The question should have the keyboard');
+    await must(s, 'document.activeElement.matches(".ask")', 'A question with a warning should have the keyboard, and no answer chosen');
+    await s.wait(500);
+    await s.key('Enter');
+    await s.wait(100);
+    await must(s, '!document.querySelector(".ask").matches(".answering, .hidden")', 'A stray Enter answered a question that cannot be undone');
+    await must(s, '[...document.querySelectorAll(".ask-choice")].map((b) => b.dataset.choice).join() === "allow,deny,always"', 'Not asking again should stand last');
     await s.shot();
+    await s.key('y');
+    await s.wait(700);
+    await must(s, '!document.querySelector(".ask").matches(".answering, .hidden") && document.activeElement.matches("[data-choice=allow]")', 'A letter should only choose the row');
   }),
   ...each('live-ask-edit', withChat(fixedDates), async (s) => { await give(s, { asks: [EDIT] }); await s.wait(300); await s.shot(); }),
   ...each('live-ask-plan', withChat(fixedDates), async (s) => { await give(s, { asks: [PLAN] }); await s.wait(300); await s.shot(); }),
@@ -301,14 +309,36 @@ module.exports = [
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
     await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);
-    await s.wait(400);
+    // What the session says of the window it works in.
+    const says = (fields) => s.js(`(() => { const m = window.__meccha; const c = m.currentChat(); const t = c.messages.at(-1).blocks.findLast((b) => b.views); t.views = [...t.views, { ...t.views.at(-1), ...${JSON.stringify(fields)} }]; m.emit('view', { chatId: c.id, msg: c.messages.at(-1), toolId: t.id, view: t.views.at(-1) }); })()`);
+    const line = (words, else_) => must(s, `document.querySelector('.control-line strong').textContent === ${JSON.stringify(words)}`, else_);
+    await says({ app: 'Calendar', window: 'w7', click: true });
+    await s.wait(300);
+    await line('Working in Calendar', 'The line should name the app');
     await s.shot('line');
-    await s.js('document.querySelector(".control-line .btn").click()');
+    await says({ wait: 'window' });
+    await line('Waiting: you are in this window', 'It should say that it waits for the person');
+    await s.shot('waiting');
+    await says({ wait: 'pause' });
+    await line('Waiting until you pause', 'It should say that it waits for a pause');
+    await says({ wait: '' });
+    await give(s, { asks: [ask({ id: 'm1', about: 'mouse', tool: 'Computer', title: 'Use your mouse', app: 'Calendar', reason: 'To drag the booking to Monday' })] });
+    await line('Needs your mouse for a moment', 'It should ask for the mouse in the line');
+    await must(s, 'document.querySelector(".ask").classList.contains("hidden") && !document.querySelector(".control-allow").classList.contains("hidden")', 'The line asks, and nothing else');
+    await s.shot('mouse');
+    await give(s, { asks: [] });
+    await s.js('[...document.querySelectorAll(".control-line .btn")].find((b) => b.textContent === "Watch").click()');
     await s.wait(900);
     await s.shot();
     await s.js('document.querySelector("#panel .view-small").click()');
     await s.wait(500);
     await s.shot('large');
+    await s.key('Escape');
+    await s.wait(300);
+    await must(s, 'document.querySelector(".control-line") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
+    await s.js('document.activeElement.blur()');
+    await s.key('Escape');
+    await s.waitFor('document.querySelector(".control-line").classList.contains("hidden") || document.querySelector(".control-line strong").textContent === "Stopping"', 3000);
   }, { answers: seen, script: [
     { text: 'I will put them in one by one.' },
     { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },
@@ -345,7 +375,7 @@ module.exports = [
     state: withChat(fixedDates),
     sessions,
     speed: 1,
-    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), text: 'done\n', ms: 60 } },
+    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), markdown: 'done\n', ms: 60 } },
     async run(s) {
       await s.wait(400);
       await s.js('document.getElementById("input").focus()');
@@ -357,10 +387,93 @@ module.exports = [
       await s.waitFor('window.__meccha.idle()', 6000);
       await s.wait(300);
       await must(s, 'document.querySelector(".msg.command .shell").textContent.includes("done")', 'What came of it should be open');
-      await must(s, '!document.querySelector(".transcript-jump:not(.hidden), .jump:not(.hidden)") && (() => { const e = document.querySelector(".transcript-scroll"); return e.scrollHeight - e.scrollTop - e.clientHeight < 6; })()', 'The end of the conversation should stay in sight');
+      await must(s, '(() => { const e = document.querySelector(".transcript-scroll"); return e.scrollHeight - e.scrollTop - e.clientHeight < 6; })()', 'The end of the conversation should stay in sight');
       await s.shot('2-done');
       await s.js('document.querySelector(".msg.command .work-line").click()');
       await must(s, 'document.querySelector(".msg.command .work-body").hidden', 'It should close again');
+    },
+  },
+  {
+    // What the prompt of the program does, here: a long paste, what was written before, the mode by key.
+    name: 'live-box',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(400);
+      await s.js(`(() => { document.getElementById('input').focus(); const d = new DataTransfer(); d.setData('text/plain', ${JSON.stringify(Array.from({ length: 64 }, (_, i) => `2026-03-${String((i % 28) + 1).padStart(2, '0')};room ${100 + i};booked`).join('\n'))}); document.getElementById('input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); })()`);
+      await s.type('Which of these are a day early?');
+      await s.wait(150);
+      await must(s, 'document.querySelector(".file-tile").textContent === "Pasted text, 64 lines" && document.getElementById("input").value === "Which of these are a day early?"', 'A long paste should be a chip');
+      const before = await s.js('window.__meccha.state.permissionMode');
+      await s.key('Tab', ['shift']);
+      await must(s, `window.__meccha.state.permissionMode !== ${JSON.stringify(before)} && document.activeElement.id === "input"`, 'Shift+Tab should take the next mode');
+      await s.shot('1-paste');
+      await s.js('document.querySelector(".file-open").click()');
+      await s.wait(300);
+      await must(s, 'document.querySelector(".paste-text").value.split("\\n").length === 64', 'The chip should open');
+      await s.shot('2-open');
+      await s.key('Escape');
+      await s.key('Enter');
+      await s.wait(300);
+      await must(s, 'window.__meccha.currentChat().messages.some((m) => m.role === "user" && m.text.startsWith("Which of these") && m.text.includes("room 163"))', 'The pasted text should go along whole');
+      await s.js('window.__meccha.runAction("composer.earlier")');
+      await s.wait(100);
+      await s.type('room 163');
+      await must(s, 'document.querySelectorAll(".menu .menu-item").length === 1', 'What was written should be found by any of its words');
+      await s.js('(() => { const f = document.querySelector(".menu .field"); f.value = ""; f.dispatchEvent(new Event("input")); })()');
+      await s.shot('3-earlier');
+    },
+  },
+  {
+    // A long draft goes to the person's editor, and comes back with every save there.
+    name: 'live-editor',
+    state: withChat(fixedDates),
+    sessions,
+    saved: 'Look at the importer again.\n\nThe harbour in Lisbon sends plain dates, the one in Oslo sends times. Read both, and tell me which rows were a day early.',
+    async run(s) {
+      await s.wait(300);
+      await must(s, 'document.querySelector(\'[data-tip="Write in your editor"]\').classList.contains("hidden")', 'A short draft needs no editor');
+      await s.js(`(() => { const i = document.getElementById('input'); i.focus(); document.execCommand('insertText', false, ${JSON.stringify(Array.from({ length: 11 }, (_, i) => `Point ${i + 1}: look at the rows of March ${i + 1}`).join('\n'))}); })()`);
+      await s.wait(100);
+      await s.shot('1-long');
+      await s.js('document.querySelector(\'[data-tip="Write in your editor"]\').click()');
+      await s.waitFor('document.getElementById("input").value.startsWith("Look at the importer again.")', 3000);
+      await must(s, '!document.querySelector(".composer-line.editing").classList.contains("hidden")', 'It should say where the draft is open');
+      await s.shot('2-saved');
+      await s.js('[...document.querySelectorAll(".composer-line.editing .btn")].pop().click()');
+      await s.wait(100);
+      await must(s, 'document.querySelector(".composer-line.editing").classList.contains("hidden") && document.activeElement.id === "input"', 'Done should bring it back');
+    },
+  },
+  {
+    // A program that fills a terminal is opened in one, and says so before.
+    name: 'live-own-terminal',
+    state: withChat([{ role: 'command', id: 'c1', line: '!git rebase -i HEAD~3', markdown: '```text\nerror: Terminal is dumb, but EDITOR unset\n```', done: true, ok: false, at: 1772442000000, endedAt: 1772442000400 }]),
+    sessions,
+    async run(s) {
+      await s.wait(300);
+      await must(s, 'document.querySelector(".msg.command .notice").textContent.includes("needs a terminal of its own")', 'The output should lead to a terminal');
+      await s.type('!vim notes.md');
+      await s.wait(100);
+      await must(s, 'document.querySelector(".composer-line .line-text").textContent.startsWith("Needs a terminal of its own")', 'It should say so before Enter');
+      await s.shot();
+      const before = await s.js('window.__meccha.currentChat().messages.length');
+      await s.key('Enter');
+      await s.wait(200);
+      await must(s, `document.getElementById('input').value === '' && window.__meccha.currentChat().messages.length === ${before}`, 'Enter should open the terminal and leave the chat alone');
+    },
+  },
+  {
+    // "Ask me" for the clearer prompt: send it, change it, or send what was typed.
+    name: 'live-polish',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(300);
+      await give(s, { asks: [ask({ id: 'p1', kind: 'question', title: 'Polished prompt', text: 'Find every booking that the importer stored a day early in March, list them with the harbour they came from, and correct them. Keep the original date in the notes.', questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished', description: 'open it in the message box' }, { label: 'Send as typed' }] }] })] });
+      await s.wait(300);
+      await must(s, 'document.querySelectorAll(".ask-option").length === 3 && document.querySelector(".ask-body").textContent.includes("Keep the original date")', 'The whole prompt and three answers');
+      await s.shot();
     },
   },
   {

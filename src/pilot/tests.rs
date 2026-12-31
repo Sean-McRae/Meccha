@@ -944,7 +944,7 @@ async fn a_long_play_says_how_far_it_is_and_hands_back_what_it_has_when_stopped(
             let call = so_far::watched(&ctx, a.hub.call(&a.me, &input));
             let far = async {
                 while let Some(e) = rx.recv().await {
-                    let AgentEvent::ToolProgress { tail } = e else { continue };
+                    let AgentEvent::ToolProgress { tail, .. } = e else { continue };
                     lines.extend(tail);
                     if lines.last().and_then(|l| l.strip_prefix("played ")?.split(' ').next()?.parse::<f64>().ok()).is_some_and(|at| at > 1.5) {
                         break;

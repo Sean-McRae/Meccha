@@ -1,10 +1,23 @@
-// What Meccha sees of the computer or a page: the picture, with a mark where
-// it acts. Small in a row, large in a dialog that follows the work.
+// The window or page Meccha works in: its picture, with Meccha's own cursor. Small in a row, large in a dialog that follows the work.
 import { h } from '../ui/dom.js';
 import { openDialog } from '../ui/dialog.js';
 import { icon } from '../ui/icon.js';
+import { foxMark } from '../brand.js';
+import { toast } from '../ui/toast.js';
 
 const SOURCES = { computer: 'Your computer', browser: 'The browser' };
+
+/** Meccha's cursor: a pointer whose tip is where it acts. */
+function pointer() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 24');
+  svg.setAttribute('class', 'view-pointer');
+  svg.setAttribute('aria-hidden', 'true');
+  const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  shape.setAttribute('d', 'M1.5 1.5v17l4.6-4 3 6.9 3.3-1.5-3-6.7h6.1z');
+  svg.append(shape);
+  return svg;
+}
 
 /** Where the mark stands, in percent of the picture; null when nowhere in it. */
 export function markAt({ pointer, width, height }) {
@@ -28,14 +41,22 @@ async function load(path, size) {
 /** { el, update(view) }: a picture that changes without a flash of nothing between. */
 export function viewPicture({ size = 640 } = {}) {
   const img = h('img', { alt: '' });
-  const mark = h('span.view-mark', { hidden: true });
+  const mark = h('span.view-mark', { hidden: true }, pointer(), h('span.view-fox', foxMark(16)));
   const el = h('div.view-picture', img, mark);
   let asked = 0;
+  let clicked = null;
   return {
     el,
     async update(view) {
       const mine = (asked += 1);
-      const url = await load(view.path, size);
+      // An act without a new picture: the one there stays, only the mark moves.
+      const url = view.path ? await load(view.path, size) : img.src;
+      if (url && url !== img.src) {
+        // Shown once it can be drawn at once: nothing blinks between two pictures.
+        const next = new Image();
+        next.src = url;
+        await next.decode().catch(() => {});
+      }
       if (mine !== asked) return;
       el.classList.toggle('gone', !url);
       if (url) img.src = url;
@@ -43,11 +64,27 @@ export function viewPicture({ size = 640 } = {}) {
       const at = url && markAt(view);
       mark.hidden = !at;
       if (at) Object.assign(mark.style, at);
+      // The fox stays beside the cursor, on the side with room.
+      mark.classList.toggle('left', !!at && parseFloat(at.left) > 88);
+      if (at && view.click && view !== clicked) mark.append(h('span.view-click', { onanimationend: (ev) => ev.target.remove() }));
+      clicked = view;
     },
   };
 }
 
-export const viewWords = (view) => (view.what ? `${SOURCES[view.source] || 'The screen'}: ${view.what}` : SOURCES[view.source] || 'The screen');
+export const viewWords = (view) => {
+  const where = view.app || SOURCES[view.source] || 'The screen';
+  return view.what ? `${where}: ${view.what}` : where;
+};
+
+/** Only this brings the window to the front, never Meccha by itself. null when it cannot be done. */
+export function showWindowButton(view, chatId) {
+  if (!view.window || !chatId || !window.meccha.liveShowWindow) return null;
+  return h('button.btn.sm', { type: 'button', onclick: async () => {
+    const res = await window.meccha.liveShowWindow({ chat: chatId, window: view.window }).catch(() => null);
+    if (!res || !res.ok) toast((res && res.error) || 'This window is no longer there.', { tone: 'error' });
+  } }, 'Show window');
+}
 
 let large = null; // the open dialog, told of new pictures
 

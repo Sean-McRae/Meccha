@@ -1382,8 +1382,8 @@ Inside a store:
 - `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
   searchable, never listed in the view.
 - `inbox/`: subagents' Memory calls (and their note proposals) land here;
-  the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
-  consolidation). A claim that disagrees with the recorded value becomes an
+  the root merges them (`Memory action=merge_inbox`, `/memory accept`,
+  consolidation); `/memory leave` sets one aside under `inbox/left/`. A claim that disagrees with the recorded value becomes an
   open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
   episode with its inputs, outputs and rule; `Memory action=unmerge
   id=ep:…` reverses one by appending (old claim value back or the key
@@ -1577,9 +1577,9 @@ lesson asks `Forget "…"?` and removes it from the file and from the running
 session's prompt. Without a terminal it prints the same list.
 Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
-the MemorySearch results, `/memory consolidate` and `/memory inbox` run
-those steps and print one `✓` line with what changed (the inbox also lists
-learned-skill proposals), `/memory credit` every lesson, skill and used
+the MemorySearch results, `/memory consolidate` runs that step and prints
+one `✓` line with what changed, `/memory inbox` lists what helpers propose
+(learned skills too) and keeps nothing of it before `/memory accept <id|all>`, `/memory credit` every lesson, skill and used
 note with its id, source and record, `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
@@ -2356,7 +2356,7 @@ killing one requires a reason.
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
-| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; approve runs it now as you, always also allows calls like it for this mission |
+| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
@@ -4097,7 +4097,7 @@ One process has it at a time (a lock file beside it): a second session, and
 every run without a person (`-p`, the daemon, tests), gets a temporary
 profile that is deleted. Local pages keep their storage and service workers
 too, so `/browser private` (this session) or `"keep_logins": false` under
-`browser` (always; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
+`browser` (always, also `/config set browser-sign-ins keep-none`; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
 `/browser forget` deletes everything kept. Chrome is asked to end and given
 two seconds before it is killed, because it writes the last logins then.
 

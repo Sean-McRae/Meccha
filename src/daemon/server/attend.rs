@@ -198,8 +198,8 @@ impl Daemon {
     }
 
     /// The human approved or denied held action `h` of mission `id`. An
-    /// approval allows that exact call once: the agent is told to run it
-    /// again and the permission check lets it through. `always` allows calls
+    /// approval allows that one act: the agent is woken with it, looks again
+    /// and does it itself (`held::again`). `always` allows calls
     /// like it for the rest of the mission too.
     pub fn held(self: &Arc<Self>, id: &str, h: &str, approve: bool, always: bool) -> Result<()> {
         let record = self.mission(id).ok_or_else(|| anyhow!("no mission '{id}'"))?;
@@ -221,7 +221,7 @@ impl Daemon {
             (true, _) => return Err(anyhow!("{label} is approved one at a time")),
         };
         if in_file.is_some() {
-            super::super::held::resolve(&dir, &hid, if approve { "allowed" } else { "rejected" });
+            super::super::held::resolve(&dir, &hid, if approve { super::super::held::ALLOWED } else { "rejected" });
         }
         // The ledger's mirror, live or saved.
         let live = self.live.lock().unwrap().get(id).cloned();
@@ -254,10 +254,9 @@ impl Daemon {
             if crate::talk::held_pressed(&store, &hid).is_none() {
                 let _ = store.press(m.id, action, crate::talk::YOU);
             }
-            let line = if approve { "Approved by you · the mission runs it once." } else { "Denied by you · it will not run." };
-            let _ = crate::talk::post_resolved(&store, &m, action, line, true);
+            let _ = crate::talk::post_resolved(&store, &m, action, super::super::held::again::answer_line(approve), true);
         }
-        let text = held_note(&hid, &label, approve);
+        let text = super::super::held::again::answer_note(&hid, &label, approve);
         self.update(id, |r| r.event("held", format!("{hid} {} by the human", if approve { "approved" } else { "denied" })));
         self.steer(id, &text)
     }
@@ -395,24 +394,17 @@ pub(super) fn connection_id() -> u64 {
     CONNECTIONS.fetch_add(1, Ordering::Relaxed)
 }
 
-/// What the agent is told when the human answers held action `hid`.
-pub(crate) fn held_note(hid: &str, label: &str, approve: bool) -> String {
-    if approve {
-        format!("<held-action id=\"{hid}\" status=\"approved\">\nThe user approved {hid} {label}. Run that exact call again now: it is allowed once.\n</held-action>")
-    } else {
-        format!("<held-action id=\"{hid}\" status=\"denied\">\nThe user denied {hid} {label}. It will not run; do not retry it. {}\n</held-action>", crate::ui::DENIAL_GUIDANCE)
-    }
-}
-
 #[cfg(test)]
 mod held_note_tests {
+    use crate::daemon::held::again::answer_note;
+
     #[test]
     fn a_denied_held_action_says_the_decision_is_about_the_action() {
-        let denied = super::held_note("H1", "Bash(git push)", false);
+        let denied = answer_note("H1", "Bash(git push)", false);
         assert!(denied.contains("status=\"denied\"") && denied.contains(crate::ui::DENIAL_GUIDANCE), "{denied}");
-        assert!(!super::held_note("H1", "Bash(git push)", true).contains(crate::ui::DENIAL_GUIDANCE));
+        assert!(!answer_note("H1", "Bash(git push)", true).contains(crate::ui::DENIAL_GUIDANCE));
         // A person reading the messages sees what was decided, not the tag.
-        let said = |approve| crate::mission::said(&super::held_note("H1", "Bash(git push)", approve)).into_owned();
+        let said = |approve| crate::mission::said(&answer_note("H1", "Bash(git push)", approve)).into_owned();
         assert_eq!((said(true).as_str(), said(false).as_str()), ("approved Bash(git push)", "denied Bash(git push)"));
         assert_eq!(crate::mission::said("use <b>SQLite</b>"), "use <b>SQLite</b>");
         // Of an answer only the answer is theirs, whatever the mission wrote.

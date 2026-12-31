@@ -117,9 +117,15 @@ pub fn leave_for_good() {
 /// Stops a foreground command's whole group if the call is abandoned
 /// (interrupted turn, timeout). A command that finished keeps its group
 /// registered, so anything it left running is stopped when Meccha exits.
-struct GroupGuard {
+pub(crate) struct GroupGuard {
     pgid: Option<i32>,
-    finished: bool,
+    pub(crate) finished: bool,
+}
+
+impl GroupGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        Self { pgid: register_group(pid), finished: false }
+    }
 }
 
 impl Drop for GroupGuard {
@@ -642,7 +648,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             return ToolOutcome::err(format!("Failed to start {}: {err}. {}", meccha_sys::shell::name(), meccha_sys::shell::MISSING));
         }
     };
-    let mut group = GroupGuard { pgid: register_group(child.id()), finished: false };
+    let mut group = GroupGuard::new(child.id());
     let running = super::running::note(&ctx.session_dir, command, child.id(), None, &[&stdout_path, &stderr_path]);
     let started_at = chrono::Utc::now().to_rfc3339();
     // While it runs, show the command's latest lines live (main agent only),
@@ -693,7 +699,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
                     if tail != shown {
                         *PARTIAL_OUTPUT.lock().unwrap() = Some(tail.join("\n"));
                         if let Some(tx) = &live {
-                            let _ = tx.send(crate::agent::AgentEvent::ToolProgress { tail: tail.clone() });
+                            let _ = tx.send(crate::agent::AgentEvent::ToolProgress { call: ctx.call.clone(), tail: tail.clone() });
                         }
                         shown = tail;
                     }

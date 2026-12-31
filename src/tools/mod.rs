@@ -730,6 +730,8 @@ pub struct ToolContext {
     /// The model itself made this call: one that takes long may go on in the
     /// background. A program or another tool that called needs the result.
     pub long_goes_on: bool,
+    /// The id of the model's call that runs; empty outside one.
+    pub call: String,
 }
 
 impl ToolContext {
@@ -2488,6 +2490,7 @@ pub(crate) mod tests {
             interactive: false,
             event_tx: None,
             long_goes_on: false,
+            call: String::new(),
         }
     }
 

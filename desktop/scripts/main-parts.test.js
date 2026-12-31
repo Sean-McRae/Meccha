@@ -253,3 +253,80 @@ test('chats that cannot be read are set aside, and the person hears where', asyn
     names.forEach((n, i) => { require.cache[n] = kept[i]; });
   }
 });
+
+test('a draft in the person’s editor comes back when it is saved, whatever the editor makes of it', async () => {
+  const drafts = require('../main/drafts.js');
+  const res = await drafts.edit({ text: 'First\nSecond\n' });
+  assert.ok(res.ok);
+  assert.deepStrictEqual(opened.at(-1), ['open', 'Message to Meccha.txt']);
+  const file = path.join(work, 'drafts', res.id, 'Message to Meccha.txt');
+  assert.strictEqual(drafts.readDraft(file), 'First\nSecond');
+  // Saved as another file in its place, with a mark at the start and other line ends.
+  fs.writeFileSync(`${file}.new`, '\ufeffFirst\r\nThird\r\n');
+  fs.renameSync(`${file}.new`, file);
+  assert.deepStrictEqual(drafts.done({ id: res.id }), { ok: true, text: 'First\nThird' });
+  assert.ok(!fs.existsSync(path.dirname(file)));
+  assert.deepStrictEqual(drafts.done({ id: res.id }), { ok: true, text: null });
+
+  const left = path.join(work, 'drafts', 'left');
+  fs.mkdirSync(left);
+  drafts.clean();
+  assert.ok(fs.existsSync(left));
+  drafts.clean(Date.now() + 8 * 24 * 3600 * 1000);
+  assert.ok(!fs.existsSync(left));
+});
+
+test('a command goes to the person’s terminal as it was typed, and never through a command line', () => {
+  const { plan } = require('../main/terminal.js');
+  const command = `vim "a b" & echo '$HOME' %PATH%`;
+  let kept = '';
+  const write = (text, ending) => { kept = text; return `/kept/run.${ending}`; };
+  const here = { command, cwd: "/home/robin/it's here", write };
+  const win = plan({ ...here, platform: 'win32', env: {}, exists: () => false });
+  assert.ok(!win.args.join(' ').includes('vim') && win.env.MECCHA_TERMINAL_COMMAND === command);
+  const bash = plan({ ...here, cwd: 'C:\\code', platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, exists: (f) => /Git.bin.bash\.exe$/.test(f) });
+  assert.match(bash.args.at(-1), /^"start "Meccha" ".*bash\.exe" -li "\/kept\/run\.sh""$/);
+  assert.ok(kept.includes(`\n${command}\n`) && kept.includes("cd -- 'C:/code'"));
+  const mac = plan({ ...here, platform: 'darwin', env: {} });
+  assert.deepStrictEqual([mac.file, mac.args], ['/usr/bin/open', ['-a', 'Terminal', '/kept/run.command']]);
+  assert.ok(kept.includes(`cd -- '/home/robin/it'\\''s here'`));
+  const bin = path.resolve('/usr/bin');
+  const linux = plan({ ...here, platform: 'linux', env: { PATH: bin }, exists: (f) => f === path.join(bin, 'gnome-terminal') });
+  assert.deepStrictEqual(linux.args, ['--', '/kept/run.sh']);
+  assert.ok(plan({ ...here, platform: 'linux', env: { PATH: bin }, exists: () => false }).error);
+});
+
+test('on macOS replies are counted on the icon, without a bar', () => {
+  const ipc = require('../main/ipc.js');
+  const { setBusy } = require('../main/notify.js');
+  const bars = [];
+  const badges = [];
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  ipc.setWindow({ isDestroyed: () => false, setProgressBar: (value) => bars.push(value) });
+  electron.app.dock = { setBadge: (value) => badges.push(value) };
+  try {
+    for (const platform of ['darwin', 'win32']) {
+      Object.defineProperty(process, 'platform', { ...real, value: platform });
+      setBusy({ running: 2 });
+      setBusy({ running: 0 });
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+    delete electron.app.dock;
+    ipc.setWindow(null);
+  }
+  assert.deepStrictEqual(badges, ['2', '']);
+  assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
+});
+
+test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {
+  const file = path.join(work, 'photo.png');
+  fs.writeFileSync(file, 'a picture');
+  const image = { isEmpty: () => false, getSize: () => ({ width: 10, height: 10 }), toDataURL: () => 'data:image/png;base64,AA' };
+  let asked = 0;
+  electron.nativeImage.createThumbnailFromPath = () => { asked += 1; return new Promise(() => {}); };
+  electron.nativeImage.createFromPath = () => image;
+  assert.deepStrictEqual(await files.thumbnail({ path: file, size: 64 }), { ok: true, dataUrl: image.toDataURL() });
+  assert.deepStrictEqual(await files.thumbnail({ path: file, size: 96 }), { ok: true, dataUrl: image.toDataURL() });
+  assert.strictEqual(asked, 1, 'and it is not waited for again');
+});

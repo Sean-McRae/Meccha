@@ -40,6 +40,7 @@ impl SoFar {
 struct Going {
     state: Arc<AppState>,
     tx: Option<UnboundedSender<AgentEvent>>,
+    call: String,
     said: Mutex<Option<Instant>>,
 }
 
@@ -51,7 +52,7 @@ tokio::task_local! {
 /// when it ends, and stays when it is dropped itself.
 pub async fn watched<T>(ctx: &ToolContext, work: impl Future<Output = T>) -> T {
     ctx.state.so_far.set(None);
-    let going = Going { state: ctx.state.clone(), tx: ctx.event_tx.clone(), said: Mutex::default() };
+    let going = Going { state: ctx.state.clone(), tx: ctx.event_tx.clone(), call: ctx.call.clone(), said: Mutex::default() };
     let out = GOING.scope(going, work).await;
     ctx.state.so_far.set(None);
     out
@@ -71,7 +72,7 @@ pub fn says(line: impl FnOnce() -> String) {
         }
         *said = Some(Instant::now());
         if let Some(tx) = &g.tx {
-            let _ = tx.send(AgentEvent::ToolProgress { tail: vec![line()] });
+            let _ = tx.send(AgentEvent::ToolProgress { call: g.call.clone(), tail: vec![line()] });
         }
     });
 }

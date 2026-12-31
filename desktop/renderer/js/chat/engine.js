@@ -60,7 +60,7 @@ const call = async (name, payload) => {
 };
 
 /** Something is sent to a chat's session: from now on it has these settings. */
-async function toSession(name, chat, payload) {
+export async function toSession(name, chat, payload) {
   const life = lifeOf(chat.id);
   life.chat = chat;
   const start = startOf(chat);
@@ -452,7 +452,15 @@ const LIVE_LINES = {
   },
   view(chat, event) {
     const tool = toolOf(chat, event.tool_use_id);
-    const view = { source: event.source, path: event.path, width: event.width, height: event.height, pointer: Array.isArray(event.pointer) ? event.pointer : null, what: event.what || '', at: Date.now() };
+    // A line may say only what is new: the picture and the window are then those of before.
+    const before = ((tool && tool.views) || []).findLast((v) => v.source === event.source) || {};
+    const picture = event.path ? event : before;
+    const view = {
+      source: event.source, path: picture.path || null, width: picture.width, height: picture.height,
+      pointer: Array.isArray(event.pointer) ? event.pointer : null, click: !!event.click, what: event.what || '',
+      app: event.app ?? before.app ?? '', window: event.window ?? before.window ?? null,
+      wait: ['pause', 'window'].includes(event.wait) ? event.wait : '', at: Date.now(),
+    };
     if (tool) tool.views = [...(tool.views || []), view];
     const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
     emit('view', { chatId: chat.id, msg, toolId: tool ? tool.id : null, view });
@@ -466,6 +474,8 @@ const LIVE_LINES = {
       emit('chat', currentChat());
     }
     persist(chat.id);
+    const turn = turns.get(chat.id);
+    if (turn) turn.drafted = true;
     emit('draft', { chatId: chat.id, text });
   },
 };
@@ -516,6 +526,9 @@ function takeState(chat, event) {
   life.first = false;
   for (const name of names) if (has(name) && live[name] !== null && event[name] !== live[name] && event[name] !== life.sent[name] && !life.reset.delete(name)) own[name] = event[name];
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
+  const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
+  const waits = needs !== live.needs;
+  live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
   if (Array.isArray(event.agents)) {
     const listed = new Set(event.agents.map((a) => a.id));
@@ -531,6 +544,7 @@ function takeState(chat, event) {
     emit('chats');
   }
   if (has('trust')) setUntrusted(chat, event.trust === false || (!!event.trust && event.trust.trusted === false) || /^(restricted|untrusted)/i.test(String(event.trust)));
+  if (waits) emit('chats');
   emit('live', chat.id);
 }
 
@@ -611,6 +625,17 @@ function endTurn(chat, ctx, event) {
   chat.sessionId = event.session_id || lifeOf(chat.id).session || chat.sessionId;
   if (event.subtype === 'interrupted') ctx.stopping = true;
   finish(chat.id);
+  if (event.subtype === 'not_sent') takeBack(chat, ctx);
+}
+
+/** The message never reached the model: it is no part of the chat, and its words are in the message box. */
+function takeBack(chat, ctx) {
+  const said = chat.messages.find((m) => m.role === 'user' && m.id === ctx.id);
+  chat.messages = chat.messages.filter((m) => m !== ctx.msg && m !== said);
+  persist(chat.id);
+  emit('chat', currentChat());
+  emit('chats');
+  if (said && !ctx.drafted) emit('draft', { chatId: chat.id, text: said.text });
 }
 
 function takeResult(msg, event) {
@@ -694,7 +719,7 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
     life.gone.clear();
   }
   for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, markdown: text });
-  chat.live = { ...chat.live, status: 'closed', tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
+  chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
   if (chat.asks.length) {
     chat.asks = [];
     emit('ask', chat.id);

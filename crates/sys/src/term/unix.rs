@@ -127,6 +127,16 @@ pub fn size(stream: Stream) -> Option<(usize, usize)> {
     })
 }
 
+/// A program in the terminal behind `fd` reads a line and does not show it:
+/// a password. (An editor of its own shows nothing by itself either, but
+/// reads key by key.)
+pub fn reads_unseen(fd: std::os::unix::io::RawFd) -> bool {
+    // SAFETY: a termios of our own, filled by the call.
+    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::tcgetattr(fd, &mut modes) } == 0;
+    known && modes.c_lflag & libc::ECHO == 0 && modes.c_lflag & libc::ICANON != 0
+}
+
 /// [`size`] of the terminal this program was started from, with every
 /// stream sent elsewhere.
 pub fn size_of_console() -> Option<(usize, usize)> {
@@ -212,6 +222,30 @@ pub fn when_reader_leaves(gone: fn()) {
             return;
         }
     });
+}
+
+/// Standard input and output for a program that is led over them, taken out
+/// of everybody else's reach: whatever else reads finds nothing, whatever
+/// else prints (a library, a command that was started) goes to standard error.
+pub fn take_streams() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let own = |fd| {
+        // SAFETY: takes and returns numbers; the new one is nobody else's.
+        let own = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if own < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { std::fs::File::from_raw_fd(own) }) }
+    };
+    let (input, output) = (own(libc::STDIN_FILENO)?, own(libc::STDOUT_FILENO)?);
+    let nothing = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
+    // SAFETY: open descriptors of this process.
+    unsafe {
+        if libc::dup2(nothing.as_raw_fd(), libc::STDIN_FILENO) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 && libc::dup2(nothing.as_raw_fd(), libc::STDOUT_FILENO) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((input, output))
 }
 
 /// Text a program printed. Programs here print UTF-8.

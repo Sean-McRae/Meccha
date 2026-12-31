@@ -62,17 +62,35 @@ test('commands with a place of their own open it, those with words run', async (
   const { commandList, lineKind, placeOf } = await load();
   const list = commandList(LISTED);
   const place = (t) => placeOf(lineKind(t, list));
-  assert.deepEqual(place('/model'), { action: 'model.pick', arg: undefined });
+  assert.deepEqual(place('/model'), { action: 'model.pick', args: [] });
   assert.equal(place('/model sonata'), null);
   assert.equal(place('/tasks'), null, 'the person has their own command of that name');
-  assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', arg: 'tasks' });
+  assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', args: ['background'] });
   assert.equal(place('/constructor'), null);
 });
 
-test('one thing under two names, and the help of this window', async () => {
+test('what has a form opens it, and words behind a command go to the command', async () => {
   const { lineKind, placeOf } = await import('../renderer/js/composer/lines.js');
-  assert.deepEqual(placeOf(lineKind('/checkpoints')), { line: '/rewind' });
-  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', arg: undefined });
+  assert.deepEqual(placeOf(lineKind('/checkpoints')), { action: 'changes.show', args: ['prompts'] });
+  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', args: [] });
   assert.equal(placeOf(lineKind('/help undo')), null);
-  assert.equal(placeOf(lineKind('/memory')), null);
+  assert.equal(placeOf(lineKind('/mission pause')), null, 'said in so many words, it is done');
+  assert.deepEqual(placeOf(lineKind('/mission held')), { action: 'mission.show', args: ['held'] });
+  assert.deepEqual(placeOf(lineKind('/skills')), { action: 'settings.open', args: ['capabilities', 'skills'] });
+});
+
+test('a bare "/" offers what this person uses, then what most do', async () => {
+  const { commandList, oftenUsed, titleOfLine } = await load();
+  const list = commandList(['mission', 'plan', 'review', 'doctor', 'memory', 'exit'].map((name) => ({ name })));
+  assert.deepEqual(oftenUsed(list, ['doctor', 'exit', 'gone']).map((r) => r.command.name), ['doctor', 'mission', 'plan', 'review', 'memory']);
+  assert.equal(oftenUsed(commandList([{ name: 'one' }, { name: 'two' }])).length, 2, 'an unknown list is shown as it is');
+  assert.deepEqual(['/rewind', '/release-notes 2.1', '/constructor'].map(titleOfLine), ['Go back', 'Release notes', 'Constructor']);
+});
+
+test('a program that fills a terminal is known by its name, or by what it says without one', async () => {
+  const { needsTerminal, missedTerminal, lineKind, lineWords } = await import('../renderer/js/composer/lines.js');
+  for (const line of ['vim a.txt', 'FOO=1 nvim', 'cd src && htop', '/usr/bin/nano x', 'ssh host', 'ssh -p 22 host', 'python', 'sudo top']) assert.ok(needsTerminal(line), line);
+  for (const line of ['npm test', 'git log | less', 'ssh host ls', 'python x.py', 'echo 1 | python', 'top -b -n1', 'vim --version', 'echo vim', '']) assert.ok(!needsTerminal(line), line);
+  assert.ok(missedTerminal('the input device is not a TTY') && missedTerminal('Error opening terminal: unknown.') && !missedTerminal('12 tests passed'));
+  assert.match(lineWords(lineKind('!vim a.txt'), 'atlas').text, /Enter opens it there, in atlas/);
 });
