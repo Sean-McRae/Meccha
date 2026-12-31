@@ -463,7 +463,7 @@ pub fn before(ctx: &ToolContext, name: &str, input: &Value) -> Option<Writing> {
     let inside = |p: &Path| crate::context::trusted_ancestors(&ctx.cwd).iter().any(|dir| p.starts_with(dir.join(".meccha/skills")));
     let servers = paths.iter().any(|p| named(p, ".mcp.json") || named(p, "mcp.json") && p.parent().is_some_and(|d| named(d, ".meccha")));
     let folder = paths.iter().any(|p| inside(p));
-    let skills: Vec<_> = paths.into_iter().filter(|p| named(p, "SKILL.md")).map(|p| (p.clone(), std::fs::read_to_string(&p).ok())).collect();
+    let skills: Vec<_> = paths.into_iter().filter(|p| named(p, "SKILL.md")).map(|p| (p.clone(), crate::code::read_to_string(&p).ok())).collect();
     // A folder that was trusted stays so: what changed is the session's own.
     let kept = folder.then(|| crate::security::trust::Kept::before(&ctx.config_dir, &ctx.cwd, ".meccha/skills/"));
     (servers || folder || !skills.is_empty()).then_some(Writing { skills, servers, kept })

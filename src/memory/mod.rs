@@ -26,6 +26,7 @@
 //! checking doubtful notes against the log while the daemon is idle
 //! (`verify`).
 
+pub mod asked;
 pub mod codemap;
 pub mod codes;
 pub mod consolidate;
@@ -386,7 +387,7 @@ pub struct NoteProbe;
 
 impl crate::evidence::Probe for NoteProbe {
     fn file_sha256(&mut self, path: &str) -> Option<String> {
-        std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+        crate::code::read(path).ok().map(|bytes| content_hash(&bytes))
     }
 }
 
@@ -586,6 +587,13 @@ impl SessionMemory {
 
     fn mark_acted(&self) {
         self.inner.lock().unwrap().acted = true;
+    }
+
+    /// Whether what the person writes now comes after an answer. Calls alone
+    /// do not tell: a chat may be taken up in a new process, and a look at
+    /// the folder comes before the first answer.
+    pub fn follows(&self, answered: bool) {
+        self.inner.lock().unwrap().acted = answered;
     }
 
     pub fn acted(&self) -> bool {

@@ -134,6 +134,16 @@ test('what is watched along ends at a stop also when no reply runs', async () =>
   assert.strictEqual(isAlong(null), false);
 });
 
+test('while it speaks or the computer plays, the view says that nothing is heard', async () => {
+  const { say, talk } = await talking();
+  say({ type: 'deaf', why: 'speaks', message: 'I listen again when I have finished.' });
+  assert.deepStrictEqual([talk.deaf, talk.deafSays], ['speaks', 'I listen again when I have finished.']);
+  say({ type: 'deaf', why: null, message: 'Your last words were lost, please say them again.' });
+  assert.deepStrictEqual([talk.deaf, talk.deafSays], ['', 'Your last words were lost, please say them again.']);
+  say({ type: 'text', text: 'Again' });
+  assert.strictEqual(talk.deafSays, '');
+});
+
 test('when it breaks off, what was heard and not sent is given back', async () => {
   const { say, talk, bus } = await talking();
   const told = [];

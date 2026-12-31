@@ -76,7 +76,9 @@ managers, questions of the system) are black, and Meccha's too.
 **Its end.** The person's stop (the button, or Esc, also between turns), a plain
 "stop watching" before any model reads it, `on: false`, the end of the source
 or of the agent. `sign` shows it in the terminal, `watching` and `camera` in
-`state` of the [live protocol](../LIVE.md).
+`state` of the [live protocol](../LIVE.md). A spoken "stop" is not heard while
+the film can be: voice mode hears nothing as long as this computer plays
+something, and says so.
 
 **The camera itself.** On Windows it is read with the system's own Media
 Foundation (`camera_win.rs`), looked for only when a camera is wanted, since

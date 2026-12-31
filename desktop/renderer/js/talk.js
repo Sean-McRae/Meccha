@@ -7,7 +7,7 @@ import { toSession } from './chat/engine.js';
 import { voice, cancelVoice, offerModel } from './voice.js';
 import { stopReading } from './aloud.js';
 
-const NONE = { on: false, hands: 'free', held: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, heard: '', question: null, notice: '' };
+const NONE = { on: false, hands: 'free', held: false, id: null, chatId: null, state: '', large: true, live: '', theirs: '', own: '', speaks: false, heard: '', question: null, notice: '', deaf: '', deafSays: '' };
 export const talk = { ...NONE };
 
 const changed = () => emit('talk', talk);
@@ -77,9 +77,10 @@ const heard = {
   },
   text(event) {
     talk.live = String(event.text || '');
+    if (talk.live && !talk.deaf) talk.deafSays = '';
   },
   said(event) {
-    Object.assign(talk, { theirs: String(event.text || ''), live: '', own: '', heard: '' });
+    Object.assign(talk, { theirs: String(event.text || ''), live: '', own: '', heard: '', deafSays: talk.deaf ? talk.deafSays : '' });
   },
   speaks(event) {
     Object.assign(talk, { own: String(event.text || ''), speaks: true });
@@ -96,6 +97,11 @@ const heard = {
   },
   notice(event) {
     talk.notice = event.message ? String(event.message) : '';
+  },
+  // Nothing it hears counts now, and why: it speaks itself, or this computer plays something.
+  deaf(event) {
+    talk.deaf = event.why === 'speaks' || event.why === 'plays' ? event.why : '';
+    talk.deafSays = String(event.message || '');
   },
   needs_model(event) {
     over();

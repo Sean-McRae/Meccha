@@ -6,7 +6,6 @@
 // answer comes back the same way. Only on such a machine
 // (.github/workflows/talk.yml), never where a person could be in the room.
 
-const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -62,23 +61,19 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   await shot('voice-3-small');
   await holds('!talk.speaks && talk.state === "listening"', 40000);
 
-  // Speaking over its own voice: a number and no check, until the sound of
-  // the loudspeaker is taken out.
-  const stop = process.env.MECCHA_TALK_STOP;
-  if (stop && fs.existsSync(stop)) {
-    await wait(1500);
-    play(question(4));
-    if (await holds('talk.speaks', 30000)) {
-      await wait(1500);
-      const from = Date.now();
-      play(stop);
-      numbers.voiceStopHeard = await holds('!talk.speaks && talk.state !== "speaking"', 6000);
-      numbers.voiceStopMs = Date.now() - from;
-    }
-  }
+  // While it speaks it listens to nobody, and says so; a click silences it.
+  await wait(1500);
+  play(question(4));
+  check('it speaks once more', await holds('talk.speaks', 30000), await talk('talk'));
+  check('it says that it does not listen meanwhile', await holds('talk.deaf === "speaks" && talk.deafSays.includes("Esc")', 1500), await talk('talk'));
+  const from = Date.now();
+  await js(`import('./js/talk.js').then((t) => t.tellTalk('hush')); 1`);
+  check('a click silences it', await holds('!talk.speaks', 2000), await talk('talk'));
+  numbers.voiceHushMs = Date.now() - from;
+  check('and then it listens again', await holds('!talk.deaf && talk.state === "listening"', 20000), await talk('talk'));
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
-  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) <= 5, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
+  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 }
 
 module.exports = { voice };

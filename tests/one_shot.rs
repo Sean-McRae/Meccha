@@ -90,6 +90,12 @@ fn run(dir: &Path, address: &str, limit: Option<&str>) -> (Output, Duration) {
 
 /// The same with this X display, or without a desktop.
 fn run_at(dir: &Path, address: &str, limit: Option<&str>, display: Option<&str>) -> (Output, Duration) {
+    said(dir, address, limit, display, &["make it"])
+}
+
+/// The same with these words, and `--continue` before them where the chat
+/// goes on.
+fn said(dir: &Path, address: &str, limit: Option<&str>, display: Option<&str>, words: &[&str]) -> (Output, Duration) {
     let (config, work) = (dir.join("config"), dir.join("work"));
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&work).unwrap();
@@ -98,7 +104,7 @@ fn run_at(dir: &Path, address: &str, limit: Option<&str>, display: Option<&str>)
     let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
         .args(["-p", "--dangerously-skip-permissions"])
         .args(limit.iter().flat_map(|l| ["--time-limit", l]))
-        .arg("make it")
+        .args(words)
         .current_dir(&work)
         .env("MECCHA_CONFIG_DIR", &config)
         .env("HOME", dir)
@@ -178,6 +184,23 @@ fn a_desktop_is_found_by_the_model_itself_and_only_where_there_is_one() {
     let asked = asked.lock().unwrap();
     assert!(can_load(&asked[0], "Browser") && !can_load(&asked[0], "Computer"), "not listed on a server");
     assert!(asked[1].contains("Computer needs a desktop") && asked[1].contains("command line"));
+}
+
+/// What the person had to add the last time is there when they ask again, in
+/// another chat and another process; and only then.
+#[test]
+fn what_was_added_the_last_time_comes_along_when_the_same_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, asked) = model(vec![text("The plan is ready."), text("Sunday is out."), text("The plan is ready."), text("Written.")]);
+    let plan = "make the plan for our kitchen this week out of the orders, which meal on which day";
+    for words in [&[plan][..], &["--continue", "on sundays we are closed, leave sunday out"], &[plan], &["write a sign for the door, the oven is broken"]] {
+        let (out, _) = said(dir.path(), &address, None, None, words);
+        assert!(out.status.success(), "{out:?}");
+    }
+    let asked = asked.lock().unwrap();
+    let heard: Vec<bool> = asked.iter().map(|body| body.contains("asked_before")).collect();
+    assert_eq!(heard, [false, false, true, false], "{}", asked[2]);
+    assert!(asked[2].contains("on sundays we are closed"));
 }
 
 #[test]

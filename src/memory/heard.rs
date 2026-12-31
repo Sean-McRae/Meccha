@@ -63,7 +63,7 @@ pub fn hear(cwd: &Path, session: &str, text: &str) {
     if text.chars().count() < *SENTENCE.start() || text.starts_with('/') {
         return;
     }
-    let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(&super::codes::without(text), PIECE) };
+    let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(&super::codes::for_another_chat(text), PIECE) };
     let Ok(line) = serde_json::to_string(&row) else { return };
     let path = store(cwd).join(FILE);
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(cwd));

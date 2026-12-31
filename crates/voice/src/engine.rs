@@ -16,8 +16,9 @@ use super::model::{Error, Request, SpeechModel};
 use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
+use super::talk::own_voice::{Covered, Deaf, OwnVoice};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, Beside, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
+use super::{download, env, server, Backend, Beside, Deafened, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
@@ -25,6 +26,9 @@ const TAIL: Duration = Duration::from_millis(250);
 /// Silence that may be the end: what was said so far is told
 /// ([`Event::SoFar`]). The last pass over the words begins then as well.
 const HALT: Duration = Duration::from_millis(250);
+/// So many frames of speech are a word; fewer are the first moment of what
+/// this computer begins to play.
+const WORD: usize = 4;
 /// Nobody has spoken for this long: the microphone does not stay open.
 const ABANDONED: Duration = Duration::from_secs(300);
 /// The model leaves memory after this long without use.
@@ -76,6 +80,10 @@ struct Queue {
     speech: Vec<bool>,
     /// What was played beside it.
     beside: Vec<Beside>,
+    /// Frames of speech in what is not told as said yet.
+    voiced: usize,
+    /// What was heard before this sound is to be thrown away.
+    drops: bool,
     /// When the last of it came.
     at: Option<Instant>,
     /// The microphone is closed; nothing more will come.
@@ -213,6 +221,10 @@ impl<P: Parts> Engine<P> {
     /// Records until stop, cancel, long silence, or a microphone that is gone
     /// for good. The microphone is closed when this returns or panics.
     fn record(&self, options: &Listen, out: &Output, queue: &Mutex<Queue>) -> Result<(), VoiceError> {
+        // Its own voice first fades away, or the first words would be lost.
+        while options.own.as_ref().is_some_and(|own| own.is_heard()) && !out.stopped() && !out.cancelled() {
+            out.wait(Duration::from_millis(20));
+        }
         // The microphone first: what is said while the detector loads waits
         // in the sound system.
         let mut source = self.0.open(options.microphone.clone().or_else(|| self.0.preferred()).as_deref())?;
@@ -222,6 +234,10 @@ impl<P: Parts> Engine<P> {
         let mut channel = OneChannel::default();
         let mut resampler = Resampler::new(source.rate());
         let mut echo = options.played.map(Echo::new);
+        let mut unknown = false;
+        let mut deaf = Deaf::default();
+        // Half of it is thrown away, and with a key held it is one thing.
+        let mut spoilt = false;
         let (mut levels, mut frames): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
         // Speech starts at once and ends after a moment without it, so the
         // state does not flicker between words.
@@ -257,17 +273,49 @@ impl<P: Parts> Engine<P> {
             };
             let new = match &mut echo {
                 Some(echo) => {
-                    if let Some(why) = echo.unknown() {
-                        let message = format!("What this computer plays is heard as well, use a headset ({why})");
+                    // Nothing came of its own voice, long after it.
+                    let silent = |own: &Arc<OwnVoice>| !own.is_near() && own.began().is_some_and(|began| !echo.heard_since(began));
+                    let why = echo.unknown().or_else(|| options.own.as_ref().is_some_and(silent).then(|| "the system gives only silence; on a Mac, allow Meccha to hear the sound under Privacy & Security".into()));
+                    if let Some(why) = why.filter(|_| !std::mem::replace(&mut unknown, true)) {
+                        let message = format!("I cannot tell what this computer plays, and a film could speak for you: allow things with a click, and use a headset ({why})");
                         out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
                     }
-                    echo.take(&new)
+                    echo.take(new)
                 }
                 None => new,
             };
+            // It is known to be silent only where its own voice was heard.
+            let hears = |echo: &Echo| options.own.as_ref().is_some_and(|own| own.began().is_some_and(|began| echo.heard_since(began)));
+            let beside = match &echo {
+                Some(echo) if echo.beside() != Beside::Silent || hears(echo) => echo.beside(),
+                _ => Beside::Unknown,
+            };
+            let covered = options.own.as_ref().and_then(|own| match (own.is_heard(), beside) {
+                (true, _) => Some(Covered::OwnVoice),
+                (false, Beside::Sounds) if own.is_near() => Some(Covered::OwnVoice),
+                (false, Beside::Sounds) => Some(Covered::Loudspeaker),
+                _ => None,
+            });
+            let before = deaf.why();
+            if let Some(why) = covered {
+                let mut cut = false;
+                if before.is_none() {
+                    let mut queue = locked(queue);
+                    cut = queue.voiced >= WORD;
+                    (queue.voiced, queue.drops) = (0, true);
+                    queue.sound.clear();
+                    queue.speech.clear();
+                    queue.beside.clear();
+                    spoilt |= cut && options.goes_on.is_none();
+                }
+                deaf.begins(why, cut);
+                if before != Some(why) {
+                    out.send(Event::Deaf(Some(Deafened { why, cut })));
+                }
+            }
             levels.extend_from_slice(&new);
             for part in levels.chunks_exact(LEVEL) {
-                let level = level(part, speaking);
+                let level = level(if deaf.why().is_some() { &[0.0; LEVEL] } else { part }, speaking);
                 out.level(level);
                 condition.hear(part, speaking, Instant::now());
             }
@@ -278,9 +326,12 @@ impl<P: Parts> Engine<P> {
             frames.extend_from_slice(&new);
             let whole = frames.len() - frames.len() % FRAME;
             let mut speech = Vec::with_capacity(whole / FRAME);
-            let beside = echo.as_ref().map_or(Beside::Unknown, Echo::beside);
-            for frame in frames[..whole].chunks_exact(FRAME) {
-                let probability = detector(frame);
+            for frame in frames[..whole].chunks_exact_mut(FRAME) {
+                let mut probability = detector(frame);
+                if deaf.takes(covered.is_some(), probability > super::live::SPEECH) || spoilt {
+                    frame.fill(0.0);
+                    probability = 0.0;
+                }
                 speech.push(probability > super::live::SPEECH);
                 quiet = if probability > super::live::SPEECH { Duration::ZERO } else { quiet + frame_time };
                 let now = probability > 0.5 || (speaking && quiet < Duration::from_millis(350));
@@ -290,22 +341,26 @@ impl<P: Parts> Engine<P> {
                     out.send(Event::State(if now { State::Speech } else { State::Listening }));
                 }
             }
+            if covered.is_none() && before.is_some() && deaf.why().is_none() {
+                out.send(Event::Deaf(None));
+            }
             if whole > 0 {
                 let mut queue = locked(queue);
                 queue.sound.extend(frames.drain(..whole));
                 queue.beside.extend(speech.iter().map(|_| beside));
+                queue.voiced += speech.iter().filter(|s| **s).count();
                 queue.speech.extend(speech);
                 queue.at = Some(Instant::now());
             }
         }
         drop(source);
         frames.extend(resampler.finish());
-        if !frames.is_empty() {
+        if !frames.is_empty() && deaf.why().is_none() && !spoilt {
             frames.resize(frames.len().next_multiple_of(FRAME), 0.0);
             let speech = frames.chunks_exact(FRAME).map(|f| detector(f) > super::live::SPEECH).collect::<Vec<_>>();
             let mut queue = locked(queue);
             queue.sound.extend(frames);
-            queue.beside.extend(speech.iter().map(|_| echo.as_ref().map_or(Beside::Unknown, Echo::beside)));
+            queue.beside.extend(speech.iter().map(|_| Beside::Unknown));
             queue.speech.extend(speech);
         }
         Ok(())
@@ -341,21 +396,32 @@ impl<P: Parts> Engine<P> {
         // The last speech before the halt that was told.
         let mut told = None;
         loop {
-            let (sound, speech, beside, closed, at) = {
+            let (sound, speech, beside, closed, at, drops) = {
                 let mut queue = locked(queue);
-                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), std::mem::take(&mut queue.beside), queue.closed, queue.at)
+                let drops = std::mem::take(&mut queue.drops);
+                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), std::mem::take(&mut queue.beside), queue.closed, queue.at, drops)
             };
             if out.cancelled() {
                 return;
             }
             samples += sound.len();
             let idle = sound.is_empty();
+            if drops {
+                dictation = dictation.drop_all();
+                if let Some((from, _)) = said.over(at.unwrap_or_else(Instant::now)) {
+                    out.send(Event::Said(Transcript::default(), from));
+                }
+            }
             dictation.add(&sound, &speech);
             said.hear(&speech, &beside);
             if closed {
                 break;
             }
             let mut worked = dictation.work();
+            // Something began to sound meanwhile: half of what they said.
+            if locked(queue).drops && worked.is_ok() {
+                continue;
+            }
             let quiet = said.quiet();
             if let (Some(pause), Some(quiet), Ok(new)) = (options.goes_on, quiet, &worked) {
                 if quiet >= pause(&dictation.shown().text()) {
@@ -365,6 +431,7 @@ impl<P: Parts> Engine<P> {
                     worked = dictation.take(Upto::End).map(|words| {
                         let words: Vec<Word> = words.into_iter().map(|timed| timed.word).collect();
                         if let Some((from, to)) = said.over(at.unwrap_or_else(Instant::now)) {
+                            locked(queue).voiced = 0;
                             let text: String = words.iter().map(|w| w.text.as_str()).collect();
                             out.send(Event::Said(Transcript { text: text.trim().to_string(), words, recorded: to - from, beside: said.beside.unwrap_or_default() }, from));
                         }

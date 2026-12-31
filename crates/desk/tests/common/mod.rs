@@ -148,6 +148,7 @@ timed! {
     unfold(id: &str) -> Got<bool>;
     trouble() -> Option<String>;
     capture(area: Rect) -> Got<Picture>;
+    taken() -> Option<Instant>;
     portrait(window: u64) -> Got<Option<Picture>>;
     stirred(most: std::time::Duration) -> Stirred;
     notices() -> Got<Vec<Window>>;

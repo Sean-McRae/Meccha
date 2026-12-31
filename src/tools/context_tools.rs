@@ -30,6 +30,8 @@ struct Requests {
     /// Short notes the model wrote for itself; carried verbatim across the
     /// next compaction and every one after it.
     notes: Vec<String>,
+    /// What the session is to be called from now on.
+    title: Option<String>,
 }
 
 static SNAPSHOTS: Mutex<Option<HashMap<String, Snapshot>>> = Mutex::new(None);
@@ -71,7 +73,8 @@ pub fn status_def() -> ToolDef {
             "type": "object",
             "properties": {
                 "clear": {"type": "array", "items": {"type": "string"}, "description": "Tool-result ids (from a previous ContextStatus) to clear from context."},
-                "note": {"type": "string", "description": "One short note to yourself, kept word for word across compaction (for example the open decision, the failing test, the next exact step)."}
+                "note": {"type": "string", "description": "One short note to yourself, kept word for word across compaction (for example the open decision, the failing test, the next exact step)."},
+                "title": {"type": "string", "description": "What this session is called from now on."}
             }
         }),
     )
@@ -113,6 +116,22 @@ async fn status_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         snapshot.turns,
         snapshot.compactions
     );
+    let spent = ctx.state.total_usage();
+    out.push_str(&format!(
+        "\nThis session so far, helpers included: {} tokens read, {} of them from the cache, and {} written.",
+        super::thousands((spent.input_tokens + spent.cache_creation_input_tokens + spent.cache_read_input_tokens) as usize),
+        super::thousands(spent.cache_read_input_tokens as usize),
+        super::thousands(spent.output_tokens as usize)
+    ));
+    if let Some(title) = input.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
+        if ctx.depth == 0 {
+            let title = super::truncate_text(title, 120);
+            REQUESTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(ctx.session_id.clone()).or_default().title = Some(title.clone());
+            out.push_str(&format!("\nThis session is called \"{title}\" from your next step on."));
+        } else {
+            out.push_str("\nOnly the main agent names the session.");
+        }
+    }
     if !snapshot.largest.is_empty() {
         out.push_str("\nLargest tool results in context (id · tool · ~tokens):");
         for (id, name, chars) in &snapshot.largest {
@@ -139,6 +158,11 @@ async fn status_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.push_str("\nContextStatus(note=\"…\") keeps a line to yourself word for word across compaction.");
     ToolOutcome::ok(out)
+}
+
+/// What `session` is to be called, taken once.
+pub fn take_title(session: &str) -> Option<String> {
+    REQUESTS.lock().unwrap().as_mut()?.get_mut(session)?.title.take()
 }
 
 /// Keep the note in `input` for the next compactions of `session`, and give

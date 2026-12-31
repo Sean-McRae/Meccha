@@ -157,6 +157,18 @@ module.exports = [
       await shot('ask');
     },
   }),
+  settings('security-left-out', 'security', {
+    commands: {
+      '/security settings': { markdown: '✓ Taken · it counts from the next session', ask: { kind: 'question', title: 'New in your settings', text: 'These did not come in through Meccha. You may have written them, or a program or an agent did.\n\nstarts the tool server issues\nallows Bash(npm test)', questions: [{ header: '', question: '', other: false, options: [{ label: 'Leave them out', description: 'They stay in the file and do nothing; /security settings brings them up again' }, { label: 'Take them', description: 'If you wrote them yourself, or want them' }] }] } },
+      '/security': { markdown: '', data: { kind: 'security', facts: [{ name: 'folder', value: 'trusted' }, { name: 'your settings', value: '2 left out, not set by you in Meccha · /security settings' }, { name: 'secrets', value: 'none found' }], sources: [], hosts: [], secrets: 0, restricted: [] } },
+    },
+    async act({ js, wait, shot }) {
+      await shot();
+      await js(press('See what it is'));
+      await wait(350);
+      await shot('ask');
+    },
+  }),
   settings('security-forget', 'security', { async act({ js, wait, shot }) { await js(press('Delete all sign-ins')); await wait(300); await shot(); } }),
   settings('security-changed', 'security', { answers: { auditLog: { ok: true, whole: false, problem: 'line 212 of 2026-03.jsonl does not follow from the one before', events: [] }, folderTrusted: { ok: true, folders: [] } }, async act({ js, wait, shot }) { await js(bottom); await wait(80); await shot(); } }),
   settings('checkup-bad', 'checkup', { answers: { checkUp: { ok: true, well: false, version: '0.23.0', server: { ok: false, address: 'http://127.0.0.1:8080/v1', models: 0, error: 'network error: error sending request for url (http://127.0.0.1:8080/v1/models): Connection refused (os error 10061)' }, model: { name: 'etude-code-32b', listed: true }, chat: { ok: null }, tools: { ok: false }, connectors: { ok: true, count: 0, servers: [] }, counts: { skills: 3, helpers: 10, commands: 0, instructions: 0 }, warnings: ['Restricted folder: its hooks and skills are ignored until you trust it · meccha trust'] } } }),

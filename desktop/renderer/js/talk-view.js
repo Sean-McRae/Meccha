@@ -20,7 +20,9 @@ import { createListenLine, createWatchLine } from './composer/control-line.js';
 
 const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
 /** What is going on, in words. */
-const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : STATES[talk.state] || 'Voice mode');
+const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : talk.deaf === 'plays' && talk.state === 'listening' ? 'Not listening' : STATES[talk.state] || 'Voice mode');
+/** The same where there is no room for more. */
+const signWords = () => (talk.deaf && talk.state === 'speaking' ? 'Speaking, not listening' : stateWords());
 const FOX = { preparing: 'listen', listening: 'listen', hearing: 'hear', thinking: 'think', speaking: 'speak', muted: 'muted' };
 
 async function begin() {
@@ -95,9 +97,10 @@ export function talkSign() {
   const what = h('span.control-what.truncate', { dir: 'auto' });
   const mute = muteButton();
   const open = h('button.btn.quiet.sm', { type: 'button', onclick: () => { if (!talksHere()) openChat(talk.chatId); showLarge(true); } }, 'Show');
+  const quiet = h('button.btn.quiet.sm.hidden', { type: 'button', onclick: () => tellTalk('hush') }, 'Be quiet');
   const end = h('button.btn.sm', { type: 'button', onclick: () => tellTalk('stop') }, 'End');
   mute.button.classList.add('sm');
-  const el = h('div.control-line.talk-sign.hidden', { role: 'group', 'aria-label': 'Voice mode' }, h('span.control-mark', icon('audio-lines', 16)), h('span.grow', h('span', { role: 'status' }, words), what), wave.el, mute.button, open, end);
+  const el = h('div.control-line.talk-sign.hidden', { role: 'group', 'aria-label': 'Voice mode' }, h('span.control-mark', icon('audio-lines', 16)), h('span.grow', h('span', { role: 'status' }, words), what), wave.el, quiet, mute.button, open, end);
   let shown = false;
   const draw = () => {
     const now = talk.on && !(talksHere() && talk.large);
@@ -108,8 +111,9 @@ export function talkSign() {
       wave.run(now);
     }
     if (!now) return;
-    set(words, stateWords());
-    set(what, talk.live || (talk.speaks && talk.own) || doing() || (talksHere() ? '' : (talkChat() || {}).title || ''));
+    set(words, signWords());
+    quiet.classList.toggle('hidden', !talk.speaks);
+    set(what, talk.live || (talk.speaks && talk.own) || talk.deafSays || doing() || (talksHere() ? '' : (talkChat() || {}).title || ''));
     wave.speaking(talk.state === 'hearing');
     mute.draw();
   };
@@ -136,8 +140,8 @@ function installSign() {
     const look = document.documentElement.dataset; // theme.js sets it
     const { levels, voice } = loud;
     const now = {
-      on: true, state: stance(work), title: talk.hands === 'key' && talk.state === 'muted' ? 'Hold the microphone and speak' : stateWords(), holds: talk.hands === 'key',
-      words: (talk.question && talk.question.say) || talk.live || (talk.speaks && talk.own) || work || talk.notice || talk.theirs,
+      on: true, state: stance(work), title: talk.hands === 'key' && talk.state === 'muted' ? 'Hold the microphone and speak' : signWords(), holds: talk.hands === 'key',
+      words: (talk.question && talk.question.say) || talk.live || (talk.speaks && talk.own) || talk.deafSays || work || talk.notice || talk.theirs,
       muted: talk.state === 'muted', speaks: talk.speaks, dark: look.theme === 'dark', calm: look.motion === 'reduced',
     };
     const key = JSON.stringify(now);
@@ -260,7 +264,7 @@ export function installTalk() {
     // A question stands in its own frame, once.
     set(ui.own, talk.live || talk.question ? '' : talk.own);
     set(ui.work, work);
-    set(ui.notice, talk.heard || talk.notice);
+    set(ui.notice, talk.deafSays || talk.heard || talk.notice);
     ui.mute.draw();
     ui.camera.draw();
     ui.sees.draw();

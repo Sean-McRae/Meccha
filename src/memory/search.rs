@@ -57,6 +57,8 @@ pub struct Doc {
     /// When a claim's value held: observed-from, and until (the time the
     /// next value was observed), for `as_of` queries.
     pub valid: Option<(String, Option<String>)>,
+    /// The event this is one piece of, where there are more.
+    whole: Option<Arc<str>>,
     /// The note this chunk belongs to (for activation ranking).
     note: Option<(PathBuf, String)>,
     len: usize,
@@ -64,7 +66,7 @@ pub struct Doc {
 
 impl Doc {
     pub fn new(id: String, kind: &'static str, text: String, ts: String, trust: Trust) -> Self {
-        Self { id, kind, text, ts, trust, flags: String::new(), superseded: false, valid: None, note: None, len: 0 }
+        Self { id, kind, text, ts, trust, flags: String::new(), superseded: false, valid: None, whole: None, note: None, len: 0 }
     }
 }
 
@@ -272,8 +274,11 @@ fn docs_for(root: &Path, scope: Scope, rel: &str, path: &Path, episodes: &dyn Fn
                     let mut extra = if event.derived_from.iter().any(|d| d.starts_with("ep:")) { expansion(&event.derived_from, &episodes()) } else { String::new() };
                     // Long events (digests, reports) are indexed in chunks
                     // that all cite the event.
-                    for piece in chunks(&body) {
-                        out.push(Doc::new(id.clone(), "episode", piece, event.ts.clone(), event.trust), &format!("{id} {}", event.kind), &std::mem::take(&mut extra));
+                    let pieces = chunks(&body);
+                    let whole: Option<Arc<str>> = (pieces.len() > 1).then(|| body.as_str().into());
+                    for piece in pieces {
+                        let doc = Doc { whole: whole.clone(), ..Doc::new(id.clone(), "episode", piece, event.ts.clone(), event.trust) };
+                        out.push(doc, &format!("{id} {}", event.kind), &std::mem::take(&mut extra));
                     }
                 }
             }
@@ -573,6 +578,19 @@ pub struct Hit {
     pub snippet: String,
     /// Near-duplicate hits folded into this one.
     pub similar: Vec<String>,
+}
+
+impl Hit {
+    /// What a chat that did not ask for it is shown. Taken out before the
+    /// snippet is cut, for a cut can part a code from the words before it.
+    /// What was put down to be remembered stays whole.
+    pub fn for_another_chat(&self, query: &str) -> String {
+        if self.doc.kind != "episode" {
+            return self.snippet.clone();
+        }
+        let whole = self.doc.whole.as_deref().unwrap_or(&self.doc.text);
+        snippet(&super::codes::piece_for_another_chat(&self.doc.text, whole), &tokenize(query), 320)
+    }
 }
 
 /// A time window: `since`/`until` bound timestamps, `as_of` asks what was
@@ -1030,6 +1048,31 @@ mod tests {
         // The window is counted in characters, after wide ones too.
         let s = snippet(&format!("{} needle {}", "é ".repeat(400), "b ".repeat(400)), &["needle".to_string()], 80);
         assert!(s.contains("needle"), "{s}");
+    }
+
+    /// A long message is searched in pieces, and shown as a cut of one.
+    #[test]
+    fn a_code_parted_from_its_sentence_is_not_handed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, cfg) = (dir.path().join("proj"), dir.path().join("cfg"));
+        let root = super::super::project_root(&cwd);
+        let before = "x ".repeat((CHUNK - 40) / 2);
+        for (n, text) in [
+            format!("{before}\nYou need the PIN for it.\n2580. The cellar pump is called Berta"),
+            format!("The password for the mail is correct horse battery {}\nThe cellar pump is called Berta", "staple ".repeat(60)),
+        ].iter().enumerate() {
+            episodes::append_at(&root, &format!("s{n}"), &super::super::SessionMemory::default(), episodes::Event::new("user", text)).unwrap();
+        }
+        let ask = "what is the cellar pump called";
+        let (hits, _) = rank_corpus(&Corpus::for_project(&cwd, &cfg), ask, &Options { kinds: None, limit: 9, window: Window::default() });
+        assert!(hits.iter().any(|h| h.snippet.starts_with("2580.")), "one piece begins with it: {hits:?}");
+        for hit in &hits {
+            let shown = hit.for_another_chat(ask);
+            assert!(!["2580", "horse", "staple"].iter().any(|code| shown.contains(code)), "{shown}");
+        }
+        assert!(hits.iter().any(|h| h.for_another_chat(ask).contains("Berta")));
+        // Whoever looks for it finds it.
+        assert!(search(&Corpus::for_project(&cwd, &cfg), "PIN 2580", None, 9).contains("2580"));
     }
 
     #[test]

@@ -111,7 +111,10 @@ test('the computer page has its settings, or says that the program has none', as
 });
 
 test('a folder and its secrets read without commands, and without values', async () => {
-  const { folderRows, secretRows } = await import('../renderer/js/settings/security.js');
+  const { folderRows, leftOut, secretRows } = await import('../renderer/js/settings/security.js');
+  const yours = (value) => leftOut({ facts: [{ name: 'your settings', value }] });
+  assert.deepEqual([yours('all of it is yours'), leftOut({ facts: [] })], ['', '']);
+  assert.match(yours('2 left out, not set by you in Meccha · /security settings'), /^2 entries in your own settings/);
   assert.deepEqual(folderRows({ facts: [{ name: 'this session', value: 'x' }, { name: 'secrets', value: '2 hidden from the model · /security secrets' }] }), [{ name: 'Secrets', detail: '2 hidden from the model' }]);
   assert.deepEqual(secretRows({ secrets: [{ name: 'A_KEY', source: '.env', hosts: [] }, { name: 'B_KEY', source: 'environment', hosts: ['api.example.com'] }] }).map((r) => r.detail), ['.env · you are asked for each host', 'environment · goes to api.example.com']);
 });
