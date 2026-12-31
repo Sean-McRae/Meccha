@@ -105,6 +105,18 @@ pub fn report(runtime: &Runtime) -> (Vec<(&'static str, String)>, Value) {
         }
     };
     rows.push(("sampling", format!("{sampling}{}", src("sampling.temperature"))));
+    if let Some(said) = probe.as_ref().and_then(|r| r.samples(model)) {
+        let mut parts = vec![format!("temperature {}", said.temperature)];
+        parts.extend(said.top_p.map(|v| format!("top_p {v}")));
+        parts.extend(said.min_p.map(|v| format!("min_p {v}")));
+        parts.extend(said.top_k.map(|v| format!("top_k {v}")));
+        let used = match (said.greedy(), p.sampling.follow_server) {
+            (true, _) => "greedy, not used",
+            (_, true) => "used where you set nothing",
+            _ => "not used: sampling.follow_server is off",
+        };
+        rows.push(("server samples", format!("{} ({used})", parts.join(" · "))));
+    }
     let levels: Vec<&str> = p.effort.levels.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str()).collect();
     let effort = match plan.effort {
         Some(e) if p.effort.patch(e).is_some() => format!("{} (sent)", e.as_str()),

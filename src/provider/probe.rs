@@ -269,6 +269,83 @@ mod tests {
         assert_eq!(resolved.source("sampling.mode"), "model:qwen3");
     }
 
+    /// How a server is asked to sample that says `list`, `props` and `show` of
+    /// itself, with `sampling` in the person's settings.
+    async fn sent(list: Value, props: Option<Value>, show: Option<Value>, sampling: Value) -> Value {
+        let server = MockServer::start(vec![]).await;
+        let mut item = json!({"id": "house-model", "object": "model", "owned_by": if show.is_some() { "library" } else { "house" }});
+        item.as_object_mut().unwrap().extend(list.as_object().unwrap().clone());
+        server.route("/v1/models", json!({"object": "list", "data": [item]}));
+        if let Some(props) = props {
+            server.route("/props", json!({"default_generation_settings": props, "total_slots": 1}));
+        }
+        if let Some(show) = show {
+            server.route("/api/show", json!({"parameters": show}));
+        }
+        let config = ProviderConfig { protocol: Protocol::Openai, base_url: server.url.clone(), auth: Some("none".into()), model: "house-model".into(), profile: Some(json!({"sampling": sampling})), ..ProviderConfig::default() };
+        let client = ProviderClient::new(config).unwrap();
+        client.models.set_probe(client.probe_server("house-model").await);
+        let sampling = client.models.resolve("house-model").profile.sampling.clone();
+        let mut out = json!({"mode": sampling.mode});
+        for (key, value) in [("temperature", json!(sampling.temperature)), ("top_p", json!(sampling.top_p)), ("top_k", json!(sampling.top_k)), ("min_p", json!(sampling.min_p))] {
+            if !value.is_null() {
+                out[key] = value;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn how_the_server_samples_goes_before_meccha_and_after_the_person() {
+        let on = || json!({"follow_server": true});
+        let ours = json!({"mode": "set", "temperature": 0.7, "top_p": 0.95});
+        let (runs, theirs) = (json!({"n_ctx": 8192, "params": {"temperature": 0.6000000238418579, "top_p": 0.8, "top_k": 20, "min_p": 0.0}}), json!({"mode": "set", "temperature": 0.6, "top_p": 0.8, "top_k": 20, "min_p": 0.0}));
+        assert_eq!(sent(json!({}), Some(runs.clone()), None, on()).await, theirs, "what runs there");
+        assert_eq!(sent(json!({}), Some(runs.clone()), None, json!({})).await, ours, "off until it is switched on");
+        // In the list of the models, under whatever name.
+        for name in ["default_parameters", "sampling", "generation_config"] {
+            let list = json!({"details": {name: {"temperature": 0.6, "top_p": 0.8, "top_k": 20, "min_p": 0.0}}});
+            assert_eq!(sent(list, None, None, on()).await, theirs, "{name}");
+        }
+        // The person's own go first, each for itself.
+        let set = sent(json!({}), Some(runs), None, json!({"follow_server": true, "temperature": 0.3})).await;
+        assert_eq!((&set["temperature"], &set["top_p"]), (&json!(0.3), &json!(0.8)));
+        // As text, with other settings around it. That server samples so by
+        // itself, and is left to it.
+        let show = sent(json!({}), None, Some(json!("num_ctx 4096\ntemperature 0.4\nstop \"<end>\"")), on()).await;
+        assert_eq!((&show["mode"], &show["temperature"]), (&json!("server_default"), &json!(0.4)));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_says_nothing_nonsense_or_greedy_changes_nothing() {
+        let on = || json!({"follow_server": true});
+        let ours = json!({"mode": "set", "temperature": 0.7, "top_p": 0.95});
+        let said = [
+            json!({}),
+            json!({"temperature": null}),
+            json!({"temperature": "warm"}),
+            json!({"temperature": {"min": 0, "max": 2}}),
+            json!({"temperature": true, "top_p": 0.5}),
+            json!({"top_p": 0.5}),
+            json!({"temperature": 90}),
+            json!({"temperature": 0.6, "top_p": 7}),
+            json!({"temperature": 0.6, "top_k": 2.5}),
+            json!({"temperature": 0.6, "min_p": -3}),
+            // Greedy, in all the ways to say it.
+            json!({"temperature": 0}),
+            json!({"temperature": -1}),
+            json!({"temperature": 0.8, "top_k": 1}),
+            json!({"temperature": 0.8, "top_p": 0}),
+        ];
+        for props in said {
+            assert_eq!(sent(json!({}), Some(props.clone()), None, on()).await, ours, "{props}");
+            assert_eq!(sent(json!({"sampling": props.clone()}), None, None, on()).await, ours, "{props} in the list");
+        }
+        // One that would be left to itself, and is greedy then, is told.
+        assert_eq!(sent(json!({}), None, Some(json!("temperature 0")), on()).await, ours);
+        assert_eq!(sent(json!({}), None, Some(json!("temperature 0")), json!({})).await["mode"], "server_default");
+    }
+
     #[tokio::test]
     async fn a_server_that_states_its_window_only_in_its_health_answer_is_believed() {
         let server = MockServer::start(vec![]).await;

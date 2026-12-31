@@ -240,6 +240,9 @@ pub struct Sampling {
     pub presence_penalty: Option<f64>,
     /// The server rejects temperature and top_p together: send only one.
     pub exclusive_temperature_top_p: bool,
+    /// What the server reports for the model goes before what Meccha has for
+    /// it, unless that is greedy. The person's own values go before both.
+    pub follow_server: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
