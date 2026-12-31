@@ -864,6 +864,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         "artifacts",
         "nextSteps",
         "next_steps",
+        "next",
         "blockers",
         "retract",
         "attempt",
@@ -871,7 +872,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     ];
     if !has_any_field(input, &fields) && !has_any_field(input, crate::mission::GOAL_FIELDS) {
         return Err(anyhow!(
-            "GoalUpdate needs at least one field: goal, status, criteria, facts, artifacts, nextSteps, blockers, or retract"
+            "GoalUpdate needs at least one field: goal, status, criteria, facts, artifacts, nextSteps, blockers, retract, or decide"
         ));
     }
     if input.get("goal").is_some()
@@ -1157,7 +1158,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     if let Some(artifacts) = string_array(input, &["artifacts"], "artifacts")? {
         push_unique(&mut current.artifacts, &artifacts);
     }
-    if let Some(next_steps) = string_array(input, &["nextSteps", "next_steps"], "nextSteps")? {
+    if let Some(next_steps) = string_array(input, &["nextSteps", "next_steps", "next"], "nextSteps")? {
         current.next_steps = next_steps;
     }
     if let Some(blockers) = string_array(input, &["blockers"], "blockers")? {

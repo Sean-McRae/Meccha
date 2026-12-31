@@ -88,7 +88,7 @@ export default {
         const facts = [offer.name ? `${offer.name}${offer.credit ? ` by ${offer.credit}` : ''}` : '', offer.bytes ? megabytes(offer.bytes) : '', offer.host ? `from ${offer.host}` : ''].filter(Boolean).join(', ');
         ready.append(
           h('div.state-line', icon('download'),
-            h('div.grow', h('strong', 'Voice needs a speech model once.'), facts ? h('p.selectable', facts) : null, offer.folder ? h('p.selectable', `Kept in ${shortPath(offer.folder)}`) : null, h('p', 'It then works without the internet.')),
+            h('div.grow', h('strong', 'Voice needs a speech model once.'), facts ? h('p.selectable', facts) : null, h('p.selectable', offer.folder ? `It is kept in ${shortPath(offer.folder)}, and voice then works without the internet.` : 'Voice then works without the internet.')),
             h('button.btn.primary', { type: 'button', onclick: () => download(offer) }, Number(offer.done) ? 'Continue download' : 'Download'))
         );
       } else {

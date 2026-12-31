@@ -89,7 +89,10 @@ impl NotifyPrefs {
         if when == "never" || self.channel.as_deref() == Some("off") {
             return "off".to_string();
         }
-        let mut parts = vec![format!("{} · when {}", terminal.channel.label(), if when == "always" { "always" } else { "you're away" })];
+        let when = if when == "always" { "always" } else { "when you're away" };
+        // Without a terminal the app that leads the session tells.
+        let through = if crate::live::on() { "through the app" } else { terminal.channel.label() };
+        let mut parts = vec![format!("{through} · {when}")];
         if self.desktop.unwrap_or(false) {
             parts.push("desktop".to_string());
         }

@@ -19,6 +19,7 @@ const { startModelServer } = require('./playtest-server.js');
 const { scriptFor, SIGN_IN } = require('./playtest-script.js');
 const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
+const { long } = require('./playtest-long.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -224,6 +225,7 @@ async function run(win) {
     }
     if (!realModel && part('walk')) await walk(t);
     if (!realModel && part('measure')) await measure(t);
+    if (!realModel && part('long')) await long(t);
   } catch (err) {
     check('the playtest ran to its end', false, String((err && err.stack) || err));
   }
@@ -327,6 +329,32 @@ async function withScriptedModel(t) {
   check('and the yes was for once', await asking(), await get('last'));
   await call('engine.stop');
   check('stop ends a question too', await until('last.done && last.stopped && chat.asks.length === 0', 8000), await get('last'));
+  // The card itself has no Stop while a reply is written: the one in the message box has to be in sight, and to work.
+  const stopInBox = async () => {
+    await wait(250);
+    const at = await js(`(() => {
+      const b = [...document.querySelectorAll('#composer button')].filter((x) => x.dataset.tip === 'Stop the reply' && x.getBoundingClientRect().width > 0);
+      if (b.length !== 1 || !document.querySelector('.ask-head') || [...document.querySelectorAll('.ask-head button')].some((x) => x.textContent === 'Stop')) return { buttons: b.length };
+      const r = b[0].getBoundingClientRect();
+      const [x, y] = [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+      return b[0].contains(document.elementFromPoint(x, y)) && !b[0].disabled ? { x, y } : { covered: true };
+    })()`);
+    if (!at.x) return at;
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    return (await until('last.done && last.stopped && chat.asks.length === 0', 8000)) || (await get('last'));
+  };
+  const write = (text) => js(`(() => { const box = document.querySelector('#composer textarea'); box.value = ${JSON.stringify(text)}; box.dispatchEvent(new Event('input', { bubbles: true })); return 1; })()`);
+  for (const [what, line, text] of [['a permission', 'needs a yes', ''], ['a question', 'question', ''], ['a question, with words in the box,', 'question', 'Half a thought']]) {
+    await call('engine.send', `PLAY: ${line}`);
+    await asking();
+    if (text) await write(text);
+    const done = await stopInBox();
+    check(`the Stop in the message box is in sight at ${what} and ends it`, done === true, done);
+    if (text) {
+      check('and the words stay', (await js(`document.querySelector('#composer textarea').value`)) === text);
+      await write('');
+    }
+  }
   await call('engine.send', 'PLAY: question');
   await asking();
   check('a question has its options', (await get(`chat.asks[0].kind === 'question' && chat.asks[0].questions[0].options.map((o) => o.label).join()`)) === 'Red,Blue', await get('chat.asks'));

@@ -165,6 +165,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     if start_session && !cli.continue_session && cli.resume.is_none() {
         crate::envsnap::begin(&cwd);
     }
+    if start_session {
+        crate::polish::look_around(&cwd);
+    }
     crate::pace::mark("security");
     let mut loaded = load_context(&options);
     crate::pace::mark("context");
@@ -2213,6 +2216,8 @@ pub fn main() {
     crate::tools::sandbox::maybe_run_helper();
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
+    #[cfg(windows)]
+    meccha_sys::keyboard::run_helper();
     // The hands on this desktop of a Meccha inside WSL, or Meccha's own
     // pointer on macOS.
     #[cfg(any(windows, target_os = "macos"))]

@@ -234,10 +234,6 @@ dialog.first-run[open] {
   margin-bottom: var(--s2);
 }
 
-.other-server {
-  margin-left: -12px;
-}
-
 .form-rest {
   margin-top: var(--s6);
 }

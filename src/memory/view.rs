@@ -120,9 +120,8 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
         let status = if d.status == "proposed" { " (proposed)" } else { "" };
         pinned.push(format!("- decision {:04}{status}: {title} ({})", d.number, d.rel));
     }
-    let inbox = registers::pending(root).len();
-    if inbox > 0 {
-        pinned.push(format!("- inbox: {inbox} subagent proposals to merge (Memory action=merge_inbox)"));
+    if let Some(note) = registers::waiting_note(root) {
+        pinned.push(format!("- inbox: {note}"));
     }
     let doubtful: Vec<&notes::NoteInfo> = states
         .values()

@@ -42,6 +42,16 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// What came on top of `before`.
+    pub fn since(&self, before: &Usage) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens.saturating_sub(before.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(before.output_tokens),
+            cache_read_input_tokens: self.cache_read_input_tokens.saturating_sub(before.cache_read_input_tokens),
+            cache_creation_input_tokens: self.cache_creation_input_tokens.saturating_sub(before.cache_creation_input_tokens),
+        }
+    }
+
     pub fn add_assign(&mut self, other: &Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;

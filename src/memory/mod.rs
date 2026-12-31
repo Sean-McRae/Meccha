@@ -15,7 +15,8 @@
 //! - Registers: `questions.jsonl`, `deadends.jsonl`, `claims.jsonl`,
 //!   `conflicts.jsonl` and `decisions/NNNN-title.md`.
 //! - `INDEX.md`: the only always-loaded part, under a hard cap.
-//! - `inbox/`: subagent proposals; the root agent merges them.
+//! - `inbox/`: subagent proposals; the root agent or the person decides
+//!   which of them are kept.
 //! - `.usage.json`: read timestamps for activation ranking.
 //! - `.credit.jsonl`: which entries were in context when a turn's checks
 //!   settled, and how (`credit`).

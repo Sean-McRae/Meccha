@@ -213,9 +213,9 @@ test('the signature changes with what happens and not with words', async () => {
 });
 
 test('words for time and numbers', async () => {
-  const { duration, summaryOf } = await load();
+  const { duration, count } = await load();
   assert.deepEqual([0, 420, 1000, 48200, 60000, 125000, 3600000, 3900000].map(duration), ['0.1 s', '0.4 s', '1 s', '48 s', '1 min', '2 min 5 s', '1 h', '1 h 5 min']);
-  assert.equal(summaryOf({ files: [1], commands: [1, 2], agents: [], sources: [] }), '1 file · 2 commands');
+  assert.deepEqual([count(1, 'file'), count(2, 'command')], ['1 file', '2 commands']);
 });
 
 test('a long chat is read quickly', async () => {

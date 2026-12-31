@@ -107,7 +107,7 @@ export async function deleteChat(id) {
   const wasOpen = currentChat() === chat;
   hideSession(chat.sessionId);
   removeChat(id);
-  toast(chat.sessionId ? 'Chat deleted here. Its saved session is kept.' : 'Chat deleted', {
+  toast(chat.sessionId ? 'Chat deleted here. Meccha’s own copy of it is kept.' : 'Chat deleted', {
     action: {
       label: 'Undo',
       run: () => {

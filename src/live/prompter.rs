@@ -264,7 +264,8 @@ fn typed(line: &Value) -> Option<Typed> {
     }
 }
 
-/// `program` waits for something typed. `screen` is what it shows; `secret`:
+/// `program` waits for something typed, for the Terminal tool or in a command
+/// of the person's own (`!`), which is no call. `screen` is what it shows; `secret`:
 /// what is typed is not to be seen. The answer goes to the caller alone.
 pub(crate) async fn type_in(ctx: &ToolContext, program: &str, prompt: &str, screen: &str, secret: bool) -> Typed {
     let helper = (ctx.depth > 0).then(|| {
@@ -275,7 +276,7 @@ pub(crate) async fn type_in(ctx: &ToolContext, program: &str, prompt: &str, scre
         "kind": "input",
         "agent": helper,
         "agent_id": helper.as_ref().map(|_| &ctx.session_id),
-        "tool": "Terminal",
+        "tool": (!ctx.call.is_empty()).then_some("Terminal"),
         "tool_use_id": (!ctx.call.is_empty()).then_some(&ctx.call),
         "title": format!("{} waits for you", plain(program)),
         "prompt": plain(prompt),

@@ -298,7 +298,18 @@ engine, leads the stand-in through the same sessions, and compares both what
 happens and the fields of each line.
 
 `npm run playtest` with `MECCHA_BIN=<meccha program>` leads the whole app with
-that program; `--part=talk`, `walk` or `measure` runs one part. `measure` puts
-into `report.json` (`numbers`) the time from Enter to the first sign of work,
-to the model and from its first word to the screen, how long a long chat takes
-to open, and the memory before and after it.
+that program; `--part=talk`, `walk`, `measure` or `long` runs one part. `measure`
+puts into `report.json` (`numbers`) the time from Enter to the first sign of
+work, to the model and from its first word to the screen, how long a long chat
+takes to open, and the memory before and after it. From Enter to the first sign
+of work, and from the first word to the screen, it fails above 80 ms (half of
+the messages) or 300 ms (any of them): `LIMIT` in `main/playtest-measure.js`.
+`long` opens a chat of 2,000 messages (`MECCHA_PLAYTEST_MESSAGES`), scrolls it,
+writes, copies and searches in it, and fails when memory grows, a frame takes
+too long or a place stays empty.
+
+The transcript builds only what is near the screen. Every other message is an
+empty element of the height it had or is likely to have, and what is far away
+goes back to that once scrolling rests. Whoever needs all of a chat (find, copy)
+asks for it with `page.whole()` or `page.fill()`; nothing else may count on a
+message being in the page.

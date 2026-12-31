@@ -8,6 +8,8 @@ const { app } = require('electron');
 
 const MANY = Number(process.env.MECCHA_PLAYTEST_LONG) || 150; // messages of the person in the long chat
 
+const LIMIT = { typical: 80, worst: 300 }; // ms from Enter to the first sign of work, and from the model's first word to the screen
+
 const middle = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
 const worst = (list) => Math.max(...list);
 const both = (list) => ({ typical: middle(list), worst: worst(list) });
@@ -71,8 +73,10 @@ async function measure({ win, js, call, get, until, check, wait, project, model,
   const of = (list, name) => both(list.map((r) => r[name]));
   numbers.enter = Object.fromEntries(['said', 'working', 'first', 'toModel', 'toScreen', 'total'].map((name) => [name, { cold: of(cold, name), warm: of(warm, name) }]));
   console.log('Enter (ms):', JSON.stringify(numbers.enter));
-  check('Enter is seen at once', numbers.enter.working.warm.typical < 100, numbers.enter.working);
-  check('a word of the model is on screen at once', numbers.enter.toScreen.warm.typical < 100, numbers.enter.toScreen);
+  // What a person feels as at once is a tenth of a second. These are the limits, not the aim: usual are 10 and 30.
+  const within = ({ typical, worst }) => typical < LIMIT.typical && worst < LIMIT.worst;
+  check('Enter shows the first sign of work at once', within(numbers.enter.working.cold) && within(numbers.enter.working.warm), numbers.enter.working);
+  check('the first word of the model is on screen at once', within(numbers.enter.toScreen.cold) && within(numbers.enter.toScreen.warm), numbers.enter.toScreen);
 
   // An hour's worth of messages in one chat.
   numbers.memory = { before: await memory(win, js) };
@@ -84,6 +88,8 @@ async function measure({ win, js, call, get, until, check, wait, project, model,
     await call('engine.send', i % 3 ? 'PLAY: hello' : 'PLAY: work');
     if (!(await until('m.idle() && last.done', 30000))) break;
     turns.push(Date.now() - from);
+    // The model server of this run is not to be weighed with the app.
+    for (const r of model.requests) r.whole = r.all = '';
   }
   numbers.turns = { count: turns.length, first: both(turns.slice(0, 20)), last: both(turns.slice(-20)) };
   numbers.memory.after = await memory(win, js);
@@ -94,7 +100,7 @@ async function measure({ win, js, call, get, until, check, wait, project, model,
   for (let i = 0; i < 5; i += 1) last.push(await enter('PLAY: hello', 'HELLO-OK'));
   numbers.enterInLong = Object.fromEntries(['said', 'working', 'toModel', 'toScreen'].map((name) => [name, of(last, name)]));
   console.log('Enter in the long chat (ms):', JSON.stringify(numbers.enterInLong));
-  check('and as quick as a short one', numbers.enterInLong.working.typical < 150 && numbers.enterInLong.toScreen.typical < 150, numbers.enterInLong);
+  check('and as quick as a short one', within(numbers.enterInLong.working) && within(numbers.enterInLong.toScreen), numbers.enterInLong);
 
   const opened = [];
   for (let i = 0; i < 5; i += 1) {

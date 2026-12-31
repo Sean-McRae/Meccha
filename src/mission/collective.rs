@@ -1,15 +1,17 @@
-//! Collective decisions: evidence first, independent evidence per adviser,
-//! a divergence audit, measured weights.
+//! Advice on a question nobody answered: evidence first, independent
+//! evidence per adviser, a divergence audit, measured weights.
 //!
-//! When a question's deadline passes with no answer:
+//! It never decides. When a question's deadline passes with no answer, this
+//! gathers what can be said for each option, and the agent that asked decides
+//! with it ([`super::decide`]):
 //!
 //! 1. **Evidence first.** When the options were prepared in their own
 //!    worktrees (the never-idle order), the shared probe matrix
 //!    (`org::readout::select`) runs the charter's oracles, sealed checks,
 //!    the checks of the criteria the question blocks and the metric in each
 //!    option's worktree, and asks blind distinguishers for a command when
-//!    those cannot tell the options apart. An option nothing beat decides
-//!    the question (`method: evidence`) and no adviser runs.
+//!    those cannot tell the options apart. An option nothing beat is
+//!    the advice, and no adviser runs.
 //! 2. **Lens-partitioned advisers.** Otherwise 3–5 read-only advisers each
 //!    read the real state mainly through a different *lens* (the code the
 //!    question touches, the tests, the history, the docs, the charter), so
@@ -17,23 +19,20 @@
 //!    answers `CHOICE`, `WHY` and up to three `CLAIM … | EVIDENCE …` lines;
 //!    Meccha checks every claim's evidence itself, and an unconfirmed claim
 //!    carries no weight.
-//! 3. **Divergence audit.** If the advisers agree, that is the decision.
+//! 3. **Divergence audit.** If the advisers agree, that is the advice.
 //!    Otherwise the confirmed claims on which the groups differ (no
 //!    near-duplicate in another group) go to one fresh auditor with no
 //!    labels and no counts: it sees the claims, never who made them, what
 //!    they argue for or how many advisers chose what, and finds each true
 //!    or false with evidence Meccha then re-checks. The choice whose
-//!    contested claims survive wins.
+//!    contested claims survive leads.
 //! 4. **Measured weights.** If the audit does not separate them, votes are
 //!    weighted by each adviser model's track record against later ground
 //!    truth (the human confirming or overruling decisions), shrunk toward
-//!    equal while there is little history; a weighted strict majority wins.
+//!    equal while there is little history; a weighted strict majority leads.
 //! 5. **Residue.** A tie left after that is recombined by recursive
-//!    self-aggregation over the advisers' answers (`missions.aggregateTies`),
-//!    then the most reversible option wins, then the asker's default.
-//!
-//! The authority line, checkpoint and overrule are unchanged
-//! (`Agent::resolve_due_questions`).
+//!    self-aggregation over the advisers' answers (`missions.aggregateTies`).
+//!    A tie that stays is said as one, with the option easiest to undo.
 
 use super::{most_reversible, parse_vote, DecisionRecord, PendingQuestion, Vote};
 use crate::org::readout::{self, Candidate, ProbeBudget};
@@ -293,10 +292,10 @@ pub struct Settled {
 /// Settle from the votes (each with its claims' audit verdicts and its
 /// weight): unanimity, then the audit (upheld minus rejected contested
 /// claims per choice), then a weighted strict majority; otherwise tied.
-pub fn settle(q: &PendingQuestion, votes: &[Vote]) -> Settled {
+pub fn settle(votes: &[Vote]) -> Settled {
     let valid: Vec<&Vote> = votes.iter().filter(|v| !v.choice.is_empty()).collect();
     if valid.is_empty() {
-        return Settled { choice: Some(q.default.clone()), note: "no adviser gave a valid choice: the default applies".into(), tied: Vec::new() };
+        return Settled { choice: None, note: "no adviser gave a valid choice".into(), tied: Vec::new() };
     }
     let mut choices: Vec<String> = Vec::new();
     for v in &valid {
@@ -323,7 +322,7 @@ pub fn settle(q: &PendingQuestion, votes: &[Vote]) -> Settled {
         ranked.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
         if ranked[0].1 .0 > ranked[1].1 .0 {
             let rows: Vec<String> = ranked.iter().map(|(c, (_, up, down))| format!("{c} {up} upheld/{down} rejected")).collect();
-            return Settled { choice: Some(ranked[0].0.clone()), note: format!("the divergence audit decided it: contested claims {}", rows.join(", ")), tied: Vec::new() };
+            return Settled { choice: Some(ranked[0].0.clone()), note: format!("the divergence audit settled it: contested claims {}", rows.join(", ")), tied: Vec::new() };
         }
     }
     // Measured weights.
@@ -343,18 +342,19 @@ pub fn settle(q: &PendingQuestion, votes: &[Vote]) -> Settled {
     Settled { choice: None, note: format!("the advisers split ({})", spread.join(", ")), tied: if tied.len() >= 2 { tied } else { choices } }
 }
 
-// ───────────────────────────── the decision ─────────────────────────────
+// ───────────────────────────── the advice ─────────────────────────────
 
-/// Decide `q` collectively (see the module docs). The caller takes the
-/// checkpoint and records the decision.
-pub fn decide<'a>(ctx: &'a ToolContext, q: &'a PendingQuestion, auditor: &'a dyn Auditor) -> BoxFuture<'a, DecisionRecord> {
-    Box::pin(decide_unboxed(ctx, q, auditor))
+/// Gather what can be said on `q` (see the module docs): the record's `pick`
+/// and `advice`, with the checks, votes and audit behind them. The decision
+/// is left empty: it is the agent's.
+pub fn weigh<'a>(ctx: &'a ToolContext, q: &'a PendingQuestion, auditor: &'a dyn Auditor) -> BoxFuture<'a, DecisionRecord> {
+    Box::pin(weigh_unboxed(ctx, q, auditor))
 }
 
-async fn decide_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Auditor) -> DecisionRecord {
+async fn weigh_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Auditor) -> DecisionRecord {
     let settings = ctx.runtime.loaded.settings.missions.clone();
     let question = format!("{} ({}): {}", q.id, q.header, q.question);
-    let mut record = DecisionRecord { question_id: q.id.clone(), question: question.clone(), options: q.labels(), method: "collective".into(), ..Default::default() };
+    let mut record = DecisionRecord { question_id: q.id.clone(), question: question.clone(), options: q.labels(), ..Default::default() };
 
     // 1. Evidence first, over the prepared option worktrees.
     let cands: Vec<Candidate> = q
@@ -371,9 +371,8 @@ async fn decide_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Au
             record.readout = sel.lines.clone();
             if let Some(winner) = sel.readout.winner.clone() {
                 let beat: Vec<String> = sel.readout.ranking.iter().find(|(id, _)| *id == winner).map(|(_, s)| s.dominates.clone()).unwrap_or_default();
-                record.judge = format!("decided by evidence: {winner} beat {} on checks Meccha ran in each option's worktree", beat.join(", "));
-                record.decision = winner;
-                record.method = "evidence".into();
+                record.advice = format!("{winner} beat {} on checks Meccha ran in each option's worktree", beat.join(", "));
+                record.pick = winner;
                 return record;
             }
         }
@@ -431,27 +430,26 @@ async fn decide_unboxed(ctx: &ToolContext, q: &PendingQuestion, auditor: &dyn Au
     }
 
     // 4. Measured weights, then 5. the residue.
-    let settled = settle(q, &votes);
+    let settled = settle(&votes);
     record.votes = votes;
     match settled.choice {
         Some(choice) => {
-            record.decision = choice;
-            record.judge = settled.note;
+            record.pick = choice;
+            record.advice = settled.note;
         }
         None => {
             let mut pick = None;
-            if settings.aggregate_on() {
+            if settings.aggregate_on() && !settled.tied.is_empty() {
                 pick = recombine(ctx, q, &record.votes, &settled.tied).await;
             }
             match pick {
                 Some(choice) => {
-                    record.judge = format!("{}: recombining the advisers' answers settled it", settled.note);
-                    record.decision = choice;
+                    record.advice = format!("{}: recombining the advisers' answers settled it", settled.note);
+                    record.pick = choice;
                 }
                 None => {
-                    let choice = most_reversible(q, &settled.tied).unwrap_or_else(|| q.default.clone());
-                    record.judge = format!("{}: the option easiest to undo wins", settled.note);
-                    record.decision = choice;
+                    let easiest = most_reversible(q, &settled.tied).map(|o| format!("; of these \"{o}\" is the easiest to undo")).unwrap_or_default();
+                    record.advice = format!("{}{easiest}", settled.note);
                 }
             }
         }
@@ -507,9 +505,9 @@ pub async fn other_ways(ctx: &ToolContext, goal: &str, open: &[String], why: &st
     said.enumerate().map(|(i, r)| format!("{}. {}", i + 1, crate::tools::truncate_text(r, 1_500))).collect()
 }
 
-/// The human answered a question the collective had decided: confirm or
-/// overrule. Advisers who chose the human's answer held up, the others did
-/// not; so did the auditor when the audit decided.
+/// The human answered a question the agent had decided with advice: confirm
+/// or overrule. Advisers who chose the human's answer held up, the others did
+/// not; so did the auditor when the audit settled what they came to.
 pub fn learn(cwd: &Path, record: &DecisionRecord, answer: &str) {
     let mut outcomes = Vec::new();
     for v in &record.votes {
@@ -519,8 +517,10 @@ pub fn learn(cwd: &Path, record: &DecisionRecord, answer: &str) {
         let kind = if v.choice.eq_ignore_ascii_case(answer) { OutcomeKind::VoteMatchedOutcome } else { OutcomeKind::VoteOverruled };
         outcomes.push(Outcome::new(&v.model, track::role::ADVISER, kind).evidence(vec![format!("{} {}", record.id, record.question_id)]));
     }
-    if !record.auditor.is_empty() && record.judge.contains("divergence audit") {
-        let kind = if record.decision.eq_ignore_ascii_case(answer) { OutcomeKind::VoteMatchedOutcome } else { OutcomeKind::VoteOverruled };
+    // Records from before the agent decided carry the advice as the decision.
+    let (advice, pick) = if record.advice.is_empty() { (&record.judge, &record.decision) } else { (&record.advice, &record.pick) };
+    if !record.auditor.is_empty() && advice.contains("divergence audit") {
+        let kind = if pick.eq_ignore_ascii_case(answer) { OutcomeKind::VoteMatchedOutcome } else { OutcomeKind::VoteOverruled };
         outcomes.push(Outcome::new(&record.auditor, track::role::AUDITOR, kind).evidence(vec![record.id.clone()]));
     }
     track::record_all(cwd, outcomes);
@@ -563,24 +563,25 @@ mod tests {
         // Two advisers for Postgres without surviving claims, one for SQLite
         // whose contested claim the audit upheld: SQLite wins.
         let votes = vec![vote("Postgres", 0.5, &[("prod runs postgres", true, "rejected")]), vote("Postgres", 0.5, &[]), vote("SQLite", 0.5, &[("the cache is a local file", true, "upheld")])];
-        let s = settle(&q, &votes);
+        let s = settle(&votes);
         assert_eq!(s.choice.as_deref(), Some("SQLite"), "{}", s.note);
         assert!(s.note.contains("divergence audit"), "{}", s.note);
         // No audit verdicts: the weighted majority.
         let votes = vec![vote("Postgres", 0.8, &[]), vote("SQLite", 0.3, &[]), vote("SQLite", 0.3, &[])];
-        let s = settle(&q, &votes);
+        let s = settle(&votes);
         assert_eq!(s.choice.as_deref(), Some("Postgres"), "{}", s.note);
         assert!(s.note.contains("weighted majority"), "{}", s.note);
         // Equal weights split three ways: tied, for the residue step.
         let votes = vec![vote("Postgres", 0.5, &[]), vote("SQLite", 0.5, &[]), vote("Memory", 0.5, &[])];
-        let s = settle(&q, &votes);
+        let s = settle(&votes);
         assert!(s.choice.is_none());
         assert_eq!(s.tied.len(), 3);
         assert!(s.note.contains("split"), "{}", s.note);
         assert_eq!(most_reversible(&q, &s.tied).as_deref(), Some("SQLite"));
         // Unanimity and no valid votes.
-        assert_eq!(settle(&q, &[vote("Memory", 0.5, &[]), vote("Memory", 0.5, &[])]).choice.as_deref(), Some("Memory"));
-        assert_eq!(settle(&q, &[vote("", 0.5, &[])]).choice.as_deref(), Some("Postgres"));
+        assert_eq!(settle(&[vote("Memory", 0.5, &[]), vote("Memory", 0.5, &[])]).choice.as_deref(), Some("Memory"));
+        let none = settle(&[vote("", 0.5, &[])]);
+        assert!(none.choice.is_none() && none.tied.is_empty(), "nothing is chosen in the advisers' place: {none:?}");
     }
 
     #[test]
@@ -624,7 +625,7 @@ mod tests {
     #[test]
     fn the_human_answer_teaches_the_advisers_track_record() {
         let dir = tempfile::tempdir().unwrap();
-        let mut record = DecisionRecord { id: "D1".into(), question_id: "Q1".into(), decision: "SQLite".into(), judge: "the divergence audit decided it".into(), auditor: "aud".into(), ..Default::default() };
+        let mut record = DecisionRecord { id: "D1".into(), question_id: "Q1".into(), decision: "Memory".into(), judge: "it is only a cache".into(), pick: "SQLite".into(), advice: "the divergence audit settled it".into(), auditor: "aud".into(), ..Default::default() };
         record.votes = vec![Vote { model: "a".into(), choice: "SQLite".into(), ..Default::default() }, Vote { model: "b".into(), choice: "Postgres".into(), ..Default::default() }];
         learn(dir.path(), &record, "Postgres");
         let all = track::load(dir.path());

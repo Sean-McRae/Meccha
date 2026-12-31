@@ -417,7 +417,8 @@ async function run(message) {
           if (now.stopped) break;
           said += piece;
           say({ type: 'stream_event', event: { type: 'content_block_delta', index: content.length, delta: { type: `${kind}_delta`, [kind]: piece } }, session_id: session });
-          await wait(step.pace == null ? 4 : step.pace);
+          // A thought comes at once: the playtest counts from the request to the first word.
+          if (kind === 'text' || step.pace != null) await wait(step.pace == null ? 4 : step.pace);
         }
         content.push({ type: kind, [kind]: said });
         if (kind === 'text') last = said;

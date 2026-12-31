@@ -27,7 +27,7 @@ export function pointsOf(messages, cwd = '') {
   return out.reverse();
 }
 
-const SCOPES = { all: 'Conversation and files', conversation: 'Only the conversation', code: 'Only the files' };
+const SCOPES = { all: 'Chat and files', conversation: 'Only the chat', code: 'Only the files' };
 
 /**
  * Meccha's own list with what the window knows of each: { id, text, at, files,

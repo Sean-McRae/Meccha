@@ -3,11 +3,11 @@
 //! During a mission a question never waits (`mission::ask`). In an ordinary
 //! session it opens a dialog and waits for `missions.questionDeadlineSecs`
 //! (five minutes), longer while the person is at the keys
-//! (`presence::nobody_answers`). After that the work goes on: what can be
-//! undone is decided the way a mission decides it (`mission::collective`:
-//! independent advisers whose claims are checked), with what was chosen and
-//! why in the result, and what cannot be undone is left for the person.
-//! Whatever they write later is a steer, and it wins.
+//! (`presence::nobody_answers`). After that the work goes on: the agent that
+//! asked decides what can be undone, told what independent advisers say
+//! (`mission::collective`), and what cannot be undone is left for the person.
+//! No option takes effect by itself. Whatever they write later is a steer,
+//! and it wins.
 //!
 //! None of this grants anything: a question that asks for consent (a key, an
 //! install) goes through [`ask_person`], where no answer is a no.
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 /// How the result starts when a question was left unanswered.
 pub const UNANSWERED: &str = "No one answered";
 
+/// What becomes of an unanswered question only the person may decide.
+const THEIRS: &str = "It cannot be undone, so it stays theirs: leave that step, do everything else, and ask it at the end.";
+
 pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let live = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
     if live {
@@ -29,12 +32,19 @@ pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if !ctx.interactive {
         if ctx.runtime.unattended && ctx.depth == 0 {
-            // Nobody will answer: each question's default applies now.
+            // Nobody will answer: the agent decides what it may.
             return match crate::mission::parse_questions(input) {
                 Ok(questions) => {
-                    let lines: Vec<String> = questions.iter().map(|q| format!("- {}: \"{}\"", q.header, q.default)).collect();
+                    let lines: Vec<String> = questions
+                        .iter()
+                        .map(|q| match (q.reversible, q.default.as_str()) {
+                            (false, _) => format!("- {} {THEIRS}", q.question),
+                            (true, "") => format!("- {} Yours to decide.", q.question),
+                            (true, lean) => format!("- {} Yours to decide; you lean to \"{lean}\".", q.question),
+                        })
+                        .collect();
                     ToolOutcome::ok(format!(
-                        "No one can answer now (unattended run), so each question's default applies:\n{}\nContinue with these and list them as assumptions in your final answer.",
+                        "No one can answer now (unattended run):\n{}\nDecide what is yours by what you know, go on, and say in your final answer what you decided, why, and how it is undone.",
                         lines.join("\n")
                     ))
                 }
@@ -136,42 +146,44 @@ fn nobody_there(ctx: &ToolContext) -> impl Fn() -> bool + Send + Sync {
     move || crate::presence::nobody_answers(opened.elapsed(), crate::presence::idle(), patience)
 }
 
-/// Settle the questions nobody answered, and tell the agent how.
+/// Tell the agent that nobody answered, and what its advisers say on each
+/// question: it decides.
 async fn without_the_person(ctx: &ToolContext, questions: &[Value], about: &str) -> String {
     if let Some(tx) = &ctx.event_tx {
         let _ = tx.send(AgentEvent::Notice(format!("No answer in {} · the work goes on without it · write any time to decide it yourself", short_duration(patience(ctx).as_secs() as i64))));
     }
-    let (mut decided, mut open) = (Vec::new(), Vec::new());
+    let mut rows = Vec::new();
     for (i, item) in questions.iter().enumerate() {
         let words = item.get("question").and_then(Value::as_str).unwrap_or("").trim();
         let parsed = crate::mission::parse_questions(&serde_json::json!({ "questions": [item] })).ok().and_then(|mut q| q.pop());
         match parsed {
-            Some(q) if !q.reversible => open.push(format!("- {words} It cannot be undone, so it stays theirs: leave that step, do everything else, and ask it at the end.")),
-            Some(q) if q.impact == "benign" => decided.push(format!("- {words} \"{}\": the default you gave.", q.default)),
+            Some(q) if !q.reversible => rows.push(format!("- {words} {THEIRS}")),
+            Some(q) if q.impact == "benign" && q.default.is_empty() => rows.push(format!("- {words} A small thing: choose.")),
+            Some(q) if q.impact == "benign" => rows.push(format!("- {words} A small thing: you lean to \"{}\".", q.default)),
             Some(q) => {
                 let q = PendingQuestion { id: format!("Q{}", i + 1), about: about.to_string(), asked_at: chrono::Utc::now().to_rfc3339(), ..q };
-                match settle(ctx, &q).await {
-                    Some(row) => decided.push(format!("- {words} {row}")),
+                match advice(ctx, &q).await {
+                    Some(row) => rows.push(format!("- {words} {row}")),
                     None => return format!("{UNANSWERED} at first, but the person has just written: their message follows. Take it as their answer where it is one, and decide the rest yourself."),
                 }
             }
             // Open words, no options to weigh: the agent knows most.
-            None => decided.push(format!("- {words} Nothing to choose between was given: take the reading that what you know supports best.")),
+            None => rows.push(format!("- {words} Nothing to choose between was given: take the reading that what you know supports best.")),
         }
     }
     let mut out = format!("{UNANSWERED} within {}, so the work goes on without them.", short_duration(patience(ctx).as_secs() as i64));
-    for row in decided.into_iter().chain(open) {
+    for row in rows {
         out.push_str(&format!("\n{row}"));
     }
-    out.push_str("\nTell them at the end what was chosen for them and why. If they write about it later, their word wins: change what followed from it.");
+    out.push_str("\nEach that is not theirs is yours to decide now; the advice binds nobody. Decide, go on, and tell them at the end what you chose, why, and how it is undone. If they write about it later, their word wins: change what followed from it.");
     out
 }
 
-/// Independent advisers weigh one question. `None` when the person wrote
+/// What independent advisers say on one question. `None` when the person wrote
 /// meanwhile: their word is worth more than any adviser's.
-async fn settle(ctx: &ToolContext, q: &PendingQuestion) -> Option<String> {
+async fn advice(ctx: &ToolContext, q: &PendingQuestion) -> Option<String> {
     let auditor = crate::mission::collective::FreshAuditor;
-    let decided = crate::mission::collective::decide(ctx, q, &auditor);
+    let weighed = crate::mission::collective::weigh(ctx, q, &auditor);
     let written = async {
         match crate::input::active_session().filter(|_| ctx.depth == 0) {
             Some(session) => session.wait_steer().await,
@@ -181,10 +193,28 @@ async fn settle(ctx: &ToolContext, q: &PendingQuestion) -> Option<String> {
     let record = tokio::select! {
         biased;
         _ = written => return None,
-        record = decided => record,
+        record = weighed => record,
     };
-    let why = record.votes.iter().find(|v| v.choice == record.decision && !v.why.is_empty()).map(|v| format!("; {}", v.why.trim_end_matches('.'))).unwrap_or_default();
-    Some(format!("\"{}\": {}{why}.", record.decision, record.judge))
+    let mut out = match record.pick.as_str() {
+        "" => format!("The advice settles nothing: {}.", record.advice),
+        pick => format!("The advice is \"{pick}\": {}.", record.advice),
+    };
+    // One reason for each choice they made.
+    let mut said: Vec<&str> = Vec::new();
+    for v in record.votes.iter().filter(|v| !v.choice.is_empty() && !v.why.is_empty()) {
+        if !said.contains(&v.choice.as_str()) {
+            said.push(&v.choice);
+            out.push_str(&format!(" For \"{}\": {}.", v.choice, v.why.trim_end_matches('.')));
+        }
+    }
+    if !q.default.is_empty() {
+        out.push_str(&format!(" You lean to \"{}\".", q.default));
+    }
+    let theirs: Vec<String> = q.options.iter().filter(|o| o.reversible == Some(false)).map(|o| format!("\"{}\"", o.label)).collect();
+    if !theirs.is_empty() {
+        out.push_str(&format!(" {} cannot be undone, so only they may choose that.", theirs.join(", ")));
+    }
+    Some(out)
 }
 
 /// What the person asked for, newest last, for advisers who saw none of it.
@@ -217,13 +247,7 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             .iter()
             .filter(|q| q.is_pending())
             .map(|q| {
-                let when = if q.status == "awaiting_human" {
-                    "needs you".to_string()
-                } else {
-                    let left = q.remaining_secs();
-                    if left > 0 { format!("default {} in {}", q.default, crate::mission::short_duration(left)) } else { format!("deciding now · default {}", q.default) }
-                };
-                format!("{} {}: {} · {when}", q.id, q.header, q.question)
+                format!("{} {}: {} · {}", q.id, q.header, q.question, q.outlook())
             })
             .collect();
         let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();

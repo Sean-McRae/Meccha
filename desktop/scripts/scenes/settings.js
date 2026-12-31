@@ -213,15 +213,14 @@ module.exports = [
     await js(press('Test and save'));
     await wait(200);
     await shot('missing-key');
-    await click('.form-rest [role="radio"]:nth-child(3)');
+    await click('.show-all');
+    await shot('all');
     await js(press('Environment variable'));
     await js(`document.querySelector('[id$="-env"]').select(); 1`);
     await type('sk-or-v1-0000000000');
     await js(press('Test and save'));
     await wait(150);
     await shot('key-as-variable');
-    await click('.show-all');
-    await shot('all');
     await js(`document.querySelector('[id$="-address"]').select(); 1`);
     await type('http://10.0.0.5:99999/v1');
     await js(press('Test and save'));
