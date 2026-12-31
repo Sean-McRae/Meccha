@@ -176,7 +176,7 @@ impl Session {
     }
 }
 
-pub struct App(std::process::Child);
+pub struct App(pub std::process::Child);
 
 impl Drop for App {
     fn drop(&mut self) {

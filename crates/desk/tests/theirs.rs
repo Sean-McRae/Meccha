@@ -23,6 +23,8 @@ fn work() -> Vec<Value> {
         json!({"action": "click", "window": MINE, "target": "Greet"}),
         json!({"action": "click", "window": MINE, "target": "Greet", "by": "mouse"}),
         json!({"action": "key", "window": MINE, "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}),
+        json!({"action": "set", "window": MINE, "target": "Color", "value": "Blue"}),
+        json!({"action": "batch", "window": MINE, "steps": [{"action": "click", "window": MINE, "target": "Tools"}, {"action": "click", "target": "Wipe board"}]}),
         json!({"action": "scroll", "window": MINE, "target": "Cherry", "amount": 3}),
         json!({"action": "hover", "window": MINE, "target": "Greet"}),
     ]
@@ -268,6 +270,15 @@ fn in_winui() {
     hears("WinUI", form(), || run(&program, &[]));
 }
 
+/// A console program has a window only when it does not share this one's.
+fn own_window(program: &str, args: &[String]) -> Option<App> {
+    let mut c = Command::new(program);
+    c.args(args);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x10);
+    c.spawn().ok().map(App)
+}
+
 #[test]
 fn in_a_terminal() {
     if !asked() {
@@ -278,19 +289,19 @@ fn in_a_terminal() {
     let (out, script) = (dir.join("lines.txt"), dir.join(if cfg!(windows) { "desk-term.cmd" } else { "desk-term.command" }));
     let (out, script) = (out.to_string_lossy().into_owned(), script.to_string_lossy().into_owned());
     let body = if cfg!(windows) {
-        format!("@echo off\r\ntitle desk-term\r\n:again\r\nset /p x=\r\necho(%x%>>\"{out}\"\r\ngoto again\r\n")
+        format!("@echo off\r\ntitle desk-term\r\n:again\r\nset /p x=<con\r\necho(%x%>>\"{out}\"\r\ngoto again\r\n")
     } else {
         format!("#!/bin/bash\nwhile IFS= read -r x; do echo \"$x\" >> \"{out}\"; done\n")
     };
     std::fs::write(&script, body).unwrap();
     let of = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let (program, args) = if cfg!(windows) {
-        ("conhost.exe", of(&["cmd.exe", "/c", &script]))
+        ("cmd.exe", of(&["/c", &script]))
     } else if cfg!(target_os = "macos") {
         let _ = Command::new("chmod").args(["755", &script]).status();
         ("open", of(&["-a", "Terminal", &script]))
     } else {
         ("xterm", of(&["-T", "desk-term", "-e", "bash", &script]))
     };
-    hears("a terminal", Theirs { title: "desk-term", lines: Some(out) }, || run(program, &args));
+    hears("a terminal", Theirs { title: "desk-term", lines: Some(out) }, || own_window(program, &args));
 }

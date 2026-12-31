@@ -587,6 +587,18 @@ fn keys_of(step: &Value) -> Result<Vec<Vec<String>>> {
     }
 }
 
+/// What a list or a menu lets one choose.
+fn entry(l: &Line) -> bool {
+    matches!(l.role.as_str(), "list item" | "menu item" | "radio button" | "row")
+}
+
+/// The entry that is called so, else the first that begins so or has it.
+fn called(options: &[&Line], text: &str) -> Option<Line> {
+    let want = squash(text).to_lowercase();
+    let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
+    fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)))
+}
+
 /// A path, or an address: opened by whatever program does that here.
 fn is_document(name: &str) -> bool {
     name.contains("://") || name.contains(['/', '\\']) || name.starts_with('~') || name.starts_with("mailto:") || std::path::Path::new(name).extension().is_some_and(|e| !e.eq_ignore_ascii_case("exe") && !e.eq_ignore_ascii_case("app") && e.len() <= 5)
@@ -1947,12 +1959,22 @@ impl Hands {
         }
         // A menu need not open for its entries to be known, and an open one
         // would take the person's keyboard.
-        if button == Button::Left && !run.shared && line.role == "menu item" && !line.away && self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false)) {
-            let lead = format!("{} > ", line.name);
-            let view = self.look(&run.ask.session.clone(), &place.window)?;
-            let below: Vec<String> = view.away.iter().filter(|l| l.role == "menu item" && l.name.starts_with(&lead)).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
-            if !below.is_empty() {
-                return Ok(format!("{} holds these entries; click one of them, the menu need not open:\n{}\n", self.brief(&line), below.join("\n")));
+        let menu = matches!(line.role.as_str(), "menu item" | "menu") && button == Button::Left && !run.shared;
+        let grabs = menu && self.desk.grabs(&line.node)?;
+        if menu && (grabs || !line.away) {
+            let shut = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
+            if shut {
+                let lead = format!("{} > ", line.name);
+                let view = self.look(&run.ask.session.clone(), &place.window)?;
+                let inside = if grabs { self.inside(&place.window, &line.node) } else { HashSet::new() };
+                let below: Vec<String> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "menu item" | "menu") && (l.away && l.name.starts_with(&lead) || inside.contains(&l.node))).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+                if !below.is_empty() {
+                    return Ok(format!("{} holds these entries; click one of them, the menu need not open:\n{}\n", self.brief(&line), below.join("\n")));
+                }
+                // Its entries come only when it opens.
+                if grabs {
+                    return Err(SHARED.into());
+                }
             }
         }
         if button == Button::Left && !run.shared && self.desk.grabs(&line.node)? && self.desk.node(&line.node)?.is_some_and(|n| n.open != Some(true)) {
@@ -1996,6 +2018,7 @@ impl Hands {
                         None => true,
                     };
                     if done {
+                        self.took(run, &line, None)?;
                         return Ok(what);
                     }
                 }
@@ -2459,6 +2482,7 @@ impl Hands {
             for _ in 0..3 {
                 let now = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
                 if now.checked == Some(want) && !now.mixed {
+                    self.took(run, &line, None)?;
                     return Ok(format!("{brief} is {}", if want { "checked" } else { "not checked" }));
                 }
                 let act = if now.can(Can::Toggle) { Act::Toggle } else if now.can(Can::Select) { Act::Select } else { Act::Press };
@@ -2489,12 +2513,16 @@ impl Hands {
             if self.desk.act(&line.node, &Act::Set(text.clone()))? {
                 self.pause(run, 40)?;
                 if same(&got(self)?) {
+                    self.took(run, &line, None)?;
                     return Ok(format!("Chose \"{}\" in {brief}", cap(&text, 60)));
                 }
             }
             match self.choose(run, &mut place, &text) {
                 Err(why) if why == SHARED || why == AGAIN || why == MOVED => return Err(why),
-                Ok(()) => return Ok(format!("Chose \"{}\" in {brief}", cap(&text, 60))),
+                Ok(()) => {
+                    self.took(run, &line, None)?;
+                    return Ok(format!("Chose \"{}\" in {brief}", cap(&text, 60)));
+                }
                 Err(why) if node.fixed || !node.can(Can::Set) => return Err(why),
                 Err(_) => {}
             }
@@ -2514,6 +2542,7 @@ impl Hands {
                     None if took.is_none() => run.notes.push(UNREAD.into()),
                     None => {}
                 }
+                self.took(run, &line, None)?;
                 return Ok(format!("Set {brief} to \"{}\"", cap(&squash(&text), 60)));
             }
         }
@@ -2552,6 +2581,7 @@ impl Hands {
             Some((None, _)) => run.notes.push(UNREAD.into()),
             _ => {}
         }
+        self.took(run, &line, None)?;
         Ok(format!("Typed \"{}\" into {brief}", cap(&squash(&text), 60)))
     }
 
@@ -2569,9 +2599,31 @@ impl Hands {
         // Entries of other lists are none of this one's, whatever their name.
         let open = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(true));
         let before = if open { View::default() } else { self.look(&session, &place.window)? };
+        let grabs = !run.shared && self.desk.grabs(&line.node)?;
+        // Where an open list would take the person's keys and its entries are
+        // known while it is shut, it is chosen from without opening it.
+        if grabs && !open {
+            let inside = self.inside(&place.window, &line.node);
+            let options: Vec<&Line> = before.lines.iter().chain(&before.away).filter(|l| entry(l) && inside.contains(&l.node)).collect();
+            if let Some(hit) = called(&options, text) {
+                if squash(&hit.name).to_lowercase() != squash(text).to_lowercase() {
+                    self.pressing(run, &place.window, &Value::Null, At::Words(&hit.name), false)?;
+                }
+                let press = self.desk.node(&hit.node)?.is_some_and(|n| n.can(Can::Press));
+                if self.desk.act(&hit.node, &if press { Act::Press } else { Act::Select })? {
+                    let end = Instant::now() + Duration::from_millis(300);
+                    while Instant::now() < end {
+                        self.pause(run, 30)?;
+                        if shows(self)?.0 == squash(&hit.name) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let (seen, hidden): (HashSet<String>, HashSet<String>) = (before.lines.into_iter().map(|l| l.node).collect(), before.away.into_iter().map(|l| l.node).collect());
         self.front(run, &place.window)?;
-        if !run.shared && self.desk.grabs(&line.node)? {
+        if grabs {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
         }
         // Without the keyboard in it an opened list takes no choice. One that
@@ -2589,14 +2641,12 @@ impl Hands {
             let view = self.look(&session, &place.window)?;
             let inside = self.inside(&place.window, &line.node);
             let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && hidden.contains(&l.node));
-            let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "list item" | "menu item" | "radio button" | "row") && l.node != line.node && came(l)).collect();
-            let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
-            let hit = fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)));
-            if let Some(hit) = hit {
+            let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| entry(l) && l.node != line.node && came(l)).collect();
+            if let Some(hit) = called(&options, text) {
                 if named && !options.iter().any(|o| squash(&o.name) == had) {
                     had.clear();
                 }
-                if squash(&hit.name).to_lowercase() != want {
+                if squash(&hit.name).to_lowercase() != squash(text).to_lowercase() {
                     self.pressing(run, &place.window, &nothing, At::Words(&hit.name), false)?;
                 }
                 let can = self.desk.node(&hit.node)?;
@@ -3944,6 +3994,10 @@ mod tests {
         late: Option<(usize, Window)>,
         /// What a slow reading gives: the rows of several moments.
         torn: Option<Vec<Node>>,
+        /// How the window is once something was pressed in it.
+        next: Option<Vec<Node>>,
+        /// An open list takes the person's keyboard.
+        greedy: bool,
     }
 
     #[derive(Clone, Default)]
@@ -3979,12 +4033,16 @@ mod tests {
         fn focus(&mut self) -> Result<Focus> {
             Ok(Focus { window: 1, node: self.0.borrow().nodes.iter().find(|n| n.focused).cloned(), secret: false })
         }
+        fn grabs(&mut self, id: &str) -> Result<bool> {
+            Ok(self.0.borrow().greedy && matches!(id, "m" | "c"))
+        }
         fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
             let mut s = self.0.borrow_mut();
             s.acts.push(format!("{id} {act:?}"));
             match act {
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
+                Act::Press if s.next.is_some() => s.nodes = s.next.take().unwrap_or_default(),
                 Act::Press => s.nodes.push(Node { id: "done".into(), depth: 1, role: "text".into(), name: "Saved it".into(), ..Node::default() }),
                 Act::Scroll { down, .. } if id == "l" => {
                     s.rolled = (s.rolled + down).clamp(0, 30);
@@ -4271,6 +4329,48 @@ mod tests {
             assert!(r.error && r.text.contains("(Request 39) is gone") && r.text.contains("Request 41"), "{}", r.text);
             assert_eq!(d.0.borrow().acts.len(), before);
         }
+    }
+
+    #[test]
+    fn a_list_that_goes_on_in_the_moment_of_the_press_is_told_of() {
+        let (mut h, d) = desk();
+        requests(&d, &[41, 40, 39], false);
+        let after = d.0.borrow().nodes.clone();
+        requests(&d, &[40, 39, 38], false);
+        call(&mut h, json!({"action": "state"}));
+        d.0.borrow_mut().next = Some(after);
+        let r = call(&mut h, json!({"action": "click", "target": "Accept Request 39"}));
+        assert!(r.text.contains("another row may have got it") && r.text.contains("\"Request 40\" now"), "{}", r.text);
+        // One that stays as it was needs no word.
+        let r = call(&mut h, json!({"action": "click", "target": "Accept Request 39"}));
+        assert!(!r.error && !r.text.contains("another row"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_list_or_menu_that_would_take_the_persons_keys_stays_shut() {
+        let (mut h, d) = desk();
+        let entry = |id: &str, role: &str, name: &str, depth: usize| Node { id: id.into(), depth, role: role.into(), name: name.into(), away: depth > 1, can: vec![Can::Press], rect: if depth > 1 { Rect::default() } else { Rect::new(10, 400, 80, 20) }, ..Node::default() };
+        {
+            let mut s = d.0.borrow_mut();
+            (s.greedy, s.idle) = (true, Some(0));
+            s.nodes.push(entry("m", "menu", "Tools", 1));
+            s.nodes.push(entry("m1", "menu item", "Wipe board", 2));
+            s.nodes.push(Node { value: Some("Red".into()), can: vec![Can::Open], open: Some(false), ..entry("c", "combo box", "Color", 1) });
+            s.nodes.push(entry("c1", "menu item", "Red", 2));
+            s.nodes.push(entry("c2", "menu item", "Blue", 2));
+            let mut next = s.nodes.clone();
+            next.iter_mut().filter(|n| n.id == "c").for_each(|n| n.value = Some("Blue".into()));
+            s.next = Some(next);
+        }
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(!r.error && r.text.contains("Chose \"Blue\""), "{}", r.text);
+        let r = call(&mut h, json!({"action": "click", "target": "Tools"}));
+        assert!(!r.error && r.text.contains("the menu need not open") && r.text.contains("Wipe board"), "{}", r.text);
+        let r = call(&mut h, json!({"action": "click", "target": "Wipe board"}));
+        assert!(!r.error, "{}", r.text);
+        let s = d.0.borrow();
+        assert!(s.acts.contains(&"c2 Press".to_string()) && s.acts.contains(&"m1 Press".to_string()), "{:?}", s.acts);
+        assert!(!s.acts.iter().any(|a| a.contains("Open") || a == "m Press"), "{:?}", s.acts);
     }
 
     #[test]

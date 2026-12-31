@@ -401,6 +401,31 @@ impl Atspi {
         used
     }
 
+    /// What is chosen in a list that does not say it by itself.
+    fn chosen(&mut self, nodes: &mut [(Node, bool)], within: Duration) {
+        let silent = |n: &Node| n.role == "combo box" && n.value.as_deref().unwrap_or("").replace('\u{fffc}', "").trim().is_empty();
+        let who: Vec<(usize, Ref)> = nodes.iter().enumerate().filter(|(_, (n, _))| silent(n)).filter_map(|(i, (n, _))| Some((i, of(&n.id)?))).collect();
+        if who.is_empty() {
+            return;
+        }
+        // How many first: not all bear being asked for one where none is.
+        let asked: Vec<Call> = who.iter().map(|(_, r)| Call::property(&r.0, &r.1, SELECTION, "NSelectedChildren")).collect();
+        let told = self.bus.all(&asked, within);
+        let who: Vec<(usize, Ref)> = who.into_iter().zip(told).filter(|(_, t)| t.as_ref().ok().and_then(V::number).is_some_and(|n| n >= 1.0)).map(|(w, _)| w).collect();
+        let asked: Vec<Call> = who.iter().map(|(_, r)| Self::call(r, SELECTION, "GetSelectedChild").with("i", vec![V::I32(0)])).collect();
+        let told = self.bus.all(&asked, within);
+        let which: Vec<(usize, Ref)> = who.into_iter().zip(told).filter_map(|((i, _), t)| Some((i, refs(&V::List(vec![t.ok()?])).pop()?))).collect();
+        let asked: Vec<Call> = which.iter().map(|(_, r)| Call::property(&r.0, &r.1, ON, "Name")).collect();
+        let told = self.bus.all(&asked, within);
+        for ((i, _), name) in which.into_iter().zip(told) {
+            let name = name.map(|n| n.text().trim().to_string()).unwrap_or_default();
+            let n = &mut nodes[i].0;
+            if !name.is_empty() && name != n.name.trim() {
+                n.value = Some(name);
+            }
+        }
+    }
+
     /// Level by level, all questions of a level at once.
     pub fn tree(&mut self, root: &Ref, most: usize) -> Tree {
         struct Piece {
@@ -492,6 +517,7 @@ impl Atspi {
         }
         self.values(&mut nodes, left().max(Duration::from_millis(300)));
         let used = self.labels(&mut nodes, left().max(Duration::from_millis(300)));
+        self.chosen(&mut nodes, left().max(Duration::from_millis(300)));
         Tree { nodes: nodes.into_iter().map(|n| n.0).filter(|n| !(matches!(n.role.as_str(), "label" | "text") && used.contains(&n.id))).collect(), cut }
     }
 
@@ -518,6 +544,7 @@ impl Atspi {
         let mut one = [(node, text)];
         self.values(&mut one, Duration::from_millis(500));
         self.labels(&mut one, Duration::from_millis(500));
+        self.chosen(&mut one, Duration::from_millis(500));
         let [(node, _)] = one;
         Some(node)
     }

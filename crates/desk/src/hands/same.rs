@@ -167,13 +167,31 @@ impl Hands {
             self.glide(run, x, y, 3, 1)?;
         }
         self.click_at(run, x, y, button, times, with)?;
-        // A press cannot be stopped on its way: say it where the list went on
-        // in just that moment.
-        if line.alike {
-            let gone = self.desk.node(&line.node)?.is_none();
-            if !gone && self.stands(line)?.is_none_or(|n| !n.rect.empty() && !n.rect.holds(x, y)) {
-                run.notes.push(format!("the window moved while this was pressed: check that it was {} that took it", self.brief(line)));
+        self.took(run, line, Some((x, y)))
+    }
+
+    /// Looked at right after something was done to one of several alike. A
+    /// press cannot be stopped on its way: where the list went on in just
+    /// that moment, another row may have got it, and that is said.
+    pub(super) fn took(&mut self, run: &mut Run, line: &Line, at: Option<(i32, i32)>) -> Result<()> {
+        if !line.alike {
+            return Ok(());
+        }
+        for wait in [0, 30] {
+            if wait > 0 {
+                self.pause(run, wait)?;
             }
+            if self.desk.node(&line.node)?.is_none() {
+                return Ok(());
+            }
+            let there = match self.stands(line)? {
+                Some(n) if at.is_none_or(|(x, y)| n.lies(x, y)) => continue,
+                Some(_) => String::new(),
+                None if line.head.is_empty() => String::new(),
+                None => self.desk.node(&line.head)?.map(|h| says(&h)).filter(|h| !h.is_empty()).map(|h| format!(", and beside it stands \"{}\" now", cap(&h, 60))).unwrap_or_default(),
+            };
+            run.notes.push(format!("the window went on in the moment of this act{there}: another row may have got it. Check that it was {}", self.brief(line)));
+            break;
         }
         Ok(())
     }

@@ -1181,6 +1181,12 @@ impl Desk for X11 {
         self.alone.is_none()
     }
 
+    /// While a menu or a list is open here, every key goes to it. One that a
+    /// second keyboard opens takes only that one's.
+    fn grabs(&mut self, id: &str) -> Result<bool> {
+        Ok(self.alone.is_some() && self.node(id)?.is_some_and(|n| matches!(n.role.as_str(), "combo box" | "menu") || n.role == "menu item" && n.open.is_some()))
+    }
+
     fn release(&mut self) {
         self.let_all_go();
         if self.second.is_some() {
