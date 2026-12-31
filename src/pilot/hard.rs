@@ -216,6 +216,7 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
     let accept = |which: u64, want: &'static [u64]| {
         let c = &c;
         async move {
+            let mut said = Vec::new();
             for _ in 0..8 {
                 let out = c.call("click", json!({"target": format!("Accept Request {which}")})).await;
                 let did = done_so_far(c).await;
@@ -225,8 +226,9 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
                     return;
                 }
                 assert!(!out.contains("Clicked"), "called done, and the page did not take it: {out}");
+                said.push(out.chars().take(300).collect::<String>());
             }
-            panic!("{which} was never accepted");
+            panic!("{which} was never accepted: {}", said.join("\n~~ "));
         }
     };
     accept(38, &[38]).await;
