@@ -32,6 +32,7 @@ const { installProvider } = require('./main/provider.js');
 const { installSessions } = require('./main/sessions.js');
 const { installNotifications } = require('./main/notify.js');
 const { installUpdates } = require('./main/updates.js');
+const { displayName } = require('./main/person.js');
 
 function stopChildren() {
   terminal.stopAll();
@@ -45,7 +46,7 @@ function installApp() {
     const { found, path: binary } = cli.binaryFound();
     let userName = '';
     try {
-      userName = os.userInfo().username;
+      userName = displayName(os.userInfo().username);
     } catch {}
     return {
       appVersion: version,

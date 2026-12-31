@@ -7,6 +7,7 @@
 const { app, net, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 
 const cli = require('./cli.js');
@@ -76,21 +77,96 @@ function resolve() {
       key: envValue(`${name}_API_KEY`),
     };
   }
-  // A key the shell exports goes to that vendor's own address, or to the one exported beside it.
-  if (!p.key && p.auth !== 'none') {
-    const name = p.protocol === 'openai' ? 'OPENAI' : 'ANTHROPIC';
-    const host = hostOf(p.baseUrl);
-    if (host && (host === VENDOR_HOSTS[p.protocol] || host === hostOf(envValue(`${name}_BASE_URL`)))) {
-      const token = name === 'ANTHROPIC' ? envValue('ANTHROPIC_AUTH_TOKEN') : '';
-      p.key = token || envValue(`${name}_API_KEY`);
-      if (token) p.auth = 'bearer';
-    }
-  }
+  withExportedKey(p);
   if (envValue('MECCHA_MODEL')) p.model = envValue('MECCHA_MODEL');
   p.baseUrl = p.baseUrl.trim().replace(/\/+$/, '');
   // Nothing saved, nothing exported: the built-in address without a key is no connection.
   p.configured = !!p.baseUrl && (p.source !== 'built-in' || !!p.key);
   return p;
+}
+
+/** A key the shell exports goes to that vendor's own address, or to the one exported beside it. */
+function withExportedKey(p) {
+  if (p.key || p.auth === 'none') return;
+  const name = p.protocol === 'openai' ? 'OPENAI' : 'ANTHROPIC';
+  const host = hostOf(p.baseUrl);
+  if (!host || (host !== VENDOR_HOSTS[p.protocol] && host !== hostOf(envValue(`${name}_BASE_URL`)))) return;
+  const token = name === 'ANTHROPIC' ? envValue('ANTHROPIC_AUTH_TOKEN') : '';
+  p.key = token || envValue(`${name}_API_KEY`);
+  if (token) p.auth = 'bearer';
+}
+
+const FIELDS = ['protocol', 'baseUrl', 'model', 'smallModel', 'auth', 'apiKey', 'apiKeyEnv'];
+const isDraft = (fields) => !!fields && FIELDS.some((name) => typeof fields[name] === 'string');
+
+/** What is wrong with fields as they were typed, or null. */
+function fieldProblem(fields) {
+  if (typeof fields.baseUrl === 'string' && !/^https?:\/\/[^/\s]+/i.test(fields.baseUrl.trim())) return 'The address starts with http:// or https://, like http://localhost:11434/v1.';
+  if (fields.apiKeyEnv && !/^[A-Za-z_]\w*$/.test(fields.apiKeyEnv.trim())) return 'The name of the variable may hold letters, digits and _ only. Put the key itself in the key field.';
+  if (fields.apiKey && /\s/.test(fields.apiKey.trim())) return 'The key has a space or a line break in it. Copy it again.';
+  return null;
+}
+
+const originOf = (url) => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+};
+
+/**
+ * The connection an unsaved draft would make, with its key. Fields that are
+ * left out are the saved ones; the saved key only for the very same origin:
+ * it never travels to another server, nor over http when it was given for https.
+ */
+function resolveDraft(draft) {
+  const problem = fieldProblem(draft);
+  if (problem) throw new Error(problem);
+  let was;
+  try {
+    was = resolve();
+  } catch (err) {
+    // A damaged file does not keep a new connection from being tried.
+    if (!draft.baseUrl) throw err;
+    was = { protocol: 'openai', baseUrl: '', model: '', smallModel: '', auth: '', keyEnv: '', key: '' };
+  }
+  const given = (name, fallback) => (typeof draft[name] === 'string' ? draft[name].trim() : fallback);
+  const p = { source: 'draft', protocol: given('protocol', was.protocol) === 'openai' ? 'openai' : 'anthropic', baseUrl: given('baseUrl', was.baseUrl).replace(/\/+$/, ''), keyEnv: given('apiKeyEnv', '') };
+  const same = !!originOf(p.baseUrl) && originOf(p.baseUrl) === originOf(was.baseUrl);
+  p.model = given('model', same ? was.model : '') || 'default';
+  p.smallModel = given('smallModel', same ? was.smallModel : '');
+  p.auth = given('auth', same && p.protocol === was.protocol ? was.auth : '');
+  p.key = '';
+  if (p.auth !== 'none') {
+    if (given('apiKey', '')) p.key = given('apiKey', '');
+    else if (p.keyEnv) p.key = envValue(p.keyEnv);
+    else if (same && typeof draft.apiKey !== 'string') p.key = was.key;
+    if (!p.keyEnv) withExportedKey(p);
+  }
+  p.configured = !!p.baseUrl;
+  return p;
+}
+
+const DRAFT_KEY = 'MECCHA_DESKTOP_DRAFT_KEY';
+
+/** A configuration of its own for one test: { env, done }. The key goes through the environment, not onto the disk. */
+function draftConfig(p) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-draft-'));
+  let kept = {};
+  try {
+    // Extra headers and limits belong to the server they were written for.
+    const saved = readConfig().provider || {};
+    if (originOf(saved.base_url) === originOf(p.baseUrl)) kept = saved;
+  } catch {}
+  const provider = { ...kept, protocol: p.protocol, base_url: p.baseUrl, model: p.model, small_model: p.smallModel || null, api_key: null, api_key_env: p.key ? DRAFT_KEY : null };
+  if (p.auth) provider.auth = p.auth;
+  else delete provider.auth;
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ provider }), { mode: 0o600 });
+  return {
+    env: { MECCHA_CONFIG_DIR: dir, [DRAFT_KEY]: p.key, MECCHA_PROTOCOL: '', MECCHA_MODEL: '' },
+    done: () => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }, () => {}),
+  };
 }
 
 /** False only when it is certain that there is nothing to talk to. */
@@ -137,24 +213,21 @@ function writeKey(key) {
 }
 
 async function set(fields) {
+  const problem = fieldProblem(fields);
+  if (problem) return { ok: false, error: problem };
   const args = [];
   const given = (name) => typeof fields[name] === 'string';
   if (given('protocol')) args.push(`--protocol=${fields.protocol === 'openai' ? 'openai' : 'anthropic'}`);
   if (given('baseUrl')) {
-    const url = fields.baseUrl.trim();
-    if (!/^https?:\/\/[^/\s]+/i.test(url)) return { ok: false, error: 'The address starts with http:// or https://, like http://localhost:11434/v1.' };
-    args.push(`--base-url=${url}`);
+    args.push(`--base-url=${fields.baseUrl.trim()}`);
   }
   if (given('model')) args.push(`--model=${fields.model.trim() || 'default'}`);
   if (given('smallModel')) args.push(`--small-model=${fields.smallModel.trim()}`);
   if (given('auth')) args.push(`--auth=${fields.auth || (fields.protocol === 'openai' ? 'bearer' : 'x-api-key')}`);
   if (given('apiKeyEnv')) {
-    const name = fields.apiKeyEnv.trim();
-    if (name && !/^[A-Za-z_]\w*$/.test(name)) return { ok: false, error: 'The name of the variable may hold letters, digits and _ only. Put the key itself in the key field.' };
-    args.push(`--api-key-env=${name}`);
+    args.push(`--api-key-env=${fields.apiKeyEnv.trim()}`);
   }
   const key = given('apiKey') ? fields.apiKey.trim() : null;
-  if (key && /\s/.test(key)) return { ok: false, error: 'The key has a space or a line break in it. Copy it again.' };
   if (!args.length && key === null) return { ok: true };
   await cli.whenReady();
   try {
@@ -169,13 +242,16 @@ async function set(fields) {
   }
 }
 
-/** Ask the model for real: does the server answer, is the model there, does it write, does it use tools. */
-async function test() {
+/**
+ * Ask the model for real: does the server answer, is the model there, does it
+ * write, does it use tools. `draft`: fields as for set(), tried without saving.
+ */
+async function test(draft) {
   const started = Date.now();
   const say = await explain;
   let p;
   try {
-    p = resolve();
+    p = isDraft(draft) ? resolveDraft(draft) : resolve();
   } catch (err) {
     return { ok: false, model: '', ms: 0, checks: [], error: errorText(err) };
   }
@@ -187,7 +263,16 @@ async function test() {
     return end(`${title}. ${detail}`);
   };
   if (!p.configured) return end('No model is connected yet. Enter the address of a model server.');
-  const first = await cli.cliJson(['doctor', '--json', '--bare'], 30000);
+  const own = p.source === 'draft' ? draftConfig(p) : { env: {}, done() {} };
+  try {
+    return await steps(p, checks, end, fail, own.env);
+  } finally {
+    own.done();
+  }
+}
+
+async function steps(p, checks, end, fail, env) {
+  const first = await cli.cliJson(['doctor', '--json', '--bare'], 30000, env);
   if (!first.ok) return fail('The server answers', first.timedOut ? 'connection timed out' : first.error);
   const reached = first.data;
   // Some servers have no list of models and still answer: then the reply itself decides.
@@ -202,7 +287,7 @@ async function test() {
   }
   if (ids.length) checks.push({ name: 'The model is there', ok: true, detail: '' });
   if (noList) return end(null);
-  const full = await cli.cliJson(['doctor', '--full', '--json', '--bare'], 120000);
+  const full = await cli.cliJson(['doctor', '--full', '--json', '--bare'], 120000, env);
   if (!full.ok) {
     if (!full.timedOut) return fail('The model replies', full.error);
     checks.push({ name: 'The model replies', ok: false, detail: 'It took longer than two minutes. A large model may still be loading.' });
@@ -220,11 +305,11 @@ async function test() {
   return end(null);
 }
 
-/** GET /models at the configured address, in both protocols' forms. */
-async function models({ fetch = net.fetch, timeout = 8000 } = {}) {
+/** GET /models at the configured address (or a draft's), in both protocols' forms. */
+async function models(draft, { fetch = net.fetch, timeout = 8000 } = {}) {
   let p;
   try {
-    p = resolve();
+    p = isDraft(draft) ? resolveDraft(draft) : resolve();
   } catch (err) {
     return { ok: false, current: '', models: [], error: errorText(err) };
   }
@@ -311,12 +396,12 @@ async function openConfig({ which }) {
 function installProvider() {
   handle('provider:get', get);
   handle('provider:set', set);
-  handle('provider:test', test);
-  handle('models:list', () => models());
+  handle('provider:test', (draft) => test(draft));
+  handle('models:list', (draft) => models(draft));
   handle('skills:list', skills);
   handle('agents:list', agents);
   handle('connectors:list', connectors);
   handle('config:open', openConfig);
 }
 
-module.exports = { installProvider, isConfigured, resolve, get, set, test, models, modelsUrl, configFile };
+module.exports = { installProvider, isConfigured, resolve, resolveDraft, get, set, test, models, modelsUrl, configFile };

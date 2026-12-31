@@ -75,6 +75,7 @@ test('a key belongs to its server', async () => {
   const { formFrom, formErrors } = await load();
   assert.deepEqual(formErrors(formFrom(saved), saved), {});
   assert.match(formErrors({ ...formFrom(saved), address: 'https://other.example.com' }, saved).key, /models\.example\.com/);
+  assert.match(formErrors({ ...formFrom(saved), address: 'http://models.example.com/v1' }, saved).key, /https:\/\/models\.example\.com/, 'nor from https to http');
   assert.match(formErrors({ ...formFrom(saved), keyMode: 'env', env: 'sk-abc' }, saved).env, /key itself/);
   assert.ok(formErrors({ ...formFrom(saved), keyMode: 'env', env: 'MY KEY' }, saved).env);
   assert.ok(formErrors({ ...formFrom(saved), keyMode: 'paste', key: ' ' }, saved).key);

@@ -100,12 +100,12 @@ function binaryToStart() {
   return binary;
 }
 
-/** Run the CLI to its end: { ok, code, stdout, stderr, error }. */
-function runCli(args, timeoutMs = 20000) {
+/** Run the CLI to its end: { ok, code, stdout, stderr, error }. `env`: on top of the usual one. */
+function runCli(args, timeoutMs = 20000, env = {}) {
   return new Promise((resolve) => {
     let proc;
     try {
-      proc = spawn(binaryToStart(), args, { env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      proc = spawn(binaryToStart(), args, { env: { ...childEnv(), ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     } catch (err) {
       resolve({ ok: false, error: String((err && err.message) || err), stdout: '', stderr: '' });
       return;
@@ -142,9 +142,9 @@ function firstError(stderr) {
 }
 
 /** Run the CLI for JSON: { ok, data } or { ok: false, error }. */
-async function cliJson(args, timeoutMs) {
+async function cliJson(args, timeoutMs, env) {
   await whenReady();
-  const res = await runCli(args, timeoutMs);
+  const res = await runCli(args, timeoutMs, env);
   try {
     // `doctor` says what is wrong in its JSON and exits with 1.
     return { ok: true, data: JSON.parse(res.stdout), code: res.code };

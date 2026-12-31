@@ -41,8 +41,10 @@ function sideAnswer({ whole }) {
 /** `answer(request)` gives steps: { text }, { think }, { tool, input }, { wait }, { status, body } or { hang }. */
 async function startModelServer(answer) {
   const requests = [];
+  const keys = []; // what each call signed in with, '' for nothing
   let calls = 0;
   const server = http.createServer(async (req, res) => {
+    keys.push(req.headers['x-api-key'] || req.headers.authorization || '');
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const url = new URL(req.url, 'http://localhost');
@@ -122,6 +124,7 @@ async function startModelServer(answer) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
+    keys,
     close: () => {
       server.closeAllConnections();
       server.close();

@@ -380,6 +380,17 @@ async function withScriptedModel(t) {
   const tested = await bridge('providerTest');
   check('the connection test gives its steps', tested.checks.length >= 3 && tested.checks[0].ok && tested.checks[1].ok, tested);
 
+  // A draft is tried without touching what is saved, and the saved key stays with its server.
+  const before = fs.readFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), 'utf8');
+  const other = await startModelServer(answer);
+  const draft = { baseUrl: `${other.url}/v1` };
+  const drafts = [await bridge('modelsList', draft), await bridge('providerTest', { ...draft, model: 'play-small' }), await bridge('providerTest', { model: 'no-such-model' })];
+  check('a draft is tried at its own address', drafts[0].ok && drafts[1].model === 'play-small' && drafts[1].checks[0].ok && other.requests.length > 0, drafts);
+  check('and says what is wrong with it', !drafts[2].ok && /no-such-model/.test(drafts[2].error), drafts[2]);
+  check('the saved key did not go there', other.keys.every((k) => !k), other.keys.length);
+  check('and nothing was saved', fs.readFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), 'utf8') === before);
+  other.close();
+
   // Files.
   const found = await bridge('searchFiles', { cwd: dir, query: 'tide', limit: 5 });
   check('files are found by name', found.ok && found.files[0].rel === 'src/tide tables.js' && fs.existsSync(found.files[0].path), found);

@@ -156,11 +156,20 @@ export async function downloadVoiceModel() {
   } catch (err) {
     res = { ok: false, error: String((err && err.message) || err) };
   }
+  const { done = 0 } = voice.download || {};
   voice.progress = null;
+  voice.download = null;
+  if (res && res.cancelled) {
+    // Offered again, to go on where it stopped.
+    voice.offer = { ...voice.offer, done };
+    voice.model = 'offer';
+    setVoiceStatus('');
+    return false;
+  }
   if (!res || !res.ok) {
     voice.model = 'failed';
     voice.modelError = problemFrom(res && res.error, 'The download stopped.');
-    setVoiceStatus([voice.modelError.message, voice.modelError.fix].filter(Boolean).join(' · '), 'error');
+    setVoiceStatus('');
     return false;
   }
   // Minutes may have passed: the microphone opens when the person asks again.
@@ -168,6 +177,12 @@ export async function downloadVoiceModel() {
   setVoiceStatus('');
   refreshMicrophones();
   return true;
+}
+
+export function cancelVoiceDownload() {
+  if (voice.model !== 'downloading' && voice.model !== 'checking') return;
+  setVoiceStatus('Stopping the download…');
+  window.meccha.voiceDownloadCancel().catch(() => {});
 }
 
 export function closeVoiceModel() {
@@ -343,7 +358,7 @@ export function installVoice() {
   });
 
   window.meccha.onVoiceProgress((ev) => {
-    if (!ev) return;
+    if (!ev || (voice.model !== 'downloading' && voice.model !== 'checking')) return;
     if (ev.type === 'progress') {
       const done = Number(ev.done) || 0;
       const total = Number(ev.total) || 0;

@@ -141,7 +141,7 @@ let sending = false;
 let cost = 0; // ms the last save took here
 let lastError = '';
 
-const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).length, c.workspace].join('\u0001');
+const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).map((q) => q.id), JSON.stringify(c.draftFiles || []), c.pinnedAt, c.workspace].join('\u0001');
 
 /** { base, ids, chats } with the chats that changed since the last call. */
 export function changes() {

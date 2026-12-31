@@ -1,12 +1,14 @@
 // The connection to the model server, as a form. Settings and the first run
 // show the same one; whoever shows it draws the buttons from form.view().
+// What was typed is tried first and saved only when it works, or when the
+// person says so: a wrong key does not replace a connection that is in use.
 import { state, setModel } from './state.js';
 import { emit } from './bus.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { showMenu, closeMenu } from './ui/menu.js';
 import { uid, segmented, details, errorText } from './settings/kit.js';
-import { PRESETS, readAddress, hostOf, isThisComputer, keyIsExposed, requestUrl, presetOf, shownModel, formFrom, formErrors, formChange, savedAfter, explainProblem, seconds } from './settings/connection.js';
+import { PRESETS, readAddress, hostOf, originOf, isThisComputer, keyIsExposed, requestUrl, presetOf, shownModel, formFrom, formErrors, formChange, savedAfter, explainProblem, seconds } from './settings/connection.js';
 
 const ask = async (call) => {
   try {
@@ -24,14 +26,14 @@ export const readProvider = () => ask(() => window.meccha.providerGet());
  * saved: what providerGet() answered. draft: draft() of an earlier form, to
  * go on where the person left. first: the first run, which shows the fields
  * once a server is chosen. onview(view) hears about { phase, dirty, saved }
- * with phase idle | working | choose | passed | failed.
+ * with phase idle | working | choose | passed | failed. passed: it is saved.
  */
 export function createProviderForm({ saved, draft = null, first = false, onview = () => {} }) {
   let form = { ...formFrom(saved), ...(draft || {}) };
   let phase = 'idle';
   let round = 0; // a new number makes the answers of an older test worthless
   let errors = {};
-  let models = null; // the list of the server that is saved now
+  let models = null; // { of, ids }: the list of the server and key in `of`
   let started = !first || !!form.address;
   let showAll = !first; // the first run hides what a chosen server settles by itself
   const id = uid('provider');
@@ -161,7 +163,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   // Enter in a field submits, and the CSP forbids a real submission anyway.
   const el = h('form.provider-form', { novalidate: true, autocomplete: 'off', onsubmit: (ev) => { ev.preventDefault(); submit(); } }, fields, replaces, report, h('button.sr-only', { type: 'submit', tabindex: '-1', 'aria-hidden': 'true' }));
 
-  const hasSavedKey = () => !!saved && saved.hasKey && !saved.keyEnv && saved.auth !== 'none' && hostOf(readAddress(form.address).url) === hostOf(saved.baseUrl);
+  const hasSavedKey = () => !!saved && saved.hasKey && !saved.keyEnv && saved.auth !== 'none' && originOf(readAddress(form.address).url) === originOf(saved.baseUrl);
   const moved = () => !!saved && saved.configured && hostOf(readAddress(form.address).url || '') !== hostOf(saved.baseUrl);
 
   // ── Drawing ────────────────────────────────────────────────────────────
@@ -209,20 +211,16 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     exposed.classList.toggle('hidden', form.keyMode === 'none' || !url || !keyIsExposed(url));
     const listable = canList();
     for (const button of [modelButton, smallButton]) button.disabled = !listable;
-    modelHelp.textContent = listable ? 'Choose from the list, or type the exact name.' : 'Type the exact name, or leave it empty: Meccha shows what the server has once it is connected.';
+    modelHelp.textContent = listable ? 'Choose from the list, or type the exact name.' : 'Type the exact name, or leave it empty: Meccha then asks the server what it has.';
     const losesKey = moved() && saved.hasKey && !saved.keyEnv && saved.auth !== 'none';
     replaces.classList.toggle('hidden', !moved() || !started);
-    replaces.textContent = moved() ? `This replaces the connection to ${hostOf(saved.baseUrl)}${losesKey ? ' and forgets its key' : ''}.` : '';
+    replaces.textContent = moved() ? `Once the test passes, this replaces the connection to ${hostOf(saved.baseUrl)}${losesKey ? ' and forgets its key' : ''}.` : '';
     drawErrors();
   }
 
-  // The list comes from the saved server, so it fits only while address and
-  // key are the saved ones.
-  function canList() {
-    if (!saved || !saved.configured) return false;
-    const change = formChange({ ...form, address: readAddress(form.address).url || form.address }, saved) || {};
-    return !['baseUrl', 'protocol', 'auth', 'apiKey', 'apiKeyEnv'].some((name) => name in change);
-  }
+  // A server can be asked as soon as address and key could be used.
+  const canList = () => started && !['address', 'key', 'env'].some((name) => formErrors(form, saved)[name]);
+  const change = () => formChange(form, saved);
 
   function edited(name) {
     delete errors[name];
@@ -261,16 +259,19 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   // ── The list of models ─────────────────────────────────────────────────
 
   async function loadModels() {
-    if (models) return { ok: true, models };
-    const answer = await ask(() => window.meccha.modelsList());
+    const { model: _model, smallModel: _small, ...server } = change() || {};
+    const of = JSON.stringify([saved && saved.baseUrl, server]);
+    if (models && models.of === of) return { ok: true, models: models.ids };
+    const answer = await ask(() => window.meccha.modelsList(Object.keys(server).length ? server : undefined));
     if (!answer.ok) return answer;
-    models = (answer.models || []).map((m) => m.id).filter(Boolean);
-    return { ok: true, models };
+    models = { of, ids: (answer.models || []).map((m) => m.id).filter(Boolean) };
+    return { ok: true, models: models.ids };
   }
 
   async function pickModel(target, button, list = null) {
     const control = target === 'model' ? model : small;
     if (!list) {
+      tidyAddress();
       button.replaceChildren(icon('loader-circle'));
       button.firstChild.classList.add('spin');
       const answer = await loadModels();
@@ -297,7 +298,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     showMenu(button, items, { align: 'end', width: control.parentElement.offsetWidth, search: list.length > 8 ? 'Find a model' : null, onClose: () => control.setAttribute('aria-expanded', 'false') });
   }
 
-  // ── Save and test ──────────────────────────────────────────────────────
+  // ── Test, then save ──────────────────────────────────────────────────────
 
   const where = () => ({ address: readAddress(form.address).url || '', model: form.model.trim(), env: form.keyMode === 'env' ? form.env : '' });
 
@@ -308,18 +309,20 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const line = h('li.step', mark, words);
     list().append(line);
     line.scrollIntoView({ block: 'nearest' });
-    return (ok, next = text, detail = '') => {
+    const finish = (ok, next = text, detail = '') => {
       line.classList.add(ok ? 'ok' : 'bad');
       mark.replaceChildren(icon(ok ? 'check' : 'x'));
       clear(words).append(next, detail ? h('span.step-detail', detail) : '');
     };
+    finish.remove = () => line.remove();
+    return finish;
   }
   const list = () => report.querySelector('.steps') || report.appendChild(h('ul.steps'));
 
-  function fail(problem, raw) {
+  function fail(problem, raw, keep = null) {
     const target = problem.field && { address, key: form.keyMode === 'paste' ? key : null, env, model }[problem.field];
     report.append(
-      h('div.notice.danger.form-problem', icon('circle-alert'), h('div.grow.selectable', h('strong', problem.title), h('p', problem.hint), raw && raw !== problem.title ? details(raw) : null))
+      h('div.notice.danger.form-problem', icon('circle-alert'), h('div.grow.selectable', h('strong', problem.title), h('p', problem.hint), raw && raw !== problem.title ? details(raw) : null, keep))
     );
     setPhase('failed');
     sync();
@@ -343,37 +346,14 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const stale = () => mine !== round;
     clear(report);
     setPhase('working');
-    const save = async () => {
-      const change = formChange(form, saved);
-      if (!change) return true;
-      const done = step('Saving the connection');
-      const answer = await ask(() => window.meccha.providerSet(change));
-      if (stale() && !answer.ok) return false;
-      if (!answer.ok) {
-        done(false, 'Not saved');
-        fail({ title: 'The connection could not be saved.', hint: 'Nothing changed, and what you typed is still here.' }, answer.error);
-        return false;
-      }
-      saved = savedAfter(saved, change);
-      if (change.baseUrl || change.protocol || change.apiKey || change.apiKeyEnv) models = null;
-      if (change.apiKey) Object.assign(form, { key: '', keyMode: 'keep' });
-      // A model picked in the message box belonged to the old choice.
-      if (('model' in change || change.baseUrl) && state.model) setModel({ model: null });
-      emit('provider');
-      if (stale()) return false;
-      done(true, 'Saved');
-      sync();
-      return true;
-    };
 
-    if (!(await save())) return;
     if (!form.model.trim()) {
       const done = step(`Asking ${hostOf(form.address)} for its models`);
       const answer = await loadModels();
       if (stale()) return;
       if (!answer.ok) {
         done(false, 'No list of models');
-        fail(explainProblem(answer.error, where()), answer.error);
+        fail(explainProblem(answer.error, where()), answer.error, saveAnyway());
         return;
       }
       done(true, `${hostOf(form.address)} answers`);
@@ -389,27 +369,69 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
       }
       [form.model] = answer.models;
       sync();
-      if (!(await save())) return;
     }
 
     const done = step(isThisComputer(form.address) ? `Asking ${form.model} to answer. The first time can take a minute` : `Asking ${form.model} to answer`);
-    const answer = await ask(() => window.meccha.providerTest());
+    const answer = await ask(() => window.meccha.providerTest(change() || undefined));
     if (stale()) return;
+    done.remove();
     const checks = answer.checks || [];
-    const lines = list();
-    lines.lastChild.remove();
     for (const check of checks) step(check.name)(check.ok, check.name, check.ok ? check.detail || '' : '');
-    if (answer.ok) {
-      report.append(h('div.form-success', { role: 'status' }, icon('circle-check'), h('span', h('strong', `${shownModel(answer.model) || form.model} is ready.`), answer.ms ? ` It answered in ${seconds(answer.ms)}.` : '')));
-      setPhase('passed');
-      sync();
-      report.lastChild.scrollIntoView({ block: 'nearest' });
+    if (!answer.ok) {
+      if (!checks.length) step('Test')(false, 'No useful answer');
+      const bad = checks.find((c) => !c.ok);
+      const raw = answer.error || (bad && bad.detail) || '';
+      fail(explainProblem(raw, where()), raw, saveAnyway());
       return;
     }
-    if (!checks.length) step('Test')(false, 'No useful answer');
-    const bad = checks.find((c) => !c.ok);
-    const raw = answer.error || (bad && bad.detail) || '';
-    fail(explainProblem(raw, where()), raw);
+    if (!(await save(stale))) return;
+    settled(`${shownModel(answer.model) || form.model} is ready.`, answer.ms ? ` It answered in ${seconds(answer.ms)}.` : '');
+  }
+
+  /** Write down what is in the form. False when that failed or nobody waits for it any more. */
+  async function save(stale) {
+    const now = change();
+    if (!now) return true;
+    const done = step('Saving the connection');
+    const answer = await ask(() => window.meccha.providerSet(now));
+    if (!answer.ok) {
+      if (stale()) return false;
+      done(false, 'Not saved');
+      fail({ title: 'The connection could not be saved.', hint: 'Nothing changed, and what you typed is still here.' }, answer.error);
+      return false;
+    }
+    saved = savedAfter(saved, now);
+    if (now.apiKey) Object.assign(form, { key: '', keyMode: 'keep' });
+    // A model picked in the message box belonged to the old choice.
+    if (('model' in now || now.baseUrl) && state.model) setModel({ model: null });
+    emit('provider');
+    if (stale()) return false;
+    done(true, 'Saved');
+    return true;
+  }
+
+  function settled(title, words) {
+    report.append(h('div.form-success', { role: 'status' }, icon('circle-check'), h('span', h('strong', title), words)));
+    setPhase('passed');
+    sync();
+    report.lastChild.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** For a server that is off right now, or a test that is wrong. */
+  function saveAnyway() {
+    if (!change()) return null;
+    const kept = saved && saved.configured ? h('p', `Nothing was saved. Meccha still uses ${shownModel(saved.model) || 'the model'} at ${hostOf(saved.baseUrl)}.`) : null;
+    const button = h('button.btn.sm.save-anyway', {
+      type: 'button',
+      onclick: async () => {
+        if (phase === 'working') return;
+        const mine = (round += 1);
+        clear(report);
+        setPhase('working');
+        if (await save(() => mine !== round)) settled('Saved without a passed test.', ' Meccha uses this connection from now on.');
+      },
+    }, 'Save anyway');
+    return [kept, button];
   }
 
   function stop() {

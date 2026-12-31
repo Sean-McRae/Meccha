@@ -89,7 +89,7 @@ module.exports = [
     await click('.preset[data-preset="ollama"]');
     await js(`document.querySelector('.replaces').scrollIntoView({ block: 'center' }); 1`);
     await shot('ollama');
-    await js(press('Save and test'));
+    await js(press('Test and save'));
     await waitFor(`!!document.querySelector('.menu')`);
     await wait(250);
     await shot('choose');
@@ -100,27 +100,29 @@ module.exports = [
   } }),
   settings('model-errors', 'model', { answers: { ...answers.pasted, providerSet: { ok: false, error: 'The configuration file could not be written: access is denied.' } }, async act({ js, shot, wait, waitFor, click, type }) {
     await click('.preset[data-preset="openrouter"]');
-    await js(press('Save and test'));
+    await js(press('Test and save'));
     await wait(200);
     await shot('missing-key');
     await click('.form-rest [role="radio"]:nth-child(3)');
     await js(press('Environment variable'));
     await js(`document.querySelector('[id$="-env"]').select(); 1`);
     await type('sk-or-v1-0000000000');
-    await js(press('Save and test'));
+    await js(press('Test and save'));
     await wait(150);
     await shot('key-as-variable');
     await js(`document.querySelector('[id$="-address"]').select(); 1`);
     await type('http://10.0.0.5:99999/v1');
-    await js(press('Save and test'));
+    await js(press('Test and save'));
     await wait(150);
     await shot('address');
     await js(`document.querySelector('[id$="-address"]').select(); 1`);
     await type('http://10.0.0.5:8000/v1');
     await js(`document.querySelector('[id$="-env"]').select(); 1`);
     await type('ROUTER_KEY');
+    await js(`document.querySelector('[id$="-model"]').select(); 1`);
+    await type('sonata-large');
     await shot('unencrypted');
-    await js(press('Save and test'));
+    await js(press('Test and save'));
     await waitFor(`!!document.querySelector('.form-problem')`);
     await shot('not-saved');
   } }),
@@ -128,20 +130,18 @@ module.exports = [
   settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),
   settings('permissions-full', 'permissions', { fields: { permissionMode: 'bypassPermissions' }, async act({ shot, hover }) { await hover('.choice'); await shot(); } }),
   settings('permissions-sandbox', 'permissions', { fields: { permissionMode: 'sandbox' } }),
-  settings('voice-model', 'voice', { answers: { voiceStatus: { ready: false, state: 'needs_model', microphone: 'gone', microphones: [{ id: 'm1', name: 'Headset microphone with a remarkably long name, USB', default: true, muted: true }], offer: { name: 'Speech model, small', credit: 'Example Lab', bytes: 482e6, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\voice' } } }, async act({ js, shot, wait, click }) {
+  settings('voice-model', 'voice', { answers: { voiceStatus: { ready: false, state: 'needs_model', microphone: 'gone', microphones: [{ id: 'm1', name: 'Headset microphone with a remarkably long name, USB', default: true, muted: true }], offer: { name: 'Speech model, small', credit: 'Example Lab', bytes: 482e6, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\voice' } } }, async act({ js, shot, wait, waitFor, click }) {
     await shot();
     await click('.set-select');
     await wait(250);
     await shot('microphones');
     await js(`window.__meccha.closeMenu(); 1`);
     await js(press('Download'));
-    await wait(350);
-    await shot('ask');
-    await js(`[...document.querySelectorAll('dialog[open]')].pop().querySelector('.btn.primary').click(); 1`);
-    await wait(100);
-    await js(`mock.fire('voice:progress', { type: 'progress', done: 190e6, total: 482e6 }); 1`);
-    await wait(250);
+    await waitFor(`document.querySelector('.progress-block') && +document.querySelector('.progress-block').getAttribute('aria-valuenow') >= 30`);
     await shot('downloading');
+    await js(press('Cancel'));
+    await waitFor(`[...document.querySelectorAll('dialog[open] button')].some((b) => b.textContent.trim() === 'Download')`);
+    await shot('cancelled');
   } }),
   settings('voice-none', 'voice', { answers: { voiceStatus: { ready: false, state: 'unavailable', microphones: [], error: { message: 'No sound system was found.', fix: 'Start PulseAudio or PipeWire, then check again.' } } } }),
   settings('cap-many', 'capabilities', { answers: { skillsList: { ok: true, items: many } }, async act({ js, shot, type }) {

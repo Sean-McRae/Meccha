@@ -127,3 +127,27 @@ test('Esc while voice is still being checked opens no microphone', async () => {
   assert.equal(voice.active, false);
   assert.equal(voice.busy, false);
 });
+
+test('a download that ends, fails or is stopped leaves no progress behind', async () => {
+  const { voice, downloadVoiceModel, cancelVoiceDownload } = await load;
+  const bridge = globalThis.window.meccha;
+  const clean = () => assert.deepEqual([voice.text, voice.progress, voice.download], ['', null, null]);
+  assert.equal(await downloadVoiceModel(), false);
+  assert.equal(voice.model, 'failed');
+  assert.deepEqual(voice.modelError, { message: 'The connection was lost', fix: 'Try again' });
+  clean();
+  let stop;
+  bridge.voiceDownload = () => new Promise((resolve) => { stop = () => resolve({ ok: false, cancelled: true, error: 'x' }); });
+  bridge.voiceDownloadCancel = async () => stop();
+  const running = downloadVoiceModel();
+  voice.download = { done: 5, total: 10 };
+  cancelVoiceDownload();
+  assert.equal(await running, false);
+  assert.equal(voice.model, 'offer');
+  assert.equal(voice.offer.done, 5);
+  clean();
+  bridge.voiceDownload = async () => ({ ok: true });
+  assert.equal(await downloadVoiceModel(), true);
+  assert.equal(voice.model, 'ready');
+  clean();
+});

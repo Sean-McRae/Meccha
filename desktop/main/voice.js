@@ -7,7 +7,7 @@ const cli = require('./cli.js');
 const { handle, send, errorText } = require('./ipc.js');
 
 const voices = new Map(); // voice request id -> proc
-const downloads = new Set(); // running `meccha voice --download` processes
+const downloads = new Map(); // running `meccha voice --download` process -> cancelled
 
 function lastJsonLine(text) {
   const lines = String(text || '')
@@ -46,15 +46,16 @@ async function download() {
       resolve({ ok: false, error: errorText(err) });
       return;
     }
-    downloads.add(proc);
+    downloads.set(proc, false);
     let settled = false;
     let failure = null;
     let errOut = '';
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      const cancelled = downloads.get(proc);
       downloads.delete(proc);
-      resolve(result);
+      resolve(cancelled ? { ok: false, cancelled: true, error: 'The download was stopped.' } : result);
     };
     cli.eachLine(proc.stdout, (line) => {
       if (!line.trim()) return;
@@ -74,6 +75,15 @@ async function download() {
       else finish({ ok: false, error: failure || errOut.trim() || `meccha voice exited with code ${code}` });
     });
   });
+}
+
+/** What has arrived is kept: the next download goes on from there. */
+function cancelDownload() {
+  for (const proc of downloads.keys()) {
+    downloads.set(proc, true);
+    try { proc.kill(); } catch {}
+  }
+  return { ok: true };
 }
 
 async function listen({ id, silence, language, microphone }) {
@@ -135,6 +145,7 @@ async function setMicrophone({ id }) {
 function installVoice() {
   handle('voice:status', status);
   handle('voice:download', download);
+  handle('voice:downloadCancel', cancelDownload);
   handle('voice:start', listen);
   handle('voice:stop', say('stop'));
   handle('voice:cancel', say('cancel'));
@@ -142,7 +153,7 @@ function installVoice() {
 }
 
 function stopAll() {
-  for (const proc of [...voices.values(), ...downloads]) {
+  for (const proc of [...voices.values(), ...downloads.keys()]) {
     try { proc.kill(); } catch {}
   }
 }

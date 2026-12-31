@@ -89,6 +89,7 @@ contextBridge.exposeInMainWorld('meccha', {
   // Voice
   voiceStatus: call('voice:status'),
   voiceDownload: call('voice:download'),
+  voiceDownloadCancel: call('voice:downloadCancel'),
   voiceStart: call('voice:start'),
   voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
   voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),

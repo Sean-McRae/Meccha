@@ -135,10 +135,10 @@ test('the key stays in the main process', async () => {
 
 test('models: both protocols, and errors in plain words', async () => {
   const file = path.join(work, 'config', 'config.json');
-  const ask = async (p, reply) => {
+  const ask = async (p, reply, draft) => {
     fs.writeFileSync(file, JSON.stringify({ provider: { model: 'm', ...p } }));
     let call;
-    const res = await provider.models({ fetch: async (url, opts) => { call = { url, ...opts }; return reply(); } });
+    const res = await provider.models(draft, { fetch: async (url, opts) => { call = { url, ...opts }; return reply(); } });
     return { res, call };
   };
   const ok = (body) => () => new Response(JSON.stringify(body));
@@ -157,4 +157,39 @@ test('models: both protocols, and errors in plain words', async () => {
   assert.match(res.error, /Nothing is running at http:\/\/localhost:1\./);
   ({ res } = await ask({ protocol: 'openai', base_url: 'http://localhost:1' }, () => new Response('<html>')));
   assert.match(res.error, /^The address does not fit/);
+  // An unsaved draft is asked at its own address, and nothing is written.
+  ({ res, call } = await ask({ protocol: 'openai', base_url: 'http://h:1/v1', api_key: 'k' }, ok({ data: [] }), { baseUrl: 'http://other:2/v1' }));
+  assert.strictEqual(call.url, 'http://other:2/v1/models');
+  assert.ok(!('Authorization' in call.headers), 'the saved key stays with its server');
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).provider.base_url, 'http://h:1/v1');
+});
+
+test('a draft uses the saved key only at the very same origin', () => {
+  const file = path.join(work, 'config', 'config.json');
+  const saved = { protocol: 'openai', base_url: 'https://h.example.com/v1', model: 'm', small_model: 's', api_key: 'secret' };
+  fs.writeFileSync(file, JSON.stringify({ provider: saved }));
+  const key = (draft) => provider.resolveDraft(draft).key;
+  assert.strictEqual(key({ model: 'other' }), 'secret');
+  assert.strictEqual(key({ baseUrl: 'https://h.example.com/api/v1/' }), 'secret');
+  assert.strictEqual(key({ baseUrl: 'https://H.example.com:443/v1' }), 'secret');
+  for (const baseUrl of ['http://h.example.com/v1', 'https://h.example.com:8443/v1', 'https://h.example.com.evil.test/v1', 'https://evil.test/https://h.example.com/v1', 'https://h.example.com@evil.test/v1', 'https://sub.h.example.com/v1']) {
+    assert.strictEqual(key({ baseUrl }), '', baseUrl);
+    assert.strictEqual(key({ baseUrl, apiKey: 'typed' }), 'typed');
+  }
+  assert.strictEqual(key({ auth: 'none' }), '');
+  assert.strictEqual(key({ apiKey: '' }), '');
+  process.env.DRAFT_TEST_KEY = 'from-env';
+  assert.strictEqual(key({ baseUrl: 'https://evil.test', apiKeyEnv: 'DRAFT_TEST_KEY' }), 'from-env');
+  assert.strictEqual(key({ apiKeyEnv: 'DRAFT_TEST_NONE' }), '', 'an empty variable is not made up for by the saved key');
+  delete process.env.DRAFT_TEST_KEY;
+  assert.strictEqual(provider.resolveDraft({ baseUrl: 'https://new.example.com' }).model, 'default');
+  assert.throws(() => provider.resolveDraft({ baseUrl: 'ftp://x' }), /starts with http/);
+  assert.throws(() => provider.resolveDraft({ apiKey: 'a b' }), /space/);
+});
+
+test('people are called by a name, machines by none', () => {
+  const { displayName } = require('../main/person.js');
+  const names = { robin: 'Robin', 'robin.example': 'Robin', 'Robin Example': 'Robin', 'MARIE-CLAIRE': 'Marie', DeShawn: 'DeShawn', 'søren': 'Søren' };
+  for (const [account, name] of Object.entries(names)) assert.strictEqual(displayName(account), name);
+  for (const account of ['', null, 'Administrator', 'user', 'root', 'WDAGUtilityAccount1', 'build-7', 'pc$', 'u123456', 'x', 'desktop-9f3a']) assert.strictEqual(displayName(account), '', String(account));
 });
