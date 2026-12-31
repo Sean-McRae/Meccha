@@ -731,7 +731,9 @@ Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
   - `"Read(src/**)"`, `"Write(src/*)"` (matched against raw, resolved, and cwd-relative paths)
   - `"Browser(domain:example.com)"` (acting on a site in the browser; an allow rule holds only when it covers every site a call acts on)
   - `"Computer(Notepad)"` (acting in a program of the desktop)
-  - `"Browser(send:example.com)"`, `"Computer(send:Mail)"` (sending or publishing there: `send:*` for everywhere; a rule or a yes for a site, a program or the whole tool is for working there and does not cover it; buying, deleting for good and giving access are asked each time)
+  - `"Browser(send:example.com)"`, `"Computer(send:Mail)"` (sending or publishing there; `send:*` for everywhere)
+  - `"Computer(delete:Mail)"`, `"Browser(delete:example.com)"` (deleting for good there) and `"Browser(share:example.com)"` (giving somebody access there), each for one named program or site
+  - A rule or a yes for a site, a program or the whole tool is for working there. It does not cover sending, deleting for good or giving access: that takes the rules above, which count only from your own settings or `--allowed-tools`, never from a folder's. Paying is asked each time and no rule allows it
   - `"WebFetch(domain:example.com)"` or `"WebFetch(https://example.com/*)"`
   - `"Agent(Explore)"`, `"Skill(my-skill)"`, `"mcp__server__tool"`
 - A rule about a file holds for every tool that gets to it: `Read(./private/**)` also for searches and for commands that read it, `Edit` and `Write` rules for each other and for commands that write. A rule about a command holds however its program is called (`/bin/rm`, `git -C . push`). Where Meccha cannot tell whether a deny rule is meant, it asks. A program you let run can still open files by itself; for that, limit it from outside.

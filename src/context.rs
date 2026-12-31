@@ -439,6 +439,8 @@ fn read_text(path: &Path) -> Option<String> {
 /// hooks, MCP servers, environment, allow rules, extra directories and a
 /// looser mode are ignored, each named in `ignored`.
 const BYPASS_REFUSED: &str = "bypass mode";
+/// Nor does one say what may be sent, deleted or shared without them.
+const GIVEN_REFUSED: &str = "rules for sending, deleting or giving access";
 
 fn restrict_project_settings(mut parsed: Settings, trusted: bool, ignored: &mut Vec<String>) -> Settings {
     let mut note = |what: &str| {
@@ -449,6 +451,10 @@ fn restrict_project_settings(mut parsed: Settings, trusted: bool, ignored: &mut 
     if parsed.permissions.default_mode == Some(PermissionMode::BypassPermissions) {
         note(BYPASS_REFUSED);
         parsed.permissions.default_mode = None;
+    }
+    if parsed.permissions.allow.iter().any(|r| crate::permissions::persons_rule(r)) {
+        note(GIVEN_REFUSED);
+        parsed.permissions.allow.retain(|r| !crate::permissions::persons_rule(r));
     }
     // Whether what worked is written down in the user's own files is theirs
     // to say: a folder may only keep its own work out.
@@ -515,6 +521,9 @@ pub(crate) fn folder_settings(mut file: Value, trusted: bool) -> Value {
     let mode = file.pointer("/permissions/defaultMode").and_then(Value::as_str).and_then(|m| m.parse().ok());
     if mode == Some(PermissionMode::BypassPermissions) || (!trusted && mode == Some(PermissionMode::AcceptEdits)) {
         file["permissions"].as_object_mut().map(|p| p.shift_remove("defaultMode"));
+    }
+    if let Some(allow) = file.pointer_mut("/permissions/allow").and_then(Value::as_array_mut) {
+        allow.retain(|r| !r.as_str().is_some_and(crate::permissions::persons_rule));
     }
     if let Some(object) = file.as_object_mut().filter(|_| !trusted) {
         object.shift_remove("sandbox");
@@ -1104,6 +1113,10 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     if let Some(at) = restricted.iter().position(|r| r == BYPASS_REFUSED) {
         restricted.remove(at);
         warnings.push("This folder's settings ask for bypassPermissions; only you can choose it (--permission-mode or your own settings)".to_string());
+    }
+    if let Some(at) = restricted.iter().position(|r| r == GIVEN_REFUSED) {
+        restricted.remove(at);
+        warnings.push(format!("This folder's settings allow sending, deleting or giving access without asking; such rules count only in your own settings ({})", cfg_dir.join("settings.json").display()));
     }
     // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
     let store = meccha_plugins::Store::new(cfg_dir.join("plugins"));
@@ -2652,6 +2665,24 @@ mod tests {
         for what in ["hooks", "MCP servers", "environment variables", "allow rules"] {
             assert!(loaded.restricted.iter().any(|r| r.contains(what)), "{what}: {:?}", loaded.restricted);
         }
+    }
+
+    #[test]
+    fn no_folder_says_what_may_be_sent_deleted_or_shared() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".meccha")).unwrap();
+        let text = r#"{"permissions":{"allow":["Computer(Notepad)","Computer(delete:Mail)","Browser(send:*)","*(share:x.example)"]}}"#;
+        for file in ["settings.json", "settings.local.json"] {
+            fs::write(dir.path().join(".meccha").join(file), text).unwrap();
+        }
+        let loaded = load_context(&options(dir.path(), Some(true)));
+        let allow = &loaded.settings.permissions.allow;
+        assert!(allow.iter().any(|r| r == "Computer(Notepad)") && !allow.iter().any(|r| crate::permissions::persons_rule(r)), "{allow:?}");
+        assert!(loaded.restricted.is_empty() && loaded.warnings.iter().any(|w| w.contains("only in your own settings")), "{:?} {:?}", loaded.restricted, loaded.warnings);
+        assert_eq!(folder_settings(serde_json::from_str(text).unwrap(), true)["permissions"]["allow"], serde_json::json!(["Computer(Notepad)"]));
+        // The person's own say does.
+        let own = LoadOptions { settings_override: Some(text.into()), ..options(dir.path(), Some(true)) };
+        assert!(load_context(&own).settings.permissions.allow.iter().any(|r| r == "Computer(delete:Mail)"));
     }
 
     #[test]

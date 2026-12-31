@@ -1964,6 +1964,13 @@ mod tests {
         assert!(!by("Browser(domain:forms.example)", &form("forms.example")) && by("Browser(send:forms.example)", &form("forms.example")) && by("Browser(send:*)", &form("forms.example")) && !by("Browser", &form("forms.example")) && by("Browser", &work("forms.example")));
         assert!(matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &form("forms.example")), Decision::Deny(_)));
         assert!(!matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &work("forms.example")), Decision::Deny(_)));
+        // Deleting and giving access: for the one site that is named.
+        for (effect, word) in [(DELETES, "delete"), (crate::permissions::acts::ADMITS, "share")] {
+            let press = act("mail.example.com", json!([effect]), json!([]), false);
+            let by = |place: &str| matches!(engine(&["Browser", &format!("Browser({word}:{place})")], &[]).check(TOOL_NAME, &press), Decision::Allow);
+            assert!(by("mail.example.com") && !by("www.mail.example.com") && !by("*") && !by("*.example.com") && !by("example.com") && !by("com") && !by("other.example"), "{word}");
+            assert_eq!(engine(&["Browser"], &[]).rule_to_allow(TOOL_NAME, &press), Some(format!("Browser({word}:mail.example.com)")));
+        }
         // On a page of this machine nothing is sent.
         let own = placed("nobody", TOOL_NAME, &json!({"action": "batch", "steps": [{"action": "navigate", "url": "http://localhost:3000/"}, {"action": "click", "target": "Submit"}]}));
         assert!(crate::permissions::external_effect(TOOL_NAME, &own, Path::new("/w"), &|_| true).is_none(), "{own}");
