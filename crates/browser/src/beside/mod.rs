@@ -6,11 +6,11 @@
 //! `Target.activateTarget`, a tab opened in the foreground) also activate the
 //! window, which takes the keyboard out of the person's hands. So does a
 //! mouse press or a dialog in the tab its window shows, though in no other.
-//! So tabs are opened in the background and stay there behind one that rests;
-//! pages are told that they have the focus
-//! (`Emulation.setFocusEmulationEnabled`) and run as if they were shown. Only
-//! for a picture, which Chrome draws of no other, a small extension picks the
-//! tab inside its window, and puts it back at once.
+//! So tabs are opened in the background and stay there behind one that rests.
+//! Pages are told that they have the focus
+//! (`Emulation.setFocusEmulationEnabled`), and a small live picture that
+//! nobody receives ([`run`]) has Chrome draw them as if they were shown, at
+//! full speed and for pictures too.
 
 pub(crate) mod clipboard;
 
@@ -18,17 +18,11 @@ use super::cdp::CdpError;
 use super::session::BrowserInstance;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 const MANIFEST: &str = include_str!("manifest.json");
 const WORKER: &str = include_str!("worker.js");
 const RESTING: &str = include_str!("resting.html");
-/// Pictures come in rows: how long the tab stays shown for the next.
-const NEXT_PICTURE: Duration = Duration::from_millis(120);
-/// What is done waits this long at most for a picture being taken.
-const PICTURE: Duration = Duration::from_millis(500);
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
 
@@ -81,12 +75,13 @@ enum Worker {
 pub struct Beside {
     dir: PathBuf,
     worker: tokio::sync::Mutex<Worker>,
-    /// Held while a picture is taken.
-    picture: tokio::sync::Mutex<()>,
-    /// Counts what is shown and put back.
-    turn: AtomicU64,
-    /// Somebody follows the live picture.
-    followed: AtomicBool,
+}
+
+/// The live picture of a tab that keeps it running at full speed: of what is
+/// neither shown nor in any picture Chrome draws one frame a second. None of
+/// its frames is sent. It ends with another one's `Page.stopScreencast`.
+pub(crate) fn run() -> (&'static str, Value) {
+    ("Page.startScreencast", json!({"format": "jpeg", "quality": 1, "maxWidth": 16, "maxHeight": 16, "everyNthFrame": i32::MAX}))
 }
 
 /// Whether this is the tab that rests, which is nobody's page.
@@ -96,7 +91,7 @@ pub(crate) fn rests(url: &str) -> bool {
 
 impl Beside {
     pub(crate) fn new(profile: &Path) -> Beside {
-        Beside { dir: profile.join("meccha-tabs"), worker: Default::default(), picture: Default::default(), turn: AtomicU64::new(0), followed: AtomicBool::new(false) }
+        Beside { dir: profile.join("meccha-tabs"), worker: Default::default() }
     }
 
     async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
@@ -159,65 +154,10 @@ impl Beside {
         made.is_some()
     }
 
-    async fn pick(&self, inst: &BrowserInstance, target: &str) {
-        if self.ask(inst, &format!("pick({})", json!(target))).await == Some(json!("moved")) {
-            behind(inst.pid());
-        }
-    }
-
-    async fn rest(&self, inst: &BrowserInstance, target: &str) {
+    /// Before something is done in the tab: it is not the one shown, unless
+    /// the person has it in front.
+    pub(crate) async fn work(&self, inst: &BrowserInstance, target: &str) {
         self.ask(inst, &format!("rest({})", json!(target))).await;
-    }
-
-    /// Before something is done in the tab: it is not the one shown.
-    pub(crate) async fn work(&self, inst: &Arc<BrowserInstance>, target: &str) {
-        self.turn.fetch_add(1, Ordering::Relaxed);
-        let _taken = tokio::time::timeout(PICTURE, self.picture.lock()).await;
-        self.rest(inst, target).await;
-        if self.followed.load(Ordering::Relaxed) {
-            self.afterwards(inst, target);
-        }
-    }
-
-    /// Before a command that needs the tab shown; `afterwards` follows it.
-    pub(crate) async fn picture(&self, inst: &BrowserInstance, target: &str, method: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        match method {
-            "Page.captureScreenshot" => {}
-            "Page.startScreencast" => self.followed.store(true, Ordering::Relaxed),
-            "Page.stopScreencast" => {
-                self.followed.store(false, Ordering::Relaxed);
-                return Some(self.picture.lock().await);
-            }
-            _ => return None,
-        }
-        let taken = self.picture.lock().await;
-        self.turn.fetch_add(1, Ordering::Relaxed);
-        self.pick(inst, target).await;
-        Some(taken)
-    }
-
-    /// Put the tab back, or show it again for who follows it, unless
-    /// something else comes first.
-    pub(crate) fn afterwards(&self, inst: &Arc<BrowserInstance>, target: &str) {
-        let (turn, inst, target) = (self.turn.load(Ordering::Relaxed), inst.clone(), target.to_string());
-        tokio::spawn(async move {
-            tokio::time::sleep(NEXT_PICTURE).await;
-            let Some(beside) = inst.beside.as_ref().filter(|_| inst.is_alive()) else { return };
-            let _taken = beside.picture.lock().await;
-            if beside.turn.load(Ordering::Relaxed) != turn {
-                return;
-            }
-            if beside.followed.load(Ordering::Relaxed) {
-                beside.pick(&inst, &target).await;
-            } else {
-                beside.rest(&inst, &target).await;
-            }
-        });
-    }
-
-    /// The person wants to see the tab: it stays shown.
-    pub(crate) fn keep(&self) {
-        self.turn.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) async fn met(&self, inst: &BrowserInstance, target: &str, seen: bool) -> Met {

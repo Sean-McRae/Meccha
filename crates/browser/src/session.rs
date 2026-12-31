@@ -234,6 +234,8 @@ struct PageSetup {
     viewport: Option<(u32, u32)>,
     init_scripts: Vec<String>,
     stealth_all_tabs: bool,
+    /// It has a window ([`super::beside`]).
+    window: bool,
 }
 
 /// Lifecycle signals, the hook points browser-use's watchdogs hang off.
@@ -399,6 +401,10 @@ async fn prepare_target(
             let stealth = setup
                 .stealth_all_tabs
                 .then(|| launch::WINDOW_GEOMETRY_STEALTH_JS.to_string());
+            if setup.window {
+                let (method, params) = super::beside::run();
+                step(&cdp, &sid, method, params).await;
+            }
             if setup.stealth_all_tabs {
                 step(&cdp, &sid, "Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await;
             }
@@ -645,6 +651,7 @@ impl BrowserInstance {
                 viewport: config.viewport,
                 init_scripts: config.init_scripts.clone(),
                 stealth_all_tabs: config.stealth_all_tabs,
+                window: !headless,
             },
             hooks,
             bus.clone(),
@@ -1315,18 +1322,15 @@ impl Page {
     /// A command on this page's session with an explicit deadline.
     pub async fn send_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         self.check()?;
-        let shown = match &self.instance.beside {
-            Some(beside) => beside.picture(&self.instance, &self.target_id, method).await.map(|taken| (beside, taken)),
-            None => None,
-        };
         let done = self
             .instance
             .cdp
             .send_timeout(method, params, Some(&self.session_id), timeout)
             .await
             .map_err(|e| self.classify(e));
-        if let Some((beside, _taken)) = shown {
-            beside.afterwards(&self.instance, &self.target_id);
+        if method == "Page.stopScreencast" && self.instance.beside.is_some() {
+            let (method, params) = super::beside::run();
+            let _ = self.instance.cdp.send_timeout(method, params, Some(&self.session_id), timeout).await;
         }
         done
     }
@@ -1498,9 +1502,6 @@ impl Page {
     pub async fn show(&self) -> Result<()> {
         if self.instance.headless {
             return Err(BrowserError::Launch("this browser has no window; start {headless: false, force: true} opens one".into()));
-        }
-        if let Some(beside) = &self.instance.beside {
-            beside.keep();
         }
         self.send("Page.bringToFront", Value::Null).await.map(drop)
     }

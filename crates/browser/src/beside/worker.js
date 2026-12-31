@@ -57,22 +57,6 @@ globalThis.rest = async (target) => {
   return "rests";
 };
 
-// Make a tab the one its window shows, for a picture of it. In the window the
-// person has in front nothing is turned under their hands: there the tab gets
-// a window of its own.
-globalThis.pick = async (target) => {
-  const id = await tabOf(target);
-  if (id === undefined) return "gone";
-  const tab = await chrome.tabs.get(id);
-  if (tab.active) return "shown";
-  if ((await chrome.windows.get(tab.windowId)).focused) {
-    await chrome.windows.create({ tabId: id, focused: false });
-    return "moved";
-  }
-  await chrome.tabs.update(id, { active: true });
-  return "picked";
-};
-
 // Whether the person is in a tab, or was since it was last looked at; `seen`
 // says that it is looked at now.
 globalThis.met = async (target, seen) => {

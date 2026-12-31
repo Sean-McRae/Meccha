@@ -96,6 +96,17 @@ impl Desk {
         assert_ne!(status, 200, "{action}: {said}");
         said["error"].as_str().unwrap_or_default().to_string()
     }
+
+    /// The page runs at full speed, seen or not.
+    async fn runs(&self, when: &str) {
+        let before = self.ask("({...seen})").await;
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = self.ask("({...seen})").await;
+        let rate = |k: &str| (after[k].as_f64().unwrap() - before[k].as_f64().unwrap()) / t0.elapsed().as_secs_f64();
+        println!("{when}: {:.0} frames and {:.0} ticks a second", rate("frames"), rate("ticks"));
+        assert!(rate("frames") > 25.0 && rate("ticks") > 50.0, "{when}: {before} {after}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -109,14 +120,7 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     desk.does("navigate", json!({"url": format!("{}/beside.html", desk.base)})).await;
     wrong.push(("a page", person.met_with("a page")));
 
-    // The page runs at full speed, seen or not.
-    let before = desk.ask("({...seen})").await;
-    let t0 = Instant::now();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let after = desk.ask("({...seen})").await;
-    let rate = |k: &str| (after[k].as_f64().unwrap() - before[k].as_f64().unwrap()) / t0.elapsed().as_secs_f64();
-    println!("covered: {:.0} frames and {:.0} ticks a second", rate("frames"), rate("ticks"));
-    assert!(rate("frames") > 25.0 && rate("ticks") > 50.0, "{before} {after}");
+    desk.runs("covered").await;
     assert_eq!(desk.ask("[document.hasFocus(), document.visibilityState]").await, json!([true, "visible"]));
 
     desk.does("mouse_move", json!({"x": 100, "y": 40})).await;
@@ -150,8 +154,9 @@ async fn nothing_the_browser_does_disturbs_the_person() {
         let t0 = Instant::now();
         desk.does("screenshot", json!({})).await;
         println!("a picture after a change of tab: {} ms", t0.elapsed().as_millis());
-        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
+    desk.runs("another tab and back").await;
     wrong.push(("tabs", person.met_with("tabs")));
 
     desk.ask("setTimeout(() => alert('hello'), 0), 1").await;
@@ -218,5 +223,6 @@ async fn a_tab_the_person_is_in_is_theirs() {
     desk.inst().met(&tab, true).await;
     desk.does("mouse_click", json!({"x": 100, "y": 100})).await;
     assert_eq!(desk.ask("seen.clicks").await, 1);
+    desk.runs("shown, and put back").await;
     assert_eq!(person.met_with("after it"), [""; 0]);
 }

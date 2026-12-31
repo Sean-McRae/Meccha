@@ -4064,10 +4064,11 @@ itself, which accepts where that is the quickest way past one.
 stays there (`crates/browser/src/beside`). `Page.bringToFront` and
 `Target.activateTarget` take the keyboard, and so does a mouse press or a
 dialog in the tab a window shows, though in no other. So the window shows a tab
-that rests, the work goes on in the tabs behind it, whose pages are told that
-they have the focus and run at full speed, and a small extension of Meccha's own
-shows a tab only while a picture of it is taken or somebody follows it live. `show_window` is the one action
-that brings it to the front. A tab the person is in is left alone, and looked at
+that rests, and the work goes on in the tabs behind it. Their pages are told
+that they have the focus. Chrome draws one frame a second of what is in no
+picture, so each has a small live picture that is never sent: with it they run
+and are photographed at full speed. `show_window` is the one action that brings
+the window to the front. A tab the person is in is left alone, and looked at
 again before it is taken up. What a page opens itself (`window.open`) Chrome
 still puts in front.
 Copy, cut and paste by key use a clipboard of the browser's own there
