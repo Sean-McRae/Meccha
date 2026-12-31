@@ -155,12 +155,14 @@ const CORE = [0.02, -0.1, 0];
 export const sizeFor = (count) => max(170, 25 * Math.cbrt(count / 1.5));
 
 const solid = (x, y, z) => { const p = parts(x, y, z); return min(p[0], p[1]); };
+const nudge = (i, k) => { const v = sin(i * 12.9898 + k * 78.233) * 43758.5453; return (v - Math.floor(v) - 0.5) * 0.11; };
 /** `count` even points inside, the same each time. */
 function points(count, skinned = 0.045) {
   const out = [];
   const [a, b, c] = [0.8191725134, 0.6710436067, 0.5497004779];
   for (let i = 1; out.length < count && i < count * 40 + 4000; i += 1) {
-    const p = [((i * a) % 1) * 2.2 - 1.1, ((i * b) % 1) * 1.4 - 0.76, ((i * c) % 1) * 1.5 - 0.75];
+    // A nudge for each, or even points stand in rows when one looks along them.
+    const p = [((i * a) % 1) * 2.2 - 1.1 + nudge(i, 1), ((i * b) % 1) * 1.4 - 0.76 + nudge(i, 2), ((i * c) % 1) * 1.5 - 0.75 + nudge(i, 3)];
     if (solid(...p) < -skinned) out.push(p);
   }
   return out;
@@ -266,7 +268,11 @@ export function aroundCore({ count, links, shares }) {
     }
   }
   // The rind in a direction, the cleft left out.
-  const rind = (d) => { let r = 0.16; while (r < 1.3 && min(...parts(CORE[0] + d[0] * r, CORE[1] + d[1] * r, max(0.09, abs(d[2] * r))).slice(0, 2)) < -0.02) r += 0.03; return r; };
+  const rind = (d) => {
+    let r = 1.35;
+    while (r > 0.2 && depth(CORE[0] + d[0] * r, CORE[1] + d[1] * r, max(0.09, abs(d[2] * r))) > -0.02) r -= 0.03;
+    return r;
+  };
   // Even along the rind as it is seen from the side.
   const steps = 240;
   const way = (i) => { const a = (i / steps) * Math.PI * 2 - 2.2; return [cos(a), sin(a)]; };
