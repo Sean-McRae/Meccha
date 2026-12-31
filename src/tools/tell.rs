@@ -59,8 +59,9 @@ pub struct Word {
     /// The session had read something from outside by then.
     outside: bool,
     at: Instant,
-    /// Asks for a first view; stale once the views are out.
-    asks: bool,
+    /// Asks for a first view in the round this agent began; stale once that is
+    /// given.
+    asks: Option<String>,
 }
 
 #[derive(Default)]
@@ -255,7 +256,7 @@ pub async fn came(id: &str) {
 
 impl Word {
     fn of_meccha(text: String) -> Self {
-        Self { from: "Meccha".into(), by: String::new(), text, outside: false, at: Instant::now(), asks: false }
+        Self { from: "Meccha".into(), by: String::new(), text, outside: false, at: Instant::now(), asks: None }
     }
 
     /// As the reader gets it.
@@ -321,19 +322,30 @@ fn give(team: &mut Team, me: &str, there: &[String], word: Word) {
     let again = || team.rounds.iter().position(|r| r.has(me) && there.iter().all(|id| r.of.contains(id)));
     match owed.or_else(again) {
         Some(at) => {
-            let given = &mut team.rounds[at].given;
-            given.retain(|w| w.by != me);
-            given.push(word);
+            let round = &mut team.rounds[at];
+            round.given.retain(|w| w.by != me);
+            round.given.push(word);
+            let began = round.of[0].clone();
+            answered(team, me, &began);
         }
         None => {
             let ask = format!("{} has written down its first view of what you share. You read it once you have given yours: {TOOL} with first=true, before you look at what others think. If you have none, say so in it.", word.from);
             team.rounds.push(Round { of: std::iter::once(me.to_string()).chain(there.iter().cloned()).collect(), given: vec![word] });
             for id in there {
-                put(team, id, Word { asks: true, ..Word::of_meccha(ask.clone()) }, false);
+                put(team, id, Word { asks: Some(me.to_string()), ..Word::of_meccha(ask.clone()) }, false);
             }
         }
     }
     settle(team);
+}
+
+/// `id` needs no more be asked for its view in the round that `began` began.
+fn answered(team: &mut Team, id: &str, began: &str) {
+    let Some(mate) = team.get_mut(id) else { return };
+    mate.words.retain(|word| word.asks.as_deref() != Some(began));
+    if mate.words.is_empty() {
+        registry::unring(id);
+    }
 }
 
 /// Let out what is held back for nobody: all have given their view, or those
@@ -353,8 +365,10 @@ fn let_out(team: &mut Team, at: usize) {
     let round = team.rounds.remove(at);
     let missing = names(team, &round.missing());
     for id in &round.of {
-        let Some(mate) = team.get_mut(id).filter(|m| m.works) else { continue };
-        mate.words.retain(|word| !word.asks);
+        if !team.get(id).is_some_and(|m| m.works) {
+            continue;
+        }
+        answered(team, id, &round.of[0]);
         let theirs: Vec<Word> = round.given.iter().filter(|word| word.by != *id).cloned().collect();
         let without = if missing.is_empty() { String::new() } else { format!(" There is none from {missing}.") };
         let told = if theirs.is_empty() {
@@ -456,7 +470,7 @@ fn send(me: &str, input: &Value, outside: bool) -> Result<(Vec<String>, String),
         return Err(if told.is_empty() { "Nobody else is at work.".into() } else { told.join("\n") });
     }
     let from = known(&mut team, me).label();
-    let word = Word { from, by: me.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: false };
+    let word = Word { from, by: me.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
     if is_first(input) {
         give(&mut team, me, &there, word);
         told.push(match held(&team, me) {
@@ -685,9 +699,13 @@ mod tests {
             assert!(got[1].ends_with(theirs[0]) && got[2].ends_with(theirs[1]), "{got:?}");
         }
         assert!(held(&team(), &main).is_none());
-        // Two that write at the same time: the question for a view is stale.
-        view(&ids[0], "h2", "seven");
-        view(&ids[1], "h1", "eight");
+        // Two that write at the same time: the question for a view is stale
+        // once it is given, and wakes nobody any more.
+        view(&ids[0], "all", "seven");
+        assert!(unread(&ids[1]));
+        view(&ids[1], "all", "eight");
+        assert!(!unread(&ids[1]) && !registry::has_notices(&ids[1]) && unread(&main));
+        view(&main, "all", "nine");
         assert!(texts(&ids[1]).iter().all(|t| !t.contains("has written down")));
     }
 
