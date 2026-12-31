@@ -6,24 +6,10 @@
 mod common;
 
 use common::*;
-use meccha_desk::hands::{Ask, Reply, Shared};
-use meccha_desk::worker;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const THINKS: Duration = Duration::from_secs(5);
-
-fn call(session: &str, input: Value) -> Reply {
-    let ask = Ask { session: session.into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
-    let began = Instant::now();
-    let r = worker::run(&backend(), ask, Box::new(All)).unwrap();
-    if session == "model" {
-        println!("\n>>> {input}\n    {} ms{}\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, r.text);
-    }
-    r
-}
 
 fn rgb(hex: &str) -> Option<[i32; 3]> {
     let part = |from: usize| i32::from_str_radix(hex.get(from..from + 2)?, 16).ok();

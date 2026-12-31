@@ -470,19 +470,8 @@ fn source(name: &str) -> String {
 /// What is heard reaches an order the agent has given its hands, at once.
 fn to_hands(session: &str, step: &Step) {
     for m in step.moments {
-        let (what, hz) = match &m.what {
-            Happened::Starts { .. } => ("start", None),
-            Happened::Stops { .. } => ("stop", None),
-            Happened::Tone { hz } => ("beep", hz.first().map(|h| *h as f64)),
-            Happened::Louder { .. } => ("louder", None),
-            Happened::Quieter { .. } => ("quieter", None),
-            Happened::Again { .. } => ("again", None),
-            Happened::Moves { to: Side::Left } => ("left", None),
-            Happened::Moves { to: Side::Right } => ("right", None),
-            _ => continue,
-        };
         let ago = Duration::from_secs_f64((step.at - m.at).clamp(0.0, 60.0));
-        meccha_desk::hands::heard(session, what, hz, step.taken.checked_sub(ago).unwrap_or(step.taken));
+        meccha_desk::hands::heard(session, &m.what, step.taken.checked_sub(ago).unwrap_or(step.taken));
     }
 }
 
@@ -1219,7 +1208,7 @@ mod tests {
         }
         // An order of the hands hears the same.
         let heard = meccha_desk::hands::sounds(&session).unwrap();
-        assert!(heard.iter().any(|s| s.what == "beep" && s.hz.is_some_and(|hz| (hz - 880.0).abs() < 5.0) && s.at.elapsed() < Duration::from_secs(2)), "{heard:?}");
+        assert!(heard.iter().any(|s| matches!(&s.what, Happened::Tone { hz } if (hz[0] - 880.0).abs() < 5.0) && s.at.elapsed() < Duration::from_secs(2)), "{heard:?}");
         delays.sort();
         println!("from the sound taken in to the inbox: typical {} ms, worst {} ms", delays[5], delays[9]);
         assert!(delays[5] < 100, "{delays:?}");

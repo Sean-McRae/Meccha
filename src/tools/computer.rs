@@ -87,7 +87,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("by", "=mouse|shared", "Where the control did not react: aim at it with the mouse; shared: with the person's own mouse and keyboard, when they pause."),
     ("order", "string", "play: what the hands are to do, in words."),
     ("start", "string", "play: the key, or the place \"[x,y]\", that begins the game once the order stands."),
-    ("see", "object", "play: what it acts on, by color or place, name* for all of a kind: {\"basket\":[300,380,80,12],\"fish*\":\"orange\",\"stone*\":\"#888899\"}."),
+    ("see", "object", "play: what it acts on, by color or place, name* for all of a kind: {\"basket\":[300,380,80,12],\"fish*\":\"orange\",\"stone*\":\"#888899\"}. {} if all is told by sound."),
     ("code", "string", "play: a line or a few, run for every new picture: gather(basket, fish, stone, 'left', 'right')."),
     ("clicks", "boolean", "play: it may use the mouse."),
     ("look", "number", "play: seconds until the answer (default 1); it goes on meanwhile."),
