@@ -55,6 +55,7 @@ pub mod mock_server;
 pub mod textcalls;
 pub mod finish;
 pub mod page;
+pub mod pace;
 pub mod panel;
 pub mod presence;
 #[cfg(test)]

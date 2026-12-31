@@ -1803,6 +1803,7 @@ impl ProviderClient {
         let began = std::time::Instant::now();
         let since = || moved().unwrap_or(began);
         let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
+        crate::pace::mark("sent");
         let sending = request.send();
         tokio::pin!(sending);
         loop {

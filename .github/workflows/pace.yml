@@ -1,0 +1,63 @@
+# How long Meccha itself takes, with a stand-in model that answers at once,
+# on the three systems it runs on. The tables are in the summary of the run.
+name: Pace
+
+on:
+  push:
+    branches: [main, "try/speed**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pace-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  pace:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: pace
+      - run: cargo build --locked --release -p meccha
+      - name: Measure
+        run: |
+          exe=target/release/meccha
+          [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          node scripts/pace.mjs "$exe" --check --json pace.json
+      - if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: meccha-pace-${{ matrix.name }}
+          path: |
+            pace.json
+            target/release/meccha
+            target/release/meccha.exe
+          retention-days: 3

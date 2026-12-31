@@ -113,6 +113,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .collect();
 
     let mut resolved = resolve_provider(&provider_overrides(cli))?;
+    crate::pace::mark("settings");
     if let Some(effort) = &cli.effort {
         let Some(level) = crate::models::Effort::parse(effort) else {
             return Err(anyhow!("--effort takes off, low, medium, high or max, not '{effort}'"));
@@ -154,7 +155,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     };
     crate::context::check_command_line(&mut options)?;
     options.trust = decide_trust(cli, &cwd, interactive && start_session);
+    crate::pace::mark("security");
     let mut loaded = load_context(&options);
+    crate::pace::mark("context");
     if !loaded.restricted.is_empty() {
         // The remedy names the command that works where the user is: the
         // slash command in a session, `meccha trust` (this folder) outside.
@@ -183,6 +186,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         }
     });
     let mcp = Arc::new(mcp);
+    crate::pace::mark("servers");
     loaded.warnings.extend(mcp.warnings.clone());
     let small_model = cli
         .small_model
@@ -365,6 +369,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             hook_context = Some(session_start.additional_context.join("\n\n"));
         }
     }
+    crate::pace::mark("session");
     let system_prompt = build_system_prompt(&PromptContext {
         loaded: &loaded,
         cwd: &cwd,
@@ -2184,6 +2189,7 @@ pub fn main() {
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
     meccha_sys::term::prepare_output();
+    crate::pace::mark("program");
     // Before any project settings change this process's environment.
     crate::voice::env::remember();
     async_main();
@@ -2298,6 +2304,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
     let _listening = (start_session && runs_interactive(&cli)).then(theme::backdrop::ask);
     let prepared = prepare(&cli, start_session, probe_model).await?;
+    crate::pace::mark("prepared");
 
     if let Some(command) = command {
         return match command {

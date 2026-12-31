@@ -3748,6 +3748,7 @@ impl Agent {
         tx: &Option<UnboundedSender<AgentEvent>>,
     ) -> TurnResult {
         let started = Instant::now();
+        crate::pace::mark("turn");
         if self.depth == 0 {
             // The person goes first: a review beside the prompt gives up the
             // model now, and its files join the next one.
@@ -3861,6 +3862,7 @@ impl Agent {
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
         }
+        crate::pace::mark("prompt");
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
@@ -3877,6 +3879,7 @@ impl Agent {
                 user_message.content.push(Block::Text { text: snapshot });
             }
         }
+        crate::pace::mark("snapshot");
         if self.depth == 0 {
             crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
         }
@@ -3886,6 +3889,7 @@ impl Agent {
         // Whose target it is, when the request attacks one, is asked beside
         // the work; what could try something waits for the answer.
         let _whose = if self.depth == 0 { crate::scope::start(&self.tool_context(), &self.model, prompt, &self.messages) } else { None };
+        crate::pace::mark("whose");
         if self.depth == 0 && !instructions {
             if self.messages.is_empty() {
                 let known = crate::memory::pointers::for_prompt(&self.tool_context(), prompt);
@@ -3901,12 +3905,14 @@ impl Agent {
                     method_used = Some(method.id);
                 }
             }
+            crate::pace::mark("remembered");
             if crate::first_look::enabled(&self.runtime.app_config) {
                 if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
                     user_message.content.push(Block::Text { text: files });
                 }
                 if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
+                    crate::pace::mark("look");
                     early = self.begin_early(&user_message);
                     let (reach, standing) = (self.runtime.provider.reach.clone(), Standing::default());
                     // Nothing to look for on a server that is not there: the
