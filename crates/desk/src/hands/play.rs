@@ -273,8 +273,9 @@ impl Hands {
         let all = self.desk.windows()?;
         let area = self.window_area(&window)?;
         // What the model means is in the pixels of the picture it has.
-        let had = self.session(&session).shots.iter().rev().find(|s| s.frame.window.map(|w| w.0) == Some(window.id) && (s.frame.area.w, s.frame.area.h) == (area.w, area.h)).map(|s| s.picture.clone());
-        let base = had.ok_or_else(|| format!("look first: an order is about what you see. screenshot {} and give the order in that picture's pixels", window.program))?;
+        let meant = self.base(&session, step)?.map(|b| b.0);
+        let had = self.session(&session).shots.iter().find(|s| Some(s.number) == meant && s.frame.window.map(|w| w.0) == Some(window.id) && (s.frame.area.w, s.frame.area.h) == (area.w, area.h)).map(|s| s.picture.clone());
+        let base = had.ok_or_else(|| format!("look first: an order is about what you see, in the pixels of the last picture you had seen when you wrote it, and that must be one of the whole window. screenshot {} and then give the order", window.program))?;
         let size = (base.w, base.h);
         let order = Order::new(step, &base)?;
         // Never in ordinary programs: what a control does is a decision.
@@ -705,9 +706,15 @@ impl Hands {
         let seconds = num(step, "seconds").unwrap_or(3.0).clamp(0.2, 60.0);
         let all = self.desk.windows()?;
         let (first, area) = self.window_picture(&window, &all)?;
+        let part = self.part(&session, step, Some(&window))?;
         let first = self.give(&session, first, area, Some(&window));
         let size = (first.w, first.h);
-        let region = get(step, &["region"]).and_then(crate::order::place).map(|r| r.meet(&Rect::new(0, 0, size.0 as i32, size.1 as i32))).filter(|r| !r.empty()).unwrap_or(Rect::new(0, 0, size.0 as i32, size.1 as i32));
+        let part = part.map(|r| {
+            let f = Frame { area, w: size.0, h: size.1, window: None };
+            let (a, b) = (f.back(r.x, r.y), f.back(r.x + r.w, r.y + r.h));
+            Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)
+        });
+        let region = part.map(|r| r.meet(&Rect::new(0, 0, size.0 as i32, size.1 as i32))).filter(|r| !r.empty()).unwrap_or(Rect::new(0, 0, size.0 as i32, size.1 as i32));
         let k = (region.w as usize).div_ceil(THUMB);
         let began = Instant::now();
         let mut last = first.cut(region);

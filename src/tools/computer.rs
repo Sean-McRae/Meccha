@@ -80,7 +80,8 @@ const SAID: &[(&str, &str, &str)] = &[
     ("enter", "boolean", ""),
     ("paste", "boolean", ""),
     ("button", "=left|right|middle", ""),
-    ("if", "=same", "click at x, y: only where it still looks as in the latest picture."),
+    ("picture", "integer", "In which picture's pixels x, y and region are. Default: the last you had seen before this reply."),
+    ("if", "=same", "click at x, y: only where it still looks as in that picture."),
     ("does", "string", "click, key: what it does there, where the control has no name, e.g. \"sends the message\"."),
     ("with", "string", "click: keys held meanwhile, e.g. \"ctrl\"."),
     ("by", "=mouse|shared", "Where the control did not react: aim at it with the mouse; shared: with the person's own mouse and keyboard, when they pause."),
@@ -115,7 +116,7 @@ fn schema() -> Value {
         }
         all.insert((*name).into(), one);
     }
-    all.insert("region".into(), list("number", "screenshot: [x, y, w, h] of the latest picture, shown in full detail. play, watch: only there."));
+    all.insert("region".into(), list("number", "screenshot: [x, y, w, h] of the picture, shown in full detail. play, watch: only there."));
     all.insert("args".into(), list("string", "open: what to start it with."));
     all.insert("steps".into(), json!({"type": "array", "items": {"type": ["object", "string"]}, "description": "batch, hold: actions as here or lines, one after another."}));
     json!({"type": "object", "properties": all, "required": ["action"]})
@@ -635,6 +636,11 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(e) => return ToolOutcome::err(e),
     };
     note_provenance(ctx, &input, &reply);
+    if !ctx.long_goes_on {
+        // A program made this call and has its answer now.
+        static ANSWERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        hands::has_read(&ctx.session_id, &format!("answer {}", ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    }
     let mut out = ToolOutcome { output: reply.text.trim_end().to_string(), is_error: reply.error, image: None };
     if let Some(p) = &reply.shown.picture {
         match p.png() {
@@ -684,6 +690,16 @@ fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
     o.source = "the desktop".into();
     o.content = Some(reply.text.chars().take(crate::evidence::WEB_CONTENT_CAP).collect());
     ctx.state.observations.lock().unwrap_or_else(|p| p.into_inner()).record(o);
+}
+
+/// The model of this session is asked with these messages: what it writes
+/// next speaks of the pictures that are in them.
+pub fn has_read(session_id: &str, messages: &[crate::provider::Message]) {
+    let last = messages.last().and_then(|m| m.content.iter().rev().find_map(|b| match b {
+        crate::provider::Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+        _ => None,
+    }));
+    hands::has_read(session_id, &format!("{} {}", messages.len(), last.unwrap_or_default()));
 }
 
 /// The person broke this session's turn off: hands that followed an order of
