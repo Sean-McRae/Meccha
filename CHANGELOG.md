@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Computer
+- **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop
