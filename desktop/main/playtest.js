@@ -24,6 +24,7 @@ const { first } = require('./playtest-first.js');
 const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
 const { crew } = require('./playtest-crew.js');
+const { web } = require('./playtest-web.js');
 const { memory } = require('./playtest-memory.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
@@ -111,8 +112,8 @@ function prepare() {
   );
 }
 
-function configure(provider) {
-  fs.writeFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), JSON.stringify(provider ? { provider } : {}, null, 2));
+function configure(provider, more = {}) {
+  fs.writeFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), JSON.stringify(provider ? { provider, ...more } : {}, null, 2));
 }
 
 const scripted = (fields = {}) => ({ protocol: 'anthropic', base_url: model.url, model: 'play-large', small_model: 'play-small', auth: 'x-api-key', api_key: 'play-key-0001', ...fields });
@@ -249,6 +250,7 @@ async function run(win) {
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && part('web')) await web({ ...t, standIn, configure: (more) => configure(scripted(), more) });
     if (!realModel && playtestPart === 'memory') await memory(t);
     // Needs a start of its own, with nothing saved.
     if (!realModel && playtestPart === 'first') await first(t);
