@@ -83,7 +83,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `web` | `{ chatId, msg, toolId }` | A search or a page went on; it is in `tool.web`, or in `msg.web` where no step asked for it |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
-| `memory-cleared` | `all`, `long`, `short` or `chat` | memory was cleared, here or in another window or terminal: what shows memory reads it again |
+| `memory-cleared` | kinds, as in docs/LIVE.md | memory was cleared, here or in another window or terminal: what shows memory reads it again |
 | `workspace` | path | another folder is current |
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `talk` | `talk` (js/talk.js) | voice mode began, went on or ended |

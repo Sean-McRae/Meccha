@@ -26,19 +26,27 @@ const glance = async ({ shot, js, wait }) => {
 };
 
 // Clear memory: what the program counts, and what it says when it is done.
-const COUNTED = { kind: 'memory_clear', long: { entries: 214, notes: 41, brains: 3, skills: 2 }, short: { entries: 9, chats: 4 }, chat: { entries: 2 }, folders: 6, running: 0, left: [],
-  stays: ['Your chats stay, and Meccha can still look things up in them.', 'Your own instruction files, settings and sign-ins stay too.'] };
-const LEFT = [{ name: 'notes/dates.md', why: 'another program has it open' }, { name: 'release-notes', why: 'you changed this skill yourself' }];
-const cleared = (left) => ({ markdown: '', ms: 1500, data: { kind: 'memory_cleared', scope: 'all', said: '', gone: { entries: 223, notes: 41 - left.length, brains: 3, skills: 2 }, left, running: 0 } });
+const COUNTED = { kind: 'memory_clear', running: 0, left: [], chat: { short: 2 },
+  all: { folders: 6, entries: 214, notes: 41, brains: 3, skills: 2, chats: 4, short: 9 }, here: { folders: 1, entries: 60, notes: 12, brains: 1, skills: 0, chats: 2, short: 4 },
+  brains: [['odd-sums-1a2b', 'Sums of odd numbers', 17], ['lantern-3c4d', 'Lantern Isle', 21], ['harbour-5e6f', 'How the harbour silts up', 64]].map(([id, name, entries], i) => ({ id, name, entries, here: !i })),
+  stays: [{ text: 'Your chats stay, and Meccha can still look things up in them.' }, { text: 'Where short-term memory goes, you can still read the chat, but Meccha begins afresh.', what: 'short' }, { text: 'Your own files, settings and sign-ins stay too.' }] };
+const LEFT = [{ what: 'notes', name: 'notes/dates.md', why: 'another program has it open' }, { what: 'skills', name: 'release-notes', why: 'you changed this skill yourself' }];
+const cleared = (left) => ({ markdown: '', ms: 1500, data: { kind: 'memory_cleared', what: ['entries', 'notes', 'brains', 'skills', 'short'], here: false, said: '', gone: { entries: 214, notes: 40, brains: 3, skills: 1, chats: 4, short: 9 }, left, running: 0 } });
 const clearing = (name, { counted = {}, left = [], run, ...extra }) => ({ name, state: base({ activeChat: { 'C:\\code\\atlas': 'c1' } }), sessions, ...extra, async run(tools) {
   const { js, wait, waitFor } = tools;
   await wait(400);
   await js(`window.mock.commands(${JSON.stringify({ '/memory clear now': cleared(left), '/memory clear': { markdown: '', data: { ...COUNTED, ...counted } } })}); window.__meccha.runAction('memory.clear'); 1`);
-  await waitFor(`/214|Nothing/.test(document.querySelector('.clear-memory').textContent)`);
+  await waitFor(`document.querySelector('.clear-memory .clear-much')?.textContent`);
   await wait(400);
-  await run({ ...tools, pick: (words) => js(`[...document.querySelectorAll('.clear-memory .choice, .clear-memory [role=radio]')].find((el) => el.textContent.startsWith('${words}')).click(); 1`), yes: () => js(`document.querySelector('.clear-memory .danger').click(); 1`) });
+  const click = (el) => js(`${el}.click(); 1`);
+  await run({ ...tools, part: (words) => click(`[...document.querySelectorAll('.clear-memory [role=radio]')].find((el) => el.textContent === '${words}')`), tick: (words) => click(`[...document.querySelectorAll('.clear-memory label')].find((el) => el.textContent.startsWith('${words}')).querySelector('input')`), open: () => click(`document.querySelector('[aria-label="Choose single brains"]')`), yes: () => click(`document.querySelector('.clear-memory .danger')`) });
 } });
-const steps = async ({ shot, pick, wait }) => { await shot('1-all'); await pick('Long-term'); await wait(150); await shot('2-long'); await pick('Short-term'); await wait(150); await pick('Only this chat'); await wait(150); await shot('3-short'); };
+const steps = async ({ shot, part, tick, open, wait }) => {
+  await shot('1-all');
+  await part('Choose'); await tick('Notes'); await tick('Skills'); await wait(150); await shot('2-two');
+  await tick('Notes'); await tick('Skills'); await open(); await tick('Lantern'); await wait(150); await shot('3-brain');
+  await part('Short-term'); await wait(150); await shot('4-short');
+};
 
 module.exports = [
   clearing('memory-clear', { run: steps }),
@@ -56,7 +64,7 @@ module.exports = [
       await wait(200);
     }
   } },
-  clearing('memory-clear-nothing', { counted: { long: { entries: 0, notes: 0, brains: 0, skills: 0 }, short: { entries: 0, chats: 0 }, chat: null, folders: 0 }, run: async ({ shot }) => shot() }),
+  clearing('memory-clear-nothing', { counted: { all: { folders: 0, entries: 0, notes: 0, skills: 0, brains: 0, chats: 0, short: 0 }, brains: [], chat: null }, run: async ({ shot }) => shot() }),
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),
   scene('memory-new', 8, glance),

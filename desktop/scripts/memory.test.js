@@ -158,34 +158,52 @@ test('a brain: every entry inside it, each kind in one lobe, as few as five and 
   assert.ok(deep(0) < 0.04 && [1, 2, 3, 4, 6].every((i) => deep(i) < 0) && deep(5) > 0 && deep(7) > 0, [0, 1, 2, 3, 4, 5, 6, 7].map(deep).join());
 });
 
-test('clearing: what a choice takes, the line for it, and what is said of it', async () => {
-  const { amount, buttonOf, goneOf, lineOf, muchOf, takes } = await load('clear-words.js');
-  const there = { long: { entries: 1214, notes: 41, brains: 1, skills: 2 }, short: { entries: 9, chats: 4 }, chat: { entries: 1 }, folders: 6 };
-  assert.equal(lineOf({ what: 'all', skills: true }), '/memory clear now all');
-  assert.equal(lineOf({ what: 'long', skills: false }), '/memory clear now long keep-skills');
-  assert.equal(lineOf({ what: 'chat', skills: false }), '/memory clear now chat');
-  assert.equal(muchOf(there, 'all'), '1,223 entries, 41 notes, 1 brain and 2 skills Meccha wrote.');
-  assert.equal(muchOf(there, 'long'), '1,214 entries, 41 notes, 1 brain and 2 skills Meccha wrote, from 6 folders.');
-  assert.equal(muchOf(there, 'short'), '9 entries, in 4 chats.');
-  assert.equal(muchOf(there, 'chat'), '1 entry.');
-  assert.equal(muchOf({ ...there, short: null }, 'short'), 'How much there is could not be counted.');
-  assert.equal(muchOf({ ...there, short: { entries: 0, chats: 0 } }, 'short'), 'Nothing there now.');
-  assert.equal(amount(takes(there, { what: 'all', skills: false })), '1,223 entries, 41 notes and 1 brain');
-  assert.equal(takes({ ...there, chat: null }, { what: 'chat' }), null);
-  assert.equal(buttonOf('short'), 'Clear short-term memory');
-  assert.equal(goneOf({ entries: 1 }), 'Cleared: 1 entry');
+test('clearing: what is ticked, how much it is, what the button says, and the line for it', async () => {
+  const words = await load('clear-words.js');
+  const { buttonOf, concerns, goneOf, lineOf, muchOf, nothing, wishOf } = words;
+  const there = {
+    all: { entries: 1214, notes: 41, brains: 2, skills: 2, short: 9, chats: 4 }, here: { entries: 5, notes: 1, brains: 1, skills: 0, short: 0, chats: 2 }, chat: { short: 0 },
+    brains: [{ id: 'a1', name: 'A', entries: 3, here: true }, { id: 'b2', name: 'B', entries: 4, here: false }],
+  };
+  const some = (kinds, more = {}) => ({ ...wishOf('choose'), ticks: new Set(kinds), ...more });
+  const both = (wish) => [buttonOf(there, wish), lineOf(wish)];
+  assert.deepEqual(both(wishOf('all')), ['Clear everything', '/memory clear now all']);
+  assert.deepEqual(both(wishOf('all', { here: true })), ['Clear everything in this folder', '/memory clear now all here']);
+  assert.deepEqual(both(wishOf('long')), ['Clear long-term memory', '/memory clear now entries notes brains skills']);
+  assert.deepEqual(both({ ...wishOf('short'), chat: true }), ['Clear this chat’s memory', '/memory clear now chat']);
+  assert.deepEqual(both(some(['notes'])), ['Clear 41 notes', '/memory clear now notes']);
+  assert.deepEqual(both(some(['notes'], { here: true })), ['Clear 1 note', '/memory clear now notes here']);
+  assert.deepEqual(both(some(['skills'])), ['Clear 2 skills', '/memory clear now skills']);
+  assert.deepEqual(both(some(['notes', 'entries'])), ['Clear entries and notes', '/memory clear now entries notes']);
+  assert.deepEqual(both(some(['brains'], { brains: new Set(['b2']) })), ['Clear 1 brain', '/memory clear now brain:b2']);
+  assert.deepEqual(both({ ...wishOf('all'), chat: true }), ['Clear entries, notes, brains, skills and short-term', '/memory clear now entries notes brains skills chat']);
+  // All kinds, but one brain stays: that is not everything.
+  assert.equal(lineOf({ ...wishOf('all'), brains: new Set(['a1']) }), '/memory clear now entries notes brain:a1 skills short');
+  assert.equal(nothing(there, some([])), true);
+  assert.equal(nothing(there, some(['skills'], { here: true })), true);
+  assert.equal(nothing({ all: {} }, some(['notes'])), false); // not counted is not nothing
+  // A chat that has noted nothing begins afresh all the same.
+  assert.deepEqual([nothing(there, some(['short'], { here: true })), muchOf(there, 'short', some([], { here: true }))], [false, '2 chats']);
+  assert.deepEqual([nothing(there, some(['short'], { chat: true })), nothing({ ...there, chat: null }, some(['short'], { chat: true }))], [false, false]);
+  assert.deepEqual([muchOf(there, 'entries', some([])), muchOf(there, 'brains', some(['brains'], { brains: new Set(['b2']) })), muchOf({ all: {} }, 'notes', some([]))], ['1,214', '1 of 2', 'Not counted']);
+  assert.deepEqual([{ what: 'notes' }, { what: 'skills' }, {}].map(concerns(some(['skills']))), [false, true, true]);
+  assert.equal(goneOf({ entries: 1, notes: 0, brains: 2 }), 'Cleared: 1 entry and 2 brains');
   assert.equal(goneOf({}), 'There was nothing to clear');
 });
 
-test('the stand-in clears what was asked for and nothing else', async () => {
+test('the stand-in clears what was asked for and nothing else', () => {
   const { mind } = require('./memory-graph.js');
   const some = mind(5);
-  const before = some('/memory clear').data;
-  assert.deepEqual([before.long, before.chat], [{ entries: 4, notes: 1, brains: 2, skills: 2 }, { entries: 2 }]);
+  const now = () => { const { all, chat } = some('/memory clear').data; return [all.entries, all.notes, all.brains, all.skills, chat.short]; };
+  assert.deepEqual(now(), [4, 1, 2, 2, 2]);
   some('/memory clear now chat');
-  assert.deepEqual([some('/memory clear').data.long, some('/memory clear').data.chat], [before.long, { entries: 0 }]);
-  some('/memory clear now long keep-skills');
-  assert.deepEqual(some('/memory clear').data.long, { entries: 0, notes: 0, brains: 0, skills: 2 });
-  assert.equal(some('/memory brain').data.brains.length, 0);
+  assert.deepEqual(now(), [4, 1, 2, 2, 0]);
+  some('/memory clear now notes brain:odd-sums-1a2b');
+  assert.deepEqual(now(), [4, 0, 1, 2, 0]);
+  some('/memory clear now entries here');
+  assert.deepEqual(now(), [2, 0, 1, 2, 0]);
+  assert.equal(some('/memory clear now everything-else').ok, false);
+  some('/memory clear now all');
+  assert.deepEqual(now(), [0, 0, 0, 0, 0]);
   assert.equal(some('/memory undo').ok, false);
 });

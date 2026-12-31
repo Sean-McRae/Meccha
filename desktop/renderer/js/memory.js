@@ -58,8 +58,9 @@ function build(first) {
   const grows = h('p.mem-grows.hidden');
   const cardHost = h('aside.mem-card', { 'aria-label': 'The chosen entry', hidden: true });
   const about = h('p.mem-count.tnum', { role: 'status' });
+  const wipe = h('button.btn.sm.quiet.mem-clear', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear', onlyNotes() ? { kinds: ['notes'], here: !everyFolder } : undefined) });
   const side = h('div.mem-side', h('div.mem-search', icon('search', 14), search), which, legend, filters, about,
-    h('button.btn.sm.quiet.mem-clear', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear') }, icon('trash-2', 14), 'Clear memory'));
+    wipe);
   const tools = h('div.mem-tools',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Nearer', dataset: { tip: 'Nearer', keys: '+' }, onclick: () => pic.zoom(1.35) }, icon('plus')),
     h('button.icon-btn', { type: 'button', 'aria-label': 'Farther', dataset: { tip: 'Farther', keys: '-' }, onclick: () => pic.zoom(1 / 1.35) }, icon('minus')),
@@ -144,6 +145,7 @@ function build(first) {
     tell();
   }
   function tell() {
+    clear(wipe).append(icon('trash-2', 14), onlyNotes() ? 'Clear notes' : 'Clear memory');
     const entries = (nodes) => [...nodes].filter((n) => n.reach).length;
     const all = entries(model.nodes);
     const links = model.links.filter((l) => !l.loose).length;
@@ -151,6 +153,8 @@ function build(first) {
   }
 
   // ── The side ──
+  /** The legend leaves nothing but the notes. */
+  const onlyNotes = () => scope === 'long' && !!model && model.groups.some((g) => g.id === 'note') && model.groups.every((g) => (g.id === 'note') !== filter.off.has(g.id));
   const chip = (label, run2, on2) => h('button.chip', { type: 'button', 'aria-haspopup': 'menu', class: on2 ? 'on' : '', onclick: run2 }, h('span', label), icon('chevron-down', 14));
   function drawSide() {
     clear(legend).append(...model.groups.map((g) => {

@@ -218,7 +218,7 @@ export default {
         fold({ id: 'credit', title: 'Did the lessons help?', detail: 'How checks went when a lesson, a skill or a note was in use.', load: answer('/memory credit') }),
         fold({ id: 'registers', title: 'Questions, dead ends and decisions', detail: 'What is still open, what did not work, and what was settled.', load: answer('/memory open') }),
         fold({ id: 'loads', title: 'What every chat begins with', detail: 'The part of the memory that is read into each new chat.', load: answer('/memory index', {}, (spot) => go('Tidy up now', 'Tidying up', '/memory consolidate', () => { list.read(); spot.read(); })) })),
-      section('Begin afresh', row({ id: 'clear', label: 'Clear memory', detail: 'All of it, or only the long-term or the short-term part. You see how much there is before anything goes.', control: h('button.btn', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear') }, icon('trash-2', 14), 'Clear memory') })),
+      section('Begin afresh', row({ id: 'clear', label: 'Clear memory', detail: 'All of it, or only what you tick: entries, notes, brains, skills, what chats keep for themselves. You see how much there is before anything goes.', control: h('button.btn', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear') }, icon('trash-2', 14), 'Clear memory') })),
     ];
   },
 };

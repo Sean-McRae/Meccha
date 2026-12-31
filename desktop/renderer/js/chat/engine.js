@@ -30,14 +30,14 @@ const lifeOf = (chatId) => {
 
 const openCommands = (chat) => (chat ? chat.messages.filter((m) => m.role === 'command' && !m.done) : []);
 
-/** `scope`: all, long, short or chat. The brains go with the long-term memory. */
-export function memoryCleared(scope) {
+/** `what`: entries, notes, brains, skills, short, chat. Of a single brain the session itself says that it is gone. */
+export function memoryCleared(what = []) {
   for (const chat of Object.values(state.chats)) {
-    if (scope === 'short' || scope === 'chat' || !chat.live || !chat.live.brain) continue;
+    if (!what.includes('brains') || !chat.live || !chat.live.brain) continue;
     chat.live.brain = null;
     emit('live', chat.id);
   }
-  emit('memory-cleared', scope);
+  emit('memory-cleared', what);
 }
 
 /** A reply is being written, or a command runs. */
@@ -704,7 +704,7 @@ const LIVE_LINES = {
     emit('live', chat.id);
   },
   /** Somebody cleared the memory, here or elsewhere: every page that shows it begins anew. */
-  memory_cleared: (chat, { scope }) => memoryCleared(scope),
+  memory_cleared: (chat, { what }) => memoryCleared(what),
   /** What a helper does that somebody looks at (look.js). */
   helper: (chat, { agent_id: id, whole, error, event }) => emit('helper', { chat, id, whole, error, event }),
   /** What a background command prints that somebody looks at. */

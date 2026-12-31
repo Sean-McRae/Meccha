@@ -263,12 +263,24 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await js(`document.querySelector('.mem-search input').focus(); 1`);
   await tabTo('Clear memory');
   await key('Enter');
-  check('clearing the memory first says how much there is, and Cancel has the focus', await says('/2 brains and 2 skills/.test(d.textContent)') && (await focus()) === 'Cancel', [await focus(), await dialog('d && d.textContent')]);
+  check('clearing the memory first says how much there is, and Cancel has the focus', await says('!!d && !d.querySelector(".danger").disabled') && (await focus()) === 'Cancel', [await focus(), await dialog('d && d.textContent')]);
   await shot('memory-10-clear');
   await key('Enter');
   check('Enter alone clears nothing', (await dialog('!d')) && (await shown('v.model?.nodes.length > 100')));
-  await js(`window.__meccha.runAction('memory.clear'); 1`);
-  await says('/2 brains and 2 skills/.test(d.textContent)');
+  // Only one kind, from the legend: nothing but notes is shown, so the button means those.
+  await js(`[...document.querySelectorAll('.mem-key')].filter((b) => b.dataset.group !== 'note').forEach((b) => b.click()); document.querySelector('.mem-clear').focus(); 1`);
+  check('with only notes shown the button is for the notes', (await focus()) === 'Clear notes', await focus());
+  await key('Enter');
+  await says('/^Clear \\d+ notes$/.test(d.querySelector(".danger").textContent)');
+  check('and just those are ticked', (await dialog('[...d.querySelectorAll(".clear-row input")].filter((b) => b.checked).length')) === 1, await dialog('d.querySelector(".danger").textContent'));
+  await shot('memory-10-notes');
+  await key('Tab');
+  check('the button says what goes', /^Clear \d+ notes$/.test(await focus()), await focus());
+  await key('Enter');
+  check('the notes are gone, the rest stays', await holds('v.model?.nodes.length > 100 && !v.model.nodes.some((n) => n.kind === "note" && n.reach === "folder")') && /Cleared: \d+ notes/.test(await said()), await said());
+  await js(`document.querySelector('.mem-clear').focus(); 1`);
+  await key('Enter');
+  await says('!!d && !d.querySelector(".danger").disabled');
   await key('Tab', ['shift']);
   await tabTo('Clear everything');
   await key('Enter');

@@ -207,35 +207,48 @@ function mind(count) {
   }
   let skills = 2;
   let others = { entries: 7, chats: 3 }; // short-term memory of chats that are not on screen
-  const NONE = { entries: 0, notes: 0, brains: 0, skills: 0 };
+  const STAYS = [{ text: 'Your chats stay, and Meccha can still look things up in them.' }, { text: 'Where short-term memory goes, you can still read the chat, but Meccha begins afresh.', what: 'short' }, { text: 'Your own files, settings and sign-ins stay too.' }];
   /** What `/memory clear` counts, as in docs/LIVE.md. */
-  const there = () => {
-    const own = long.nodes.filter((n) => n.reach);
-    const notes = own.filter((n) => n.kind === 'note').length;
-    return {
-      long: { entries: own.length - notes, notes, brains: webs.length, skills },
-      short: { entries: chat.nodes.length + others.entries, chats: others.chats + (chat.nodes.length ? 1 : 0) },
-      chat: { entries: chat.nodes.length }, folders: own.length ? 2 : 0, running: 0, left: [],
-      stays: ['Your chats stay, and Meccha can still look things up in them.', 'Your own instruction files, settings and sign-ins stay too.'],
+  function there() {
+    const of = (nodes, own, rest) => {
+      const notes = nodes.filter((n) => n.kind === 'note').length;
+      return { folders: own ? 1 : 2, entries: nodes.length - notes, notes, skills: own ? 0 : skills, brains: own ? Math.min(1, webs.length) : webs.length, chats: rest.chats + 1, short: rest.entries + chat.nodes.length };
     };
-  };
-  function wipe([what, keep]) {
-    if (!['all', 'long', 'short', 'chat'].includes(what)) return bad('Say what to clear: all, long, short or chat');
-    const had = there();
-    const gone = { ...NONE };
-    if (what === 'all' || what === 'long') {
-      Object.assign(gone, had.long, keep === 'keep-skills' && { skills: 0 });
-      if (keep !== 'keep-skills') skills = 0;
-      Object.assign(long, { nodes: [], links: [], folders: [] });
-      webs.length = 0;
+    const all = long.nodes.filter((n) => n.reach);
+    return {
+      all: of(all, false, others), here: of(all.filter((n) => n.reach === 'folder'), true, { entries: 0, chats: 0 }), chat: { short: chat.nodes.length },
+      brains: webs.map((w, i) => ({ id: w.brain.id, name: w.brain.name, entries: w.nodes.length, here: !i })), left: [], running: 0, stays: STAYS,
+    };
+  }
+  const KINDS = ['entries', 'notes', 'brains', 'skills', 'short'];
+  function wipe(words) {
+    const here = words.at(-1) === 'here';
+    const kinds = new Set();
+    const single = new Set();
+    for (let i = 0; i < words.length - (here ? 1 : 0); i += 1) {
+      if (words[i] === 'all') KINDS.forEach((kind) => kinds.add(kind));
+      else if (words[i] === 'long') KINDS.slice(0, 4).forEach((kind) => kinds.add(kind));
+      else if (words[i].startsWith('brain:')) single.add(words[i].slice(6));
+      else if ([...KINDS, 'chat'].includes(words[i])) kinds.add(words[i]);
+      else return bad(`${words[i]} is not a kind of memory`);
     }
-    if (what !== 'long') {
-      gone.entries += what === 'chat' ? had.chat.entries : had.short.entries;
+    if (!kinds.size && !single.size) return bad('Say what to clear');
+    const found = there();
+    const was = found[here ? 'here' : 'all'];
+    const gone = { entries: 0, notes: 0, brains: 0, skills: 0, chats: 0, short: 0 };
+    for (const kind of ['entries', 'notes']) if (kinds.has(kind)) gone[kind] = was[kind];
+    long.nodes = long.nodes.filter((n) => n.reach && ((here && n.reach !== 'folder') || !kinds.has(n.kind === 'note' ? 'notes' : 'entries')));
+    long.links = long.links.filter((l) => [l.from, l.to].every((id) => long.nodes.some((n) => n.id === id)));
+    for (const b of found.brains) if ((!here || b.here) && (kinds.has('brains') || single.has(b.id))) { webs.splice(webs.findIndex((w) => w.brain.id === b.id), 1); gone.brains += 1; }
+    if (kinds.has('skills')) { gone.skills = was.skills; if (!here) skills = 0; }
+    if (kinds.has('short') || kinds.has('chat')) {
+      gone.short = kinds.has('short') ? was.short : chat.nodes.length;
       Object.assign(chat, { nodes: [], links: [] });
-      if (what !== 'chat') others = { entries: 0, chats: 0 };
+      if (kinds.has('short') && !here) others = { entries: 0, chats: 0 };
+      gone.chats = kinds.has('short') ? was.chats : 1;
     }
     back = null;
-    return { markdown: 'Cleared.', data: { kind: 'memory_cleared', scope: what, said: 'Cleared.', gone, left: [], running: 0 } };
+    return { markdown: 'Cleared.', data: { kind: 'memory_cleared', what: [...kinds, ...[...single].map((id) => `brain:${id}`)], here, said: `Cleared: ${['entries', 'notes', 'brains', 'skills'].filter((kind) => gone[kind]).map((kind) => `${gone[kind]} ${kind}`).join(', ') || 'what the chats had noted'}.`, gone, left: [], running: 0 } };
   }
   return function run(line) {
     const [name = '', ...rest] = line.replace(/^\/memory\s*/, '').split(' ').filter(Boolean);
