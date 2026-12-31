@@ -308,6 +308,15 @@ module.exports = [
       await s.shot();
     },
   },
+  ...each('live-listen', withChat(fixedDates), async (s) => {
+    await give(s, { live: { ...BUSY, listening: ['Firefox'] } });
+    await s.wait(300);
+    const says = '[...document.querySelectorAll(".control-line")].filter((e) => e.offsetParent).map((e) => e.querySelector("strong").textContent).join()';
+    await must(s, `${says} === 'Listening to Firefox'`, 'The line should name whose sound is heard');
+    await s.shot();
+    await give(s, { live: { ...BUSY, listening: [] } });
+    await must(s, `${says} === ''`, 'The line should go when nothing is heard');
+  }),
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
     await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);

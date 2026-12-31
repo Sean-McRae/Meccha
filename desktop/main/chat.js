@@ -356,8 +356,8 @@ function working(s) {
   return s.turn || s.commands.size > 0 || (s.queue.length > 0 && !s.held) || runs(s.state.tasks) || runs(s.state.agents);
 }
 
-/** It has something to do, or something open with the person: a question, or their voice. */
-const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation;
+/** It has something to do, listens to a program, or has something open with the person: a question, or their voice. */
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
 
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {

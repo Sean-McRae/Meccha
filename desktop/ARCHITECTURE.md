@@ -74,6 +74,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `trust` | chatId | `chat.untrusted` changed |
 | `ask` | chatId | `chat.asks` changed: a question came, is being answered or is closed |
 | `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
+| `progress` | chatId | a running step said how far it is (`tool.tail`) |
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |

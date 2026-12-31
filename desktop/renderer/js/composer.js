@@ -14,7 +14,7 @@ import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine } from './composer/control-line.js';
+import { createControlLine, createListenLine } from './composer/control-line.js';
 import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
@@ -299,6 +299,7 @@ export function installComposer() {
   const card = createVoiceCard((what) => (what === 'microphone' ? mic.open() : focusComposer()));
   const asks = createAsks({ input, type: (text) => replaceText(input.selectionStart, input.selectionEnd, text) });
   const control = createControlLine();
+  const listen = createListenLine();
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
@@ -311,7 +312,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, control.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', card.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 

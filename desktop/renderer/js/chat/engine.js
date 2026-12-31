@@ -209,6 +209,9 @@ export function stop(chatId = (currentChat() || {}).id) {
   call('liveInterrupt', { chat: chatId });
 }
 
+/** Hear no more of what the computer plays. It goes on between replies, and ends with the one that runs. */
+export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
+
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
 /** What a session can tell: 'commands' (also without a chat, for a folder), 'state', 'models', 'agent'. */
@@ -503,6 +506,7 @@ const LIVE_LINES = {
     }
     const tool = toolOf(chat, event.tool_use_id);
     if (tool && tool.status === 'running') tool.tail = Array.isArray(event.tail) ? event.tail : [];
+    emit('progress', chat.id);
   },
   /** The speech model that `/voice` fetches. What is spoken goes to the message box, not here. */
   dictation(chat, { event }) {
@@ -598,6 +602,7 @@ function takeState(chat, event) {
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
+  if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
   if (Array.isArray(event.agents)) {
