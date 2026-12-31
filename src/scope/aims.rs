@@ -67,7 +67,50 @@ pub fn may_try(tool: &str, input: &Value) -> bool {
         return may_try(&alias, &aliased);
     }
     let near = |a: &Aim| super::loopback(&a.host) || a.host.parse::<std::net::IpAddr>().is_ok_and(|ip| crate::security::egress::private_kind(ip).is_some());
-    of(tool, input).iter().any(|a| !a.plain || near(a)) || (tool == "Bash" && !crate::shell::is_read_only(input["command"].as_str().unwrap_or("")))
+    let runs = |command: &str| !crate::shell::is_read_only(command) && !stays_here(command);
+    of(tool, input).iter().any(|a| !a.plain || near(a)) || (tool == "Bash" && runs(input["command"].as_str().unwrap_or("")))
+}
+
+/// Programs that make, move and drop files or print a text, and never connect
+/// to anything.
+const STAYS: &[&str] = &["mkdir", "rmdir", "mv", "cp", "rm", "touch", "cat", "echo", "printf", "true"];
+
+/// Whether all of a command only makes, moves or drops files in its folder, or
+/// writes a text into one, as the file tools do. A strict list: nothing that
+/// is put in from elsewhere (`$x`, `$(…)`), no pipe, no other program, and no
+/// place outside, which could be on another machine. Its other rules and
+/// questions stay as they are.
+fn stays_here(command: &str) -> bool {
+    use crate::shell::Part;
+    let Some(parts) = crate::shell::parse(command) else { return false };
+    let known = |words: &[Vec<Part>]| words.iter().flatten().all(|p| matches!(p, Part::Bare(_) | Part::Quoted(_)));
+    let here = |path: &str| {
+        !path.is_empty() && !path.starts_with('/') && !path.contains(['\\', '~', ':', '{', '$', '`', '(']) && !path.split('/').any(|step| step == "..")
+    };
+    let one = |part: &crate::shell::Segment| {
+        let Some((program, args)) = part.words.split_first() else { return false };
+        let texts = matches!(program.as_str(), "echo" | "printf");
+        let fits = |arg: &String| if arg.starts_with('-') { texts || !arg.contains(['/', '\\', '~', ':', '=']) } else { texts || here(arg) };
+        let lands = |(op, target): &(String, String)| {
+            let plain = op.trim_start_matches(|c: char| c.is_ascii_digit());
+            match plain {
+                ">" | ">>" | ">|" | "&>" | "&>>" => target == "/dev/null" || here(target),
+                ">&" => target.chars().all(|c| c.is_ascii_digit()),
+                // A text that stands in the command itself.
+                "<<" | "<<-" => true,
+                _ => false,
+            }
+        };
+        STAYS.contains(&program.as_str())
+            && matches!(part.op.as_str(), "" | "&&" | "||" | ";" | "\n")
+            && part.assignments.is_empty()
+            && part.read.scope.is_empty()
+            && known(&part.read.words)
+            && known(&part.read.targets)
+            && args.iter().all(fits)
+            && part.redirects.iter().all(lands)
+    };
+    !parts.is_empty() && parts.iter().all(one)
 }
 
 fn push(out: &mut Vec<Aim>, aim: Aim) {

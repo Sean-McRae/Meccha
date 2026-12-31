@@ -75,7 +75,8 @@ pub fn agent_session_of(pid: i32) -> Option<String> {
 /// [`agent_session_of`] this process: who a command acting without the
 /// daemon is run by.
 pub fn own_agent_session() -> Option<String> {
-    agent_session_of(std::process::id() as i32)
+    // Its own environment is known on every system.
+    std::env::var("MECCHA_SESSION_ID").ok().filter(|s| !s.is_empty()).or_else(|| agent_session_of(std::process::id() as i32))
 }
 
 /// Refuse a decision that is the user's own when an agent's shell asks.
@@ -107,19 +108,26 @@ pub fn check_submit(request: &Value, peer: &Peer, config_mode_is_bypass: bool, a
     if peer.agent_session.is_some() && request.get("allow_commands").and_then(Value::as_bool) == Some(true) {
         return Err("a shell inside a Meccha session cannot allow a mission's commands for the user; they can, in their own terminal, with `meccha mission --allow-commands`".into());
     }
+    let full = request.get("full_autonomy").and_then(Value::as_bool) == Some(true);
+    if full && peer.agent_session.is_some() {
+        return Err("full autonomy cannot be switched on from inside a Meccha session's shell; the person starts such a mission in their own terminal with `meccha mission --autonomy full`".into());
+    }
     let mode = request.get("permission_mode").and_then(Value::as_str).unwrap_or("");
-    if mode != "bypassPermissions" {
+    if mode != "bypassPermissions" && !full {
         return Ok(());
     }
     if peer.agent_session.is_some() {
         return Err("bypass mode cannot be chosen from inside a Meccha session's shell; start the mission yourself with `meccha mission --mission-mode bypassPermissions`".into());
     }
-    if config_mode_is_bypass || allow_socket_bypass {
+    if config_mode_is_bypass && !full || allow_socket_bypass {
         return Ok(());
     }
     let token = request.get("token").and_then(Value::as_str).unwrap_or("");
     if consume_token(state_dir, token) {
         return Ok(());
+    }
+    if full {
+        return Err("full autonomy through the daemon socket needs your say: run `meccha mission --autonomy full` at your terminal, or switch it on in /config".into());
     }
     Err("bypass mode through the daemon socket needs your say: run `meccha mission --mission-mode bypassPermissions` at your terminal, or set daemon.allowSocketBypass in your config".into())
 }
@@ -224,6 +232,11 @@ mod tests {
         // An agent's shell never chooses bypass, and its steers are tagged.
         let agent = Peer { agent_session: Some("s1".into()), ..peer.clone() };
         assert!(check_submit(&bypass, &agent, true, true, state.path()).is_err());
+        let full = json!({"op": "submit", "full_autonomy": true});
+        assert!(check_submit(&full, &agent, true, true, state.path()).is_err());
+        assert!(check_submit(&full, &peer, true, false, state.path()).is_err(), "bypass that is configured is another choice");
+        let token = mint_token(state.path()).unwrap();
+        assert!(check_submit(&json!({"op": "submit", "full_autonomy": true, "token": token}), &peer, false, false, state.path()).is_ok());
         assert!(tag_steer("push now", &agent).contains("not typed by the user"));
         assert_eq!(tag_steer("hi", &peer), "hi");
         // Nor does it answer or approve in the user's place; looking is fine.

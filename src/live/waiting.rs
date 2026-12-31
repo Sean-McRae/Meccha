@@ -88,12 +88,16 @@ pub(crate) fn wake() {
 pub(crate) fn message(id: Option<String>, text: String, after: bool) {
     {
         let mut waiting = lock(&WAITING);
-        let item = waiting.item(id, &text);
+        let item = waiting.item(id.clone(), &text);
         waiting.held = false;
+        let reaches = !after && waiting.busy == Some(Busy::Message) && super::turn_open();
         if after && waiting.busy.is_some() {
             waiting.next.push(item);
         } else {
             waiting.now.push(item);
+            if let (true, Some(id)) = (reaches, &id) {
+                super::emit(json!({"type": "holding", "id": id}));
+            }
             // With the lock held: whoever takes the text finds the id.
             crate::input::put_message(&text);
         }

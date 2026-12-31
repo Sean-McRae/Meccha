@@ -181,6 +181,16 @@ never piles up. The turn stays open for it, but not for ever: when nothing
 comes for ten minutes (or `seconds`), the agent is told that, and decides.
 What to do about anything it hears is always the agent's next decision.
 
+**A beginning holds nobody.** A system may take its time to open the sound:
+macOS asks the person first. So the thread that reads also opens, and whoever
+asked waits at most two seconds for it (`SOON`). Then the agent reads that
+nothing is heard yet and goes on; the turn does not stay open for it, the
+listening is named in `state` and the person's stop ends it at once. What
+opens later begins by itself and the agent is told; what opens after the end
+is closed again. Who plays is asked for with the same patience. With
+`MECCHA_EARS_STEPS` set to a file, each call into macOS writes a line there
+before and after it: the last one names the call that hangs.
+
 **A beginning is not missed.** On macOS a tap on a program can be made only
 once that uses sound, and takes up to half a second. So while a program is
 waited for there is a tap on all that are not there yet. What it gives is

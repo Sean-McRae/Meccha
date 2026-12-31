@@ -1,6 +1,8 @@
 (q, limit) => {
+  const W = WHO;
   // Everything on the page, on screen or not, that answers to `q`:
-  // controls by their name, and text. Ranked; elements come back as objects.
+  // controls by their name, and text. Ranked; elements come back as objects,
+  // each with what it is at this moment.
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const want = norm(q), words = want.split(' ').filter(Boolean);
   const control = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],[tabindex]:not([tabindex="-1"]),' +
@@ -26,7 +28,23 @@
     const c = getComputedStyle(e);
     return c.visibility !== 'hidden' && c.display !== 'none';
   };
-  const row = (e) => { const r = e.closest('tr,li,[role=row],[role=listitem],article,fieldset'); return r && r !== e ? norm(r.textContent).slice(0, 600) : ''; };
+  // The texts of the row it is in: `[those of no control, all]`.
+  const rows = new Map();
+  const row = (e) => {
+    if (rows.has(e)) return rows.get(e);
+    const w = W.who(e), r = w.twin ? null : e.closest('tr,li,[role=row],[role=listitem],article,fieldset');
+    const texts = w.twin ? [...w.beside] : [];
+    if (r && r !== e) {
+      const t = document.createTreeWalker(r, NodeFilter.SHOW_TEXT);
+      for (let size = 0; size < 600 && t.nextNode(); size += t.currentNode.data.trim().length) texts.push({ text: t.currentNode.data, by: t.currentNode.parentElement });
+    }
+    const read = (l) => norm(l.map((p) => p.text).join(' ')).slice(0, 600);
+    const said = [read(texts.filter((p) => !p.by || !W.control(p.by))), read(texts)];
+    rows.set(e, said);
+    return said;
+  };
+  // As the view tells them apart: whole words.
+  const has = (text, word) => text.split(/[^\p{L}\p{N}.-]+/u).includes(word);
   // `only`: by what it is called, not by all that is written in it.
   const rank = (e, only) => {
     if (css && e.matches(css)) return 0;
@@ -35,8 +53,10 @@
     if (ns.some((n) => n.startsWith(want))) return 1;
     if (ns.some((n) => n.includes(want))) return 2;
     if (ns.length && words.length > 1) {
-      const all = ns.join(' ') + ' ' + row(e);
-      if (words.every((w) => all.includes(w)) && words.some((w) => ns.some((n) => n.includes(w)))) return 3;
+      const own = ns.join(' '), left = words.filter((w) => !has(own, w));
+      if (!left.length) return 3;
+      const at = left.length < words.length ? row(e).findIndex((t) => left.every((w) => has(t, w))) : -1;
+      if (at >= 0) return 3 + at;
     }
     return -1;
   };
@@ -82,8 +102,8 @@
     let s = `${role(e)} "${(names(e)[0] || '').slice(0, 120)}"`;
     if (e.matches('input,textarea') && !/checkbox|radio|file|password/.test(e.type) && !/(current|new)-password/i.test(e.getAttribute('autocomplete') || '') && e.value) s += ` = "${e.value.slice(0, 80)}"`;
     if (e.matches('a[href]')) s += ` ${e.href.startsWith(location.origin) ? e.href.slice(location.origin.length) : e.href}`.slice(0, 160);
-    const r = row(e);
+    const r = row(e)[1];
     return r && o.k > 0 || keep.length > 1 && r ? `${s} in "${r.slice(0, 80)}"` : s;
   };
-  return [keep.length + out.length - best.length, ...keep.slice(0, limit).flatMap((o) => [o.k, o.c, about(o), o.e])];
+  return [keep.length + out.length - best.length, ...keep.slice(0, limit).flatMap((o) => [o.k, o.c, about(o), o.e, JSON.stringify(W.kept(W.who(o.e)))])];
 }

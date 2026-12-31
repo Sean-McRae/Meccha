@@ -26,8 +26,8 @@
     return e;
   };
   const labels = (e) => written(e) && e.labels ? cut([...e.labels].map((l) => l.textContent).join(' '), 200) : '';
-  const kind = (e) => [e.localName, e.localName === 'input' ? e.type : '', attr(e, 'role'), attr(e, 'aria-label'), attr(e, 'title'), attr(e, 'alt'),
-    attr(e, 'placeholder'), attr(e, 'name'), button(e) ? e.value : '', labels(e)].map((s) => cut(s, 200)).join('|');
+  const CALLED = ['role', 'aria-label', 'title', 'alt', 'placeholder', 'name'];
+  const kind = (e) => [e.localName, e.localName === 'input' ? e.type : '', ...CALLED.map((a) => attr(e, a)), button(e) ? e.value : '', labels(e)].map((s) => cut(s, 200)).join('|');
 
   // The texts in `a` up to a length, in their order, without those of `e`,
   // and whether another like `e` is among them.
@@ -129,5 +129,5 @@
   // In short, to be kept outside the page.
   const texts = (l) => l.map((p) => ({ text: p.text, before: p.before }));
   const kept = (w) => ({ kind: w.kind, name: w.name, own: texts(w.own), beside: texts(w.beside), twin: w.twin, flat: w.flat });
-  return { kind, cut, attr, over, page, inside, control, field, back, who, lost, differs, row, say, kept };
+  return { CALLED, kind, cut, attr, over, page, inside, control, field, back, who, lost, differs, row, say, kept };
 })()

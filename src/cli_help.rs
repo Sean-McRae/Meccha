@@ -32,6 +32,7 @@ const COMMON: &[(&str, &str)] = &[
     ("-r, --resume [ID]", "Resume a session"),
     ("    --model ID", "Use another model"),
     ("    --permission-mode MODE", "default, acceptEdits, plan, dontAsk, bypassPermissions"),
+    ("    --autonomy full", "work in programs and the browser without asking"),
 ];
 
 /// Two aligned columns at the two-column margin; the second wraps under
@@ -60,7 +61,7 @@ fn short_help(width: usize, color: bool) -> String {
     let mut out = format!(
         "  {}  {}\n\n",
         paint_bold(BRAND, "Meccha", color),
-        paint_hex(MUTED, &format!("{} · a local-first terminal agent", crate::config::VERSION), color)
+        paint_hex(MUTED, &format!("{} · an agent for your computer", crate::config::VERSION), color)
     );
     out.push_str(&columns(&named(STARTS), TEXT, MUTED, width, color));
     out.push('\n');

@@ -1,6 +1,7 @@
 //! Keys by name: `ctrl+s`, `Return`, `ctrl+k ctrl+c`, `win+shift+s`.
 
 use crate::Result;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Every name a key goes by, the one the desktops know first.
@@ -180,9 +181,78 @@ impl Mine {
     }
 }
 
+/// Of the keys that Meccha holds on the person's own keyboard: which of them
+/// they hold as well. A system knows only one state of a key, so letting go of
+/// it would take it out of their hand. Of any other key nothing is kept.
+#[derive(Default)]
+pub struct Both {
+    mine: [AtomicU64; 4],
+    theirs: [AtomicU64; 4],
+}
+
+fn bit(of: &[AtomicU64; 4], code: u8) -> (&AtomicU64, u64) {
+    (&of[code as usize / 64], 1 << (code % 64))
+}
+
+impl Both {
+    /// Meccha presses it.
+    pub fn holds(&self, code: u8) {
+        let (all, bit) = bit(&self.mine, code);
+        all.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    pub fn is_held(&self, code: u8) -> bool {
+        let (all, bit) = bit(&self.mine, code);
+        all.load(Ordering::Relaxed) & bit != 0
+    }
+
+    /// The person pressed a key or let go of it.
+    pub fn came(&self, code: u8, down: bool) {
+        let (all, bit) = bit(&self.theirs, code);
+        if !down {
+            all.fetch_and(!bit, Ordering::Relaxed);
+        } else if self.is_held(code) {
+            all.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    /// Meccha has done with it. Whether the person holds it: then it stays
+    /// down until they let go.
+    pub fn lets(&self, code: u8) -> bool {
+        let (all, bit) = bit(&self.mine, code);
+        all.fetch_and(!bit, Ordering::Relaxed);
+        self.is_theirs(code)
+    }
+
+    pub fn is_theirs(&self, code: u8) -> bool {
+        let (all, bit) = bit(&self.theirs, code);
+        all.load(Ordering::Relaxed) & bit != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_both_hold_stays_with_the_person() {
+        let b = Both::default();
+        // One that Meccha does not hold is not kept.
+        b.came(65, true);
+        assert!(!b.is_theirs(65));
+        b.holds(65);
+        assert!(!b.lets(65) && !b.is_held(65));
+        b.holds(200);
+        b.came(200, true);
+        assert!(b.lets(200) && b.is_theirs(200) && !b.is_held(200));
+        b.came(200, false);
+        assert!(!b.is_theirs(200));
+        // They let go before Meccha does.
+        b.holds(3);
+        b.came(3, true);
+        b.came(3, false);
+        assert!(!b.lets(3));
+    }
 
     fn seq(s: &str) -> Vec<String> {
         sequence(s).unwrap().iter().map(|k| k.join("+")).collect()

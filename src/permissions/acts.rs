@@ -123,7 +123,7 @@ pub fn has_enter(keys: &str) -> bool {
 /// The effects of a call that acts on a page or a screen: what Meccha put
 /// on it (`@page` by `browser::placed`, `@desk` by the desktop's own), and
 /// what its own words for the controls say, where a page's are not known.
-pub(super) fn of_call(tool: &str, input: &Value) -> Vec<String> {
+pub(crate) fn of_call(tool: &str, input: &Value) -> Vec<String> {
     if !matches!(tool, "Browser" | "Computer") {
         return Vec::new();
     }
@@ -184,6 +184,9 @@ pub fn persons_number(text: &str) -> bool {
         && b.iter().all(u8::is_ascii_alphanumeric)
         && kept[4..].chars().chain(kept[..4].chars()).filter_map(|c| c.to_digit(36)).fold(0, |rest, d| (rest * if d > 9 { 100 } else { 10 } + d) % 97) == 1
 }
+
+/// The same where the person chose that nothing waits for them.
+pub const LEFT_TO_THEM: &str = "card and bank numbers are typed by the person alone, and they are not asked now. Leave that part, finish everything else, and say at the end what is left and where";
 
 /// Why a call is the person's to do, where it types such a number into a
 /// page of somebody else's or a program.

@@ -278,6 +278,8 @@ pub(crate) fn is_suggestable_file(path: &str) -> bool {
 /// `.gitignore`, skips hidden, cache, and binary files.
 pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
     let mut out = Vec::new();
+    // In a home folder there is no end to it: what is found in a moment.
+    let until = crate::config::is_home_or_above(cwd).then(|| std::time::Instant::now() + crate::around::LONGEST);
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(true)
         .git_ignore(true)
@@ -288,6 +290,9 @@ pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
         })
         .build();
     for entry in walker.flatten() {
+        if until.is_some_and(|until| std::time::Instant::now() > until) {
+            break;
+        }
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
@@ -1393,13 +1398,13 @@ mod tests {
     fn files_include_directories_and_fuzzy_matches() {
         let files: Vec<String> = (0..60)
             .map(|i| format!("notes/n{i:02}.md"))
-            .chain(["src/interactive/views.rs".to_string(), "docs/DESIGN.md".to_string()])
+            .chain(["src/interactive/views.rs".to_string(), "docs/testing.md".to_string()])
             .collect();
         // Every match counts, not a capped first page.
         assert_eq!(find(&files, "").len(), files.len() + 4);
         let hits = find(&files, "doc");
         assert_eq!(hits[0], "docs/");
-        assert!(hits.contains(&"docs/DESIGN.md".to_string()));
+        assert!(hits.contains(&"docs/testing.md".to_string()));
         // Typing a directory lists what is inside, not the directory itself.
         let inside = find(&files, "src/");
         assert_eq!(inside[0], "src/interactive/");

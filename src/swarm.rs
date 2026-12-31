@@ -801,7 +801,7 @@ fn delta_tokens(delta: &Delta) -> u64 {
         Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
         Delta::ToolInput(chars) => *chars,
         // Counted while it came.
-        Delta::Call(_) | Delta::Writing(_) => return 0,
+        Delta::Arguments(..) | Delta::Call(_) | Delta::Writing(_) => return 0,
     };
     ((chars as u64) / 4).max(1)
 }

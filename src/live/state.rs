@@ -62,6 +62,10 @@ pub(crate) fn watch(agent: &Agent) {
         trust,
     };
     *lock(&SEEN) = Some(seen);
+    let early = lock(&AUTONOMY).take();
+    if let Some((on, how)) = early {
+        autonomy(on, how);
+    }
 }
 
 pub(super) fn seen() -> Option<Seen> {
@@ -154,6 +158,7 @@ fn now() -> Option<Value> {
         "session_id": seen.ctx.session_id,
         "mode": permissions.current_mode().to_string(),
         "modes": modes,
+        "autonomy": if permissions.chose_full_autonomy() { "full" } else { "ask" },
         "model": seen.model,
         "effort": effort.map(Effort::as_str),
         "context": seen.filling.facts(),
@@ -165,6 +170,7 @@ fn now() -> Option<Value> {
         "title": seen.title,
         "trust": seen.trust,
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
+        "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
     }))
 }
 
@@ -179,6 +185,21 @@ struct Wanted {
 }
 
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { model: None, effort: None });
+
+/// Said before the session had begun.
+static AUTONOMY: Mutex<Option<(bool, &'static str)>> = Mutex::new(None);
+
+/// The person switched full autonomy in the app: it counts for the very next
+/// step, also of helpers.
+fn autonomy(on: bool, how: &'static str) {
+    let Some(permissions) = lock(&SEEN).as_ref().map(|seen| seen.ctx.permissions.clone()) else {
+        *lock(&AUTONOMY) = Some((on, how));
+        return;
+    };
+    if let Err(why) = permissions.choose_full_autonomy(on, how) {
+        super::notice(&why);
+    }
+}
 
 pub(crate) fn set_waits() -> bool {
     let wanted = lock(&WANTED);
@@ -201,6 +222,13 @@ pub(super) fn set(said: &Value) {
             (Err(err), _) => super::notice(&format!("The mode is unchanged: {err:#}")),
             _ => {}
         }
+    }
+    match (text("autonomy"), default("autonomy")) {
+        ("", false) => {}
+        ("full", _) => autonomy(true, "in the app, for this session"),
+        ("ask", _) => autonomy(false, "in the app, for this session"),
+        ("", true) => autonomy(crate::config::load_app_config().is_ok_and(|app| crate::tools::computer::full_autonomy(&app)), "in their settings"),
+        (other, _) => super::notice(&format!("Full autonomy is unchanged: '{other}' is none of ask, full")),
     }
     let level = if default("effort") { Some(None) } else { Effort::parse(effort).map(Some) };
     if !effort.is_empty() && level.is_none() {

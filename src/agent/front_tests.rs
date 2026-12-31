@@ -117,7 +117,7 @@ async fn a_session_opened_before_the_server_answered_is_planned_by_its_answer() 
 }
 
 #[tokio::test]
-async fn a_message_sent_during_a_reply_is_read_before_the_rest_of_its_edits() {
+async fn a_message_sent_during_a_reply_is_read_before_any_of_its_edits() {
     let dir = tempfile::tempdir().unwrap();
     let file = |n: usize| dir.path().join(format!("mod{n}.txt"));
     let mut reply = crate::mock_server::OpenAiReply::text("");
@@ -137,10 +137,11 @@ async fn a_message_sent_during_a_reply_is_read_before_the_rest_of_its_edits() {
     }));
     let done = agent.run_turn("write the three files", &None).await;
     assert_eq!(done.result, "Stopped after the first.");
-    assert_eq!([1, 2, 3].map(|n| file(n).exists()), [true, false, false]);
-    let sent = server.bodies.lock().unwrap().last().unwrap().to_string();
-    assert_eq!(sent.matches("Not run, nothing was changed by it").count(), 2, "{sent}");
-    assert!(sent.find("Not run, nothing").unwrap() < sent.find("stop after the first one").unwrap(), "{sent}");
+    assert_eq!([1, 2, 3].map(|n| file(n).exists()), [false; 3]);
+    // Broken off, or held back when it was there at once: said before their words.
+    let sent = server.bodies.lock().unwrap()[1].to_string();
+    let told = sent.find("Not run, nothing").or(sent.find(BROKEN_OFF_OPEN)).unwrap_or(0);
+    assert!(told < sent.find("stop after the first one").unwrap(), "{sent}");
 }
 
 /// A finding in a call that a message held back is not lost when the model

@@ -466,8 +466,10 @@ pub struct AppConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
     /// The desktop (`crate::tools::computer`): `own_cursor` (false hides
-    /// Meccha's own pointer) and `shared_mouse` ("ask", "idle" or "never":
-    /// when the person's own mouse may be used). Kept as raw JSON.
+    /// Meccha's own pointer), `shared_mouse` ("ask", "idle" or "never":
+    /// when the person's own mouse may be used) and `autonomy` ("ask", or
+    /// "full": programs and the browser without a question). Kept as raw
+    /// JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
@@ -538,7 +540,24 @@ pub use meccha_browser::host::{config_dir, home_dir};
 /// The home folder, a folder that holds it, or a whole disk: no project.
 /// Every program of the person writes in there at any time.
 pub fn is_home_or_above(folder: &Path) -> bool {
-    folder.parent().is_none() || home_dir().starts_with(folder)
+    #[cfg(test)]
+    if HOMES.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|home| home.starts_with(folder)) {
+        return true;
+    }
+    // By its real name too: it may be spelled in other letters, or be a link.
+    let real = |path: &Path| meccha_sys::path::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = home_dir();
+    folder.parent().is_none() || home.starts_with(folder) || real(&home).starts_with(real(folder))
+}
+
+#[cfg(test)]
+static HOMES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// In tests, `folder` is somebody's home folder from now on.
+#[cfg(test)]
+pub(crate) fn stands_for_home(folder: &Path) {
+    let real = meccha_sys::path::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    HOMES.lock().unwrap_or_else(|p| p.into_inner()).extend([folder.to_path_buf(), real]);
 }
 
 pub fn config_file() -> PathBuf {

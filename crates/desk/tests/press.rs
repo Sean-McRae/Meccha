@@ -49,7 +49,7 @@ impl Watch for Person {
 /// The call as it is made after a yes to `yes`.
 fn go(s: &mut Session, input: &Value, yes: Vec<Press>) -> (Reply, Vec<Press>) {
     let mut person = Person { yes, seen: Vec::new() };
-    let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
+    let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None };
     let r = s.0.run(&ask, &mut person);
     println!("\n>>> {input}{}\n{}", if r.error { " (an error)" } else { "" }, r.text);
     (r, person.seen)

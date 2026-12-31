@@ -242,7 +242,7 @@ pub async fn resolve(settings: &CodeSettings, cwd: &Path, file: &Path) -> Resolu
             hint.get_or_insert_with(|| format!("{} is not installed ({})", spec.name, spec.install));
             continue;
         };
-        let root = root.unwrap_or_else(|| if file.starts_with(cwd) { cwd.to_path_buf() } else { file.parent().unwrap_or(cwd).to_path_buf() });
+        let root = root.unwrap_or_else(|| if file.starts_with(cwd) { crate::around::project(cwd, &[file.to_path_buf()]) } else { file.parent().unwrap_or(cwd).to_path_buf() });
         return Resolution::Server { spec: Box::new(spec.clone()), program, root };
     }
     match hint {

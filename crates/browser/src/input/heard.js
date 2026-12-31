@@ -78,7 +78,8 @@
   const passed = (m, at) => m.keys > 0 && m.el.isConnected && at !== m.el && at.localName === 'input' && m.el.localName === 'input' && !at.value
     && (m.el.maxLength > 0 && m.el.value.length >= m.el.maxLength || m.el.value.length === 1);
   const key = (e, m, path, at) => {
-    if (m.loose) return;
+    if (m.loose && m.el.isConnected) return;
+    m.loose = false;
     if (m.stopped) return stop(e);
     // What gets the keyboard while this is handled got it for this.
     const turn = () => { m.given = null; m.turn = e; setTimeout(() => { if (m.turn === e) m.turn = null; }, 0); };
@@ -196,15 +197,23 @@
       if (f && !W.page(f) && (W.inside(f, m.el) || W.inside(m.el, f))) return null;
       const bare = !f || W.page(f);
       // Led there by a press on it, or edited in its place.
-      if (m.got > 0 && bare) { m.loose = true; return null; }
+      if (m.got > 0 && bare) {
+        // What was drawn anew after the press no longer has the keyboard.
+        if (!m.el.isConnected) return ['gone', W.say(m.was)];
+        m.loose = true;
+        return null;
+      }
       if (!bare && (m.got > 0 || !m.el.isConnected && !W.lost(m.was.beside, W.who(f).beside, ticks).length)) { (m.el = f), (m.was = W.who(f)); return null; }
       return [!m.el.isConnected ? 'gone' : bare ? 'nothing' : W.say(W.who(f), m.was), W.say(m.was)];
     };
     return begin(m);
   };
 
+  // What was looked at last stays known, also where the page throws it away.
+  let held = null;
   w.mecchaHears = {
     listen, mark,
+    held: () => held && held[0],
     // Whatever lies at the point; in a frame of the same site, in there.
     at: (x, y, any) => {
       const el = w.document.elementFromPoint(x, y);
@@ -227,6 +236,11 @@
     // Whether it is what a view of the page showed, and what it is. `follow`:
     // where it is gone, the one thing that is the same.
     fits: (el, want, follow) => {
+      held = [el];
+      if (want && want.is) {
+        const now = el.isConnected ? el : follow && anew(want.is, el.localName), is = now && W.who(now);
+        return is ? [!W.differs(want.is, is, ticks), W.kept(is)] : [false, null];
+      }
       if (!el.isConnected) {
         if (!follow || !want) return [false, null];
         const kind = W.kind(el), own = W.cut(el.textContent, 4000);
@@ -241,6 +255,14 @@
       const all = new Set(words([is.kind, is.name, ...is.own.map((p) => p.text), ...is.beside.map((p) => p.text), ...(is.twin ? [] : W.back(el).map((p) => p.text)), ...inner].join(' ')));
       const known = (s) => { const l = words(s); if (/(\u2026|\.\.\.)$/.test(s)) l.pop(); return l.every((t) => all.has(t)); };
       return [known(want.name) && want.lines.every(known), W.kept(is)];
+    },
+    // The same where even the element is gone: of `tag`, with these attributes.
+    lost: (tag, attrs, want) => {
+      const all = want.is ? [anew(want.is, tag)].filter(Boolean)
+        : [...w.document.querySelectorAll(tag)].filter((n) => !W.page(n) && W.CALLED.every((a) => W.attr(n, a) === (attrs[a] || '')) && w.mecchaHears.fits(n, want)[0]);
+      const is = all.length === 1 && W.who(all[0]);
+      held = is ? all : null;
+      return is && !(is.twin && !want.is && (!want.lines.length || is.beside.every((p) => /^#\d+$/.test(p.text)))) ? [true, W.kept(is)] : [false, null];
     },
   };
   listen();

@@ -51,8 +51,8 @@ const H_CONTEXT: &str = "Context";
 #[command(
     name = "meccha",
     version,
-    about = "Meccha — a local-first terminal coding agent",
-    long_about = "Meccha — a local-first terminal coding agent\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
+    about = "Meccha — an agent that works on your computer, with the model you choose",
+    long_about = "Meccha — an agent that works on your computer, with the model you choose\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
     override_usage = "meccha [OPTIONS] [PROMPT]...\n       meccha <COMMAND> [OPTIONS]",
     disable_help_subcommand = true,
     max_term_width = 100
@@ -151,6 +151,11 @@ pub struct Cli {
     /// Skip every permission check (trusted sandboxes only)
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
+
+    /// ask, or full: programs, the browser and listening without a question
+    /// in this run, sending, deleting and buying included
+    #[arg(global = true, long = "autonomy", value_name = "WHAT", value_parser = ["ask", "full"], help_heading = H_PERMISSIONS)]
+    pub autonomy: Option<String>,
 
     /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
     #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
