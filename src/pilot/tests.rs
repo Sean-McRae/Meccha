@@ -209,6 +209,24 @@ async fn the_page_reads_as_controls_and_text() {
     a.stop().await;
 }
 
+// Each page a call looked at is handed on whole, with what it was answered
+// with: an answer that names or quotes it needs no other fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stood_on_a_page_is_handed_on_with_its_address_and_status() {
+    let Some(a) = Agent::on(&[("/order", "<h1>Order 1042</h1><p>See <a href=/terms>the terms</a> for more.</p><input type=password value=geheim>")]).await else { return };
+    let page = |path: &str, r: &Reply| r.looked.iter().rev().find(|p| p.url == format!("{}{path}", a.base)).cloned().unwrap_or_else(|| panic!("{path}: {:?}", r.looked));
+    let r = a.call("navigate", json!({"url": format!("{}/order", a.base)})).await;
+    let seen = page("/order", &r);
+    assert_eq!(seen.status, Some(200));
+    assert!(crate::research::citations::quote_in_text("See the terms for more.", &seen.text), "{}", seen.text);
+    assert!(!seen.text.contains("geheim"), "{}", seen.text);
+    let r = a.call("read", json!({})).await;
+    assert!(page("/order", &r).text.contains("Order 1042"));
+    let r = a.call("navigate", json!({"url": format!("{}/broken", a.base)})).await;
+    assert_eq!(page("/broken", &r).status, Some(507));
+    a.stop().await;
+}
+
 // What stands in a grid reads as one, empty places included, whichever way
 // the page places it; a key press answers with the grid as it now is, and
 // several keys go in one call.

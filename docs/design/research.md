@@ -489,6 +489,13 @@ contract (sources required, condensed rewrites).
   and no status. Successful shell fetches also enter the observation log as
   untrusted web content with the URL as source, so `{"url","quote"}`
   evidence resolves against them; failed ones carry no page text.
+- **Pages of the browser.** A page the Browser tool looked at is a fetch as
+  well: its address, the status its document was answered with (Chrome's
+  navigation entry, asked for in the look that is taken anyway) and the
+  whole view, not only the part the reply had room for. What stood on it
+  earlier in the session can still be quoted. `read`, a script's value and
+  `fetch` add their text to it. A page that answered with an error is a
+  failed fetch.
 - **Missing pages.** A 404/410 (WebFetch error, or a lone-URL shell fetch)
   names the closest link already present in a page this session fetched:
   same host (ignoring `www.`), path words and numbers compared as a
@@ -503,16 +510,19 @@ contract (sources required, condensed rewrites).
   subagents, any type) is checked when it cites URLs: each cited URL must
   have been fetched successfully by this agent tree (any tool) and each
   quoted passage (12+ chars in double quotes on the URL's line) must appear
-  in what was fetched from one of the URLs on its line (case, punctuation,
-  Markdown, tags, CDATA and HTML entities ignored; an ellipsis splits it
-  into ordered parts). A quote found only in another fetched document is
+  in what was fetched from one of the URLs on its line, the page's title
+  included (letters and digits alone are compared: case, punctuation,
+  spaces, Markdown, link addresses, tags, CDATA and HTML entities are
+  ignored; an ellipsis splits it into ordered parts). A quote found only in another fetched document is
   flagged `quote found in <other URL>, not in the cited URL`; a URL whose
   every fetch failed is flagged with its status and method (`HTTP 404 via
-  Bash (curl)`); a URL never fetched is flagged as possibly invented, or as
+  Bash (curl)`), unless the line itself names that status: then the error is
+  what is reported; a URL never fetched is flagged as possibly invented, or as
   only seen in search results or tool output. Flags name the fetched page
   that has the quote and a close link when there is one. Not citations:
   URLs in fenced code blocks; loopback, private-network and reserved
-  example hosts unless this session fetched from that host. Answers without
+  example hosts unless this session fetched from that host (by the browser:
+  that very page). Answers without
   `http` cost nothing; answers whose only citations are bare links in a
   session that fetched and searched nothing are not checked; answers under
   an output schema are not checked.

@@ -109,6 +109,9 @@ pub struct View {
     /// The document this is (the main frame's loader), so a reload or a
     /// navigation is told from a change.
     pub document: String,
+    /// What the server answered it with, where Chrome says so; 0 when nothing
+    /// answered.
+    pub status: Option<u16>,
     pub lines: Vec<Line>,
     pub pages_above: f64,
     pub pages_below: f64,
@@ -748,6 +751,13 @@ impl View {
     /// Every line, and the controls that are not lines of their own.
     pub fn controls(&self) -> impl Iterator<Item = &Line> {
         self.lines.iter().chain(&self.covered).chain(&self.cells)
+    }
+
+    /// The words of the page in its order, without what is the agent's: the
+    /// numbers, kinds and states of its controls.
+    pub fn words(&self) -> String {
+        let lines = self.lines.iter().map(|l| if l.index.is_some() { [l.name.as_str(), l.value()].join(" ") } else { l.text.clone() });
+        std::iter::once(self.title.clone()).chain(lines).collect::<Vec<_>>().join("\n")
     }
 
     /// The whole view within `budget` characters.
