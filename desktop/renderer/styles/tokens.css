@@ -1,0 +1,217 @@
+/* Design tokens. Components use these names only: no raw colours, sizes or
+   durations anywhere else. Light is the default; dark overrides colour alone.
+   What each token is for: ../../DESIGN.md */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces, back to front */
+  --canvas: #f3f3f1;
+  --bg: #fcfcfb;
+  --raised: #ffffff;
+  --sunken: #f3f3f0;
+  --overlay: #ffffff;
+  --segment: #ffffff;
+  --scrim: rgba(22, 26, 26, 0.32);
+
+  /* State layers, painted over any surface */
+  --hover: rgba(24, 30, 30, 0.05);
+  --press: rgba(24, 30, 30, 0.09);
+  --selected: rgba(24, 30, 30, 0.075);
+
+  /* Lines */
+  --line: rgba(24, 30, 30, 0.1);
+  --line-strong: rgba(24, 30, 30, 0.18);
+  /* The edge of what you type in or switch: 3:1 on every surface */
+  --line-control: #858c8b;
+
+  /* Words */
+  --text: #1b2020;
+  --text-2: #535b5a;
+  --text-3: #5e6665;
+  --text-disabled: #a2a9a8;
+
+  /* Meccha's own voice: the send button, focus, links, the fox. Rare. */
+  --accent: #0c7a6f;
+  --accent-hover: #0a695f;
+  --accent-soft: rgba(12, 122, 111, 0.1);
+  --on-accent: #ffffff;
+  --focus: var(--accent);
+
+  /* Status only */
+  --ok: #1a7143;
+  --warn: #925d05;
+  --warn-soft: rgba(199, 134, 20, 0.13);
+  --warn-line: rgba(160, 104, 10, 0.32);
+  --danger: #bb3228;
+  --danger-soft: rgba(200, 54, 43, 0.09);
+  --danger-line: rgba(200, 54, 43, 0.3);
+  --on-danger: #ffffff;
+
+  /* Diffs */
+  --diff-add: rgba(38, 150, 88, 0.08);
+  --diff-add-word: rgba(38, 150, 88, 0.16);
+  --diff-del: rgba(208, 62, 50, 0.06);
+  --diff-del-word: rgba(208, 62, 50, 0.14);
+
+  /* Code */
+  --code-text: #262c2c;
+  --code-keyword: #8b3fa0;
+  --code-string: #2b7444;
+  --code-number: #9a5410;
+  --code-title: #1f61a8;
+  --code-comment: #555f5f;
+  --code-attr: #0b7268;
+
+  /* Terminal (read by terminal.js) */
+  --term-bg: #fcfcfb;
+  --term-text: #1b2020;
+
+  /* Elevation */
+  --shadow-1: 0 1px 2px rgba(20, 26, 26, 0.05);
+  --shadow-2: 0 1px 2px rgba(20, 26, 26, 0.04), 0 4px 16px rgba(20, 26, 26, 0.06);
+  --shadow-3: 0 2px 6px rgba(20, 26, 26, 0.08), 0 16px 44px rgba(20, 26, 26, 0.16);
+
+  /* Type */
+  --sans: 'Geist Variable', 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', 'Noto Sans', 'Yu Gothic UI', sans-serif;
+  --mono: 'JetBrains Mono Variable', 'Cascadia Code', 'SF Mono', ui-monospace, Menlo, Consolas, 'Yu Gothic UI', monospace;
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-ui: 13px;
+  --fs-body: 14px;
+  --fs-title: 16px;
+  --fs-heading: 20px;
+  --fs-display: 28px;
+  /* The conversation's own size: Settings > Appearance > Text size */
+  --chat-size: 15px;
+  --chat-leading: 1.62;
+  --code-size: 12.5px;
+
+  /* Space: 4px steps */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+  --s10: 40px;
+  --s12: 48px;
+
+  /* Shape: control < card < composer/dialog */
+  --r-xs: 5px;
+  --r-sm: 7px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+
+  /* Sizes */
+  --control: 30px;
+  --control-sm: 26px;
+  --topbar: 46px;
+  --sidebar: 272px;
+  --panel: 380px;
+  --reading: 740px;
+  /* Room the system's window buttons take in the top right corner */
+  --caption: 0px;
+
+  /* Motion */
+  --t-fast: 110ms;
+  --t-base: 170ms;
+  --t-slow: 260ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Layers */
+  --z-panel: 10;
+  --z-menu: 60;
+  --z-dialog: 50;
+  --z-toast: 80;
+  --z-tip: 90;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --canvas: #161819;
+  --bg: #1c1e1f;
+  --raised: #252829;
+  --sunken: #171919;
+  --overlay: #282b2c;
+  --segment: #454a4b;
+  --scrim: rgba(0, 0, 0, 0.5);
+
+  --hover: rgba(255, 255, 255, 0.055);
+  --press: rgba(255, 255, 255, 0.095);
+  --selected: rgba(255, 255, 255, 0.085);
+
+  --line: rgba(255, 255, 255, 0.085);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --line-control: #7a8281;
+
+  --text: #eaedec;
+  --text-2: #adb4b3;
+  --text-3: #8d9594;
+  --text-disabled: #5e6564;
+
+  --accent: #62cdbd;
+  --accent-hover: #7adacb;
+  --accent-soft: rgba(98, 205, 189, 0.13);
+  --on-accent: #06241f;
+
+  --ok: #6cc791;
+  --warn: #e3b25c;
+  --warn-soft: rgba(227, 178, 92, 0.12);
+  --warn-line: rgba(227, 178, 92, 0.3);
+  --danger: #f0897e;
+  --danger-soft: rgba(240, 137, 126, 0.12);
+  --danger-line: rgba(240, 137, 126, 0.32);
+  --on-danger: #2c0905;
+
+  --diff-add: rgba(96, 196, 138, 0.1);
+  --diff-add-word: rgba(96, 196, 138, 0.16);
+  --diff-del: rgba(240, 120, 108, 0.1);
+  --diff-del-word: rgba(240, 120, 108, 0.18);
+
+  --code-text: #dde2e1;
+  --code-keyword: #cfa3e4;
+  --code-string: #93cda3;
+  --code-number: #e2af7c;
+  --code-title: #8ebdec;
+  --code-comment: #a3abaa;
+  --code-attr: #79cfc2;
+
+  --term-bg: #1c1e1f;
+  --term-text: #eaedec;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.2), 0 6px 20px rgba(0, 0, 0, 0.22);
+  --shadow-3: 0 2px 8px rgba(0, 0, 0, 0.3), 0 20px 56px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-text-size='small'] {
+  --chat-size: 14px;
+  --code-size: 12px;
+}
+
+:root[data-text-size='large'] {
+  --chat-size: 17px;
+  --code-size: 14px;
+}
+
+/* Windows and Linux draw their window buttons over the page's corner. */
+:root[data-platform='win32'],
+:root[data-platform='linux'] {
+  --caption: 138px;
+}
+
+:root[data-fullscreen] {
+  --caption: 0px;
+}
+
+/* Settings > Appearance > Reduce motion, or the system's own setting. */
+:root[data-motion='reduced'] {
+  --t-fast: 0ms;
+  --t-base: 0ms;
+  --t-slow: 0ms;
+}

@@ -1,0 +1,16 @@
+'use strict';
+
+// What this start was asked for on the command line.
+
+const value = (name) => {
+  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
+  return hit ? hit.slice(name.length + 3) : null;
+};
+
+/** The folder the playtest writes its pictures and report to, or null. */
+const playtestDir = value('playtest') || (process.argv.includes('--playtest') ? 'playtest-out' : null) || process.env.MECCHA_DESKTOP_PLAYTEST || null;
+
+/** `--real-model`: the playtest talks to the configured model, not to its own small server. */
+const realModel = process.argv.includes('--real-model');
+
+module.exports = { playtestDir, realModel };

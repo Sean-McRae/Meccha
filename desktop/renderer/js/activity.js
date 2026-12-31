@@ -1,0 +1,564 @@
+// What happened in a chat, read out of its messages: the plan, the files, the
+// commands, the helpers and the sources. Pure functions, no page: panel.js
+// draws the result, scripts/activity.test.js checks it.
+//
+// The shapes of the inputs and results are those of the CLI's tools (src/tools
+// in the repository); an unknown tool is left out, never an error.
+
+const str = (v) => (typeof v === 'string' ? v : '');
+const oneLine = (v) => str(v).replace(/\s+/g, ' ').trim();
+const firstLine = (v) => str(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
+
+/** Every tool call of a chat in order. A call made through ToolSearch counts as the tool it calls. */
+export function toolCalls(messages) {
+  const calls = [];
+  for (const msg of messages || []) {
+    if (!msg || msg.role !== 'assistant') continue;
+    for (const block of msg.blocks || []) {
+      if (block.type !== 'tool') continue;
+      const input = block.input && typeof block.input === 'object' ? block.input : {};
+      const through = block.name === 'ToolSearch' && str(input.tool) && input.input && typeof input.input === 'object';
+      calls.push({
+        id: block.id,
+        name: through ? input.tool : str(block.name),
+        input: through ? input.input : input,
+        result: str(block.result),
+        status: block.status,
+        startedAt: block.startedAt || 0,
+        endedAt: block.endedAt || 0,
+        block,
+        msg,
+      });
+    }
+  }
+  return calls;
+}
+
+/** Changes whenever activityOf() would give something else. Cheap: called while a reply streams. */
+export function activitySignature(messages) {
+  let out = '';
+  for (const msg of messages || []) {
+    if (msg.role !== 'assistant') continue;
+    out += msg.done ? '|' : '~';
+    for (const b of msg.blocks || []) if (b.type === 'tool') out += `${b.id}${str(b.status)[0]}`;
+    if (!msg.done && msg.agents) out += JSON.stringify(msg.agents);
+  }
+  return out;
+}
+
+export function activityOf(messages, { cwd = '' } = {}) {
+  const calls = toolCalls(messages);
+  const last = (messages || [])[(messages || []).length - 1];
+  const activity = {
+    working: !!last && last.role === 'assistant' && !last.done,
+    plan: planOf(calls),
+    files: filesOf(calls, cwd),
+    commands: commandsOf(calls),
+    agents: agentsOf(calls),
+    sources: sourcesOf(calls),
+  };
+  activity.empty = !activity.plan && !activity.files.length && !activity.commands.length && !activity.agents.length && !activity.sources.length;
+  return activity;
+}
+
+/** 'a file' / 'n files' */
+export const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+export function summaryOf({ files, commands, agents, sources }) {
+  return [
+    files.length && count(files.length, 'file'),
+    commands.length && count(commands.length, 'command'),
+    agents.length && count(agents.length, 'helper'),
+    sources.length && count(sources.length, 'source'),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+/** 800 → '0.8 s', 48200 → '48 s', 125000 → '2 min 5 s' */
+export function duration(ms) {
+  if (!(ms >= 0)) return '';
+  if (ms < 950) return `${Math.max(0.1, Math.round(ms / 100) / 10)} s`;
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 ? `${m} min ${s % 60} s` : `${m} min`;
+  return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 60)} h`;
+}
+
+const failed = (call) => call.status === 'error' || call.status === 'denied';
+
+// ── Plan ─────────────────────────────────────────────────────────────────
+
+const STEP = new Set(['pending', 'in_progress', 'completed', 'stopped']);
+
+function subjectIn(result) {
+  const quoted = /"subject": ("(?:[^"\\]|\\.)*")/.exec(result);
+  try {
+    return quoted ? JSON.parse(quoted[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The list the model keeps: TodoWrite, or the Task tools, whichever was touched last. */
+export function planOf(calls) {
+  let todos = null;
+  let todosAt = -1;
+  let tasksAt = -1;
+  const tasks = new Map();
+  const set = (id, fields) => {
+    const task = tasks.get(id) || { text: '', active: '', status: 'pending' };
+    for (const [k, v] of Object.entries(fields)) if (str(v)) task[k] = str(v);
+    tasks.set(id, task);
+  };
+  calls.forEach((call, at) => {
+    if (failed(call)) return;
+    const { name, input, result } = call;
+    if (name === 'TodoWrite') {
+      if (!Array.isArray(input.todos)) return;
+      todos = input.todos;
+      todosAt = at;
+    } else if (name === 'TaskCreate') {
+      const id = (/Created task (\S+?):/.exec(result) || [])[1] || call.id;
+      set(id, { text: input.subject, active: input.activeForm });
+      tasksAt = at;
+    } else if (name === 'TaskUpdate' && str(input.taskId)) {
+      // A task from before this chat's first message is known from the answer.
+      if (!tasks.has(input.taskId)) set(input.taskId, { text: subjectIn(result) });
+      set(input.taskId, { text: input.subject, active: input.activeForm, status: input.status });
+      tasksAt = at;
+    } else if (name === 'TaskList') {
+      for (const m of result.matchAll(/^- (\S+) \[(\w+)\] (.*)$/gm)) set(m[1], { status: m[2], text: m[3] });
+      if (tasks.size) tasksAt = at;
+    } else if (name === 'TaskStop') {
+      const id = str(input.task_id) || str(input.taskId);
+      if (tasks.has(id)) set(id, { status: 'stopped' });
+    }
+  });
+  const rows = tasksAt > todosAt
+    ? [...tasks.values()]
+    : (todos || []).map((t) => ({ text: str(t && t.content), active: str(t && t.activeForm), status: str(t && t.status) }));
+  const steps = rows
+    .filter((s) => s.text.trim())
+    .map((s) => ({ text: oneLine(s.text), active: oneLine(s.active), status: STEP.has(s.status) ? s.status : 'pending' }));
+  if (!steps.length) return null;
+  return { steps, done: steps.filter((s) => s.status === 'completed').length, total: steps.length };
+}
+
+// ── Lines and counts ─────────────────────────────────────────────────────
+
+export function linesOf(text) {
+  const clean = str(text).replace(/\r\n/g, '\n');
+  return clean === '' ? [] : clean.replace(/\n$/, '').split('\n');
+}
+
+/** Line by line from old to new: [{ kind: 'same' | 'del' | 'add', text }]. */
+export function lineOps(oldText, newText) {
+  const a = linesOf(oldText);
+  const b = linesOf(newText);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA -= 1;
+    endB -= 1;
+  }
+  const ops = a.slice(0, start).map((text) => ({ kind: 'same', text }));
+  const n = endA - start;
+  const m = endB - start;
+  if (n && m && n * m <= 3e6) {
+    // Longest common run of lines, then walk it from the top.
+    const w = m + 1;
+    const len = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        len[i * w + j] = a[start + i] === b[start + j] ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[start + i] === b[start + j]) {
+        ops.push({ kind: 'same', text: a[start + i] });
+        i += 1;
+        j += 1;
+      } else if (i < n && (j >= m || len[(i + 1) * w + j] >= len[i * w + j + 1])) {
+        ops.push({ kind: 'del', text: a[start + i] });
+        i += 1;
+      } else {
+        ops.push({ kind: 'add', text: b[start + j] });
+        j += 1;
+      }
+    }
+  } else {
+    for (let i = start; i < endA; i += 1) ops.push({ kind: 'del', text: a[i] });
+    for (let j = start; j < endB; j += 1) ops.push({ kind: 'add', text: b[j] });
+  }
+  for (let i = endA; i < a.length; i += 1) ops.push({ kind: 'same', text: a[i] });
+  return ops;
+}
+
+/** The hunks of a unified diff in a tool's answer; `cut` when the answer left some out. */
+export function readHunks(text) {
+  const lines = str(text).split('\n');
+  const hunks = [];
+  let at = 0;
+  let cut = false;
+  while (at < lines.length) {
+    const head = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(lines[at]);
+    at += 1;
+    if (!head) continue;
+    let left = head[2] === undefined ? 1 : +head[2];
+    let right = head[4] === undefined ? 1 : +head[4];
+    const old = [];
+    const now = [];
+    while ((left > 0 || right > 0) && at < lines.length) {
+      const line = lines[at];
+      if (line[0] === '-') {
+        old.push(line.slice(1));
+        left -= 1;
+      } else if (line[0] === '+') {
+        now.push(line.slice(1));
+        right -= 1;
+      } else if (line[0] === ' ' || (line === '' && !/^\[\.\.\. \d+ chars/.test(lines[at + 1] || ''))) {
+        old.push(line.slice(1));
+        now.push(line.slice(1));
+        left -= 1;
+        right -= 1;
+      } else if (line[0] !== '\\') break;
+      at += 1;
+    }
+    if (left > 0 || right > 0) cut = true;
+    if (old.length || now.length) hunks.push({ old: old.join('\n'), new: now.join('\n'), line: +head[3] || 1 });
+    if (cut) break; // what follows the gap starts in the middle of a hunk
+  }
+  return { hunks, cut };
+}
+
+// ── Files ────────────────────────────────────────────────────────────────
+
+const ABSOLUTE = /^(?:[a-z]:[\\/]|[\\/]|~[\\/])/i;
+const IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+
+/** One file however it is written: relative to the folder, with either slash, in any case on Windows. */
+export function pathInfo(path, cwd = '') {
+  const windows = /^[a-z]:|^\\\\/i.test(cwd) || /^[a-z]:|^\\\\/i.test(path) || path.includes('\\');
+  const joined = ABSOLUTE.test(path) || !cwd ? path : `${cwd}/${path}`;
+  const unc = /^[\\/]{2}/.test(joined) ? '/' : '';
+  const parts = [];
+  for (const part of joined.split(/[\\/]+/)) {
+    if (part === '.' || (part === '' && parts.length)) continue;
+    if (part === '..' && parts.length > 1) parts.pop();
+    else parts.push(part);
+  }
+  const fold = (p) => (windows ? p.toLowerCase() : p);
+  const full = unc + parts.join('/');
+  const root = str(cwd).replace(/[\\/]+/g, '/').replace(/\/$/, '');
+  const inside = root && fold(full).startsWith(`${fold(root)}/`);
+  const rel = inside ? full.slice(root.length + 1) : full;
+  const cut = rel.lastIndexOf('/');
+  return {
+    key: fold(full),
+    path: windows ? full.replace(/\//g, '\\') : full,
+    name: rel.slice(cut + 1) || rel,
+    dir: cut > 0 ? rel.slice(0, cut) : '',
+  };
+}
+
+const tally = (parts) => {
+  let add = 0;
+  let del = 0;
+  for (const p of parts) {
+    for (const op of lineOps(p.old, p.new)) {
+      if (op.kind === 'add') add += 1;
+      else if (op.kind === 'del') del += 1;
+    }
+  }
+  return { add, del };
+};
+
+/** The sections of an ApplyPatch patch, each as a change to one file. */
+export function readPatch(patch) {
+  const files = [];
+  let file = null;
+  let part = null;
+  for (const line of str(patch).replace(/\r\n/g, '\n').split('\n')) {
+    const head = /^\s*\*\*\* (Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
+    if (head) {
+      file = { path: head[2], kind: { Add: 'created', Update: 'changed', Delete: 'deleted' }[head[1]], parts: [] };
+      files.push(file);
+      part = null;
+      continue;
+    }
+    const move = /^\s*\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (move && file) {
+      file.from = file.path;
+      file.path = move[1];
+      continue;
+    }
+    if (!file || /^\s*\*\*\* /.test(line)) continue;
+    if (line.startsWith('@@')) {
+      part = null;
+      continue;
+    }
+    if (!part) {
+      part = { old: [], new: [] };
+      file.parts.push(part);
+    }
+    if (line[0] !== '+') part.old.push(line.slice(1));
+    if (line[0] !== '-') part.new.push(line.slice(1));
+  }
+  for (const f of files) f.parts = f.parts.map((p) => ({ old: p.old.join('\n'), new: p.new.join('\n') }));
+  return files;
+}
+
+/** What one call did to files: [{ path, kind, parts, add, del, edits, text, partial }]. */
+function changesIn({ name, input, result }) {
+  const path = str(input.file_path) || str(input.path);
+  if (name === 'Edit' || name === 'MultiEdit' || name === 'SymbolEdit') {
+    const edits = (Array.isArray(input.edits) ? input.edits : name === 'SymbolEdit' ? [] : [input])
+      .filter((e) => e && str(e.old_string))
+      .map((e) => ({ old: str(e.old_string), new: str(e.new_string), all: !!e.replace_all }));
+    // The answer has the real lines and their numbers; the input is what is left when it was cut.
+    const { hunks, cut } = readHunks(result);
+    const useAnswer = hunks.length > 0 && (!cut || !edits.length);
+    const parts = useAnswer ? hunks : edits.length ? edits.map((e) => ({ old: e.old, new: e.new })) : str(input.text) ? [{ old: '', new: str(input.text) }] : [];
+    return [{ path, kind: 'changed', parts, edits: edits.length ? edits : null, partial: useAnswer && cut, ...tally(parts) }];
+  }
+  if (name === 'Write') {
+    const text = str(input.content);
+    if (/^(?:Overwrote|Updated)\b/.test(result)) {
+      const { hunks, cut } = readHunks(result);
+      return [{ path, kind: 'changed', parts: hunks, text, partial: cut, ...tally(hunks) }];
+    }
+    return [{ path, kind: 'created', parts: [{ old: '', new: text, line: 1 }], text, add: linesOf(text).length, del: 0 }];
+  }
+  if (name === 'NotebookEdit') {
+    const parts = [{ old: '', new: str(input.new_source) }];
+    return [{ path: str(input.notebook_path) || path, kind: 'changed', parts: input.edit_mode === 'delete' ? [] : parts, ...(input.edit_mode === 'delete' ? { add: 0, del: 0 } : tally(parts)) }];
+  }
+  if (name === 'ApplyPatch') return readPatch(input.patch).map((f) => ({ ...f, ...tally(f.parts) }));
+  if (name === 'Paint' || (name === 'Generate' && /^(?:run|finish)$/.test(input.action) && !(input.count > 1))) {
+    return [{ path: str(input.to), kind: 'created', parts: [], add: 0, del: 0 }];
+  }
+  return [];
+}
+
+const FILE_TOOLS = new Set(['Edit', 'MultiEdit', 'SymbolEdit', 'Write', 'NotebookEdit', 'ApplyPatch', 'Paint', 'Generate']);
+const changeCache = new WeakMap(); // block -> { status, changes }: a finished call never changes again
+
+function changesOf(call) {
+  const hit = changeCache.get(call.block);
+  if (hit && hit.status === call.status) return hit.changes;
+  const changes = changesIn(call).filter((c) => c.path);
+  changeCache.set(call.block, { status: call.status, changes });
+  return changes;
+}
+
+function applyEdits(text, edits) {
+  let out = text;
+  for (const e of edits) {
+    if (!out.includes(e.old)) return null;
+    out = e.all ? out.split(e.old).join(e.new) : out.replace(e.old, () => e.new);
+  }
+  return out;
+}
+
+/**
+ * Files created or changed, the latest first. Calls that failed or were
+ * refused changed nothing and are left out. A file made in this chat is shown
+ * as one new file however often it was edited after that.
+ */
+export function filesOf(calls, cwd = '') {
+  const files = new Map();
+  calls.forEach((call, at) => {
+    if (!FILE_TOOLS.has(call.name) || failed(call) || call.status === 'stopped') return;
+    const running = call.status === 'running';
+    for (const change of changesOf(call)) {
+      const info = pathInfo(change.path, cwd);
+      const from = change.from ? files.get(pathInfo(change.from, cwd).key) : null;
+      if (from && !running) files.delete(from.key);
+      const file = files.get(info.key) || (from && !running ? { ...from, ...info } : { ...info, id: info.key, kind: change.kind, image: IMAGE.test(info.name), changes: [], text: null, isNew: false, running: false });
+      files.set(info.key, file);
+      file.last = at;
+      file.running = running;
+      file.at = call.endedAt || call.startedAt;
+      if (running) continue;
+      if (change.from) file.from = pathInfo(change.from, cwd).name;
+      if (change.kind === 'created') file.isNew = true;
+      file.kind = change.kind === 'deleted' ? 'deleted' : file.isNew ? 'created' : 'changed';
+      if (change.text !== undefined) file.text = change.text;
+      else if (change.kind === 'created') file.text = change.parts.map((p) => p.new).join('\n');
+      else if (file.text !== null) file.text = change.edits ? applyEdits(file.text, change.edits) : null;
+      file.changes.push({ parts: change.parts, add: change.add, del: change.del, partial: !!change.partial, at: file.at });
+    }
+  });
+  return [...files.values()]
+    .map((file) => {
+      if (file.kind === 'created' && file.text) {
+        return { ...file, changes: [{ parts: [{ old: '', new: file.text, line: 1 }], add: linesOf(file.text).length, del: 0, partial: false, at: file.at }], add: linesOf(file.text).length, del: 0, version: `${file.changes.length}` };
+      }
+      const sum = (k) => (file.kind === 'deleted' ? 0 : file.changes.reduce((n, c) => n + c[k], 0));
+      return { ...file, add: sum('add'), del: sum('del'), version: `${file.changes.length}` };
+    })
+    .sort((a, b) => b.last - a.last);
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────
+
+const SHELLS = new Set(['Bash', 'PowerShell', 'Shell']);
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])/g;
+
+/** Commands and scripts, the latest first. */
+export function commandsOf(calls) {
+  const commands = [];
+  const background = new Map(); // bg_1 -> command
+  for (const call of calls) {
+    const { name, input, result } = call;
+    if (name === 'BashOutput' || name === 'TaskStop') {
+      const cmd = background.get(str(input.task_id) || str(input.taskId) || str(input.bash_id) || str(input.shell_id));
+      if (!cmd || failed(call)) continue;
+      if (name === 'TaskStop') cmd.status = 'stopped';
+      else {
+        const state = (/^Task \S+ \[([^·\]]+)/.exec(result) || [])[1] || '';
+        const code = /exited (\d+)/.exec(state);
+        if (code) {
+          cmd.exit = +code[1];
+          cmd.status = cmd.exit ? 'error' : 'ok';
+        } else if (/stopped/.test(state)) cmd.status = 'stopped';
+        const fresh = (/\n\nNew output:\n([\s\S]*?)(?:\n\nStill running\.[^\n]*)?$/.exec(result) || [])[1];
+        if (fresh && !/^\(no new output/.test(fresh)) cmd.output = `${cmd.output}\n${fresh}`.trim();
+      }
+      continue;
+    }
+    let code = '';
+    if (SHELLS.has(name)) code = str(input.command);
+    else if (name === 'Terminal' && input.action === 'start') code = str(input.command) || 'shell';
+    else if (name === 'Script' || (name === 'Repl' && (!input.action || input.action === 'exec'))) code = str(input.code);
+    if (!code.trim()) continue;
+    const exit = /(?:^|\n)Exit code: (-?\d+)\s*$/.exec(result);
+    const cmd = {
+      id: call.id,
+      code: code.trim(),
+      title: oneLine(input.description) || (name === 'Script' || name === 'Repl' ? firstLine(code) : oneLine(code)),
+      described: !!oneLine(input.description),
+      status: call.status,
+      exit: exit ? +exit[1] : null,
+      startedAt: call.startedAt,
+      ms: call.endedAt && call.startedAt ? call.endedAt - call.startedAt : null,
+      output: (exit ? result.slice(0, exit.index) : result).replace(ESCAPES, '').trim(),
+    };
+    const bg = (/\bbg_\d+\b/.exec(result) || [])[0];
+    if (bg && call.status === 'ok' && (input.run_in_background || /still running/i.test(result))) {
+      cmd.status = 'background';
+      background.set(bg, cmd);
+    }
+    commands.push(cmd);
+  }
+  return commands.reverse();
+}
+
+// ── Agents ───────────────────────────────────────────────────────────────
+
+const agentId = (result) => (/\[agent_id: ([^\]\s]+)\]\s*$/.exec(result) || /\b(\S+-sub-[\w-]+)/.exec(result) || [])[1] || '';
+const reportText = (result) => result.replace(/\n*\[agent_id: [^\]]*\]\s*$/, '').trim();
+
+/** Helpers: those still working first, then the latest. */
+export function agentsOf(calls) {
+  const agents = [];
+  const byId = new Map();
+  for (const call of calls) {
+    const { name, input, result } = call;
+    if (name === 'AgentWait' || name === 'Agent' || name === 'Task') {
+      // A background helper's report arrives with a later call.
+      for (const m of result.matchAll(/<agent-report id="([^"]+)"[^>]*status="([^"]*)">\n([\s\S]*?)\n<\/agent-report>/g)) {
+        const agent = byId.get(m[1]);
+        if (!agent) continue;
+        agent.status = m[2] === 'error' ? 'error' : 'ok';
+        agent.report = reportText(m[3]);
+        agent.ms = call.endedAt && agent.startedAt ? call.endedAt - agent.startedAt : null;
+      }
+    }
+    if (name === 'TaskStop' && !failed(call) && byId.has(str(input.task_id))) byId.get(input.task_id).status = 'stopped';
+    if (name !== 'Agent' && name !== 'Task') continue;
+    const agent = {
+      id: call.id,
+      title: oneLine(input.description) || firstLine(input.prompt) || 'Helper',
+      type: str(input.subagent_type),
+      task: str(input.prompt).trim(),
+      status: call.status,
+      startedAt: call.startedAt,
+      ms: call.endedAt && call.startedAt ? call.endedAt - call.startedAt : null,
+      report: reportText(result),
+    };
+    const id = agentId(result);
+    if (id) byId.set(id, agent);
+    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
+      // Background helpers end with the reply that started them.
+      const state = str((call.msg.agents || {})[id]);
+      agent.status = call.msg.done ? (call.msg.stopped ? 'stopped' : 'ok') : state === 'queued' ? 'queued' : 'running';
+      agent.ms = null;
+      agent.report = '';
+    }
+    agents.push(agent);
+  }
+  const live = (a) => (a.status === 'running' || a.status === 'queued' ? 1 : 0);
+  return agents.reverse().sort((a, b) => live(b) - live(a));
+}
+
+// ── Sources ──────────────────────────────────────────────────────────────
+
+export function hostOf(url) {
+  try {
+    return new URL(url).host.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+const isWeb = (url) => /^https?:\/\//i.test(url);
+
+function browserUrls(input) {
+  const params = input.params && typeof input.params === 'object' ? input.params : input;
+  if (Array.isArray(params.steps)) return params.steps.flatMap((s) => (s && typeof s === 'object' ? browserUrls(s) : []));
+  return /^(?:navigate|goto|go_to_url|open|fetch)$/.test(str(input.action)) && isWeb(str(params.url)) ? [params.url] : [];
+}
+
+/** Pages opened and searches made, the latest first; a page opened twice counts once. */
+export function sourcesOf(calls) {
+  const pages = new Map();
+  const searches = new Map();
+  let order = 0;
+  const page = (url, call, title = '') => {
+    const key = url.replace(/#.*$/, '').replace(/\/$/, '');
+    const known = pages.get(key);
+    pages.set(key, {
+      kind: 'page',
+      id: `page:${key}`,
+      url,
+      host: hostOf(url),
+      title: title || (known && known.title) || '',
+      status: call.status,
+      at: (order += 1),
+    });
+  };
+  const titles = new Map(); // what searches called the pages they found
+  for (const call of calls) {
+    const { name, input, result } = call;
+    if (name === 'WebFetch' && isWeb(str(input.url))) {
+      page(input.url, call, oneLine((/^Title: (.+)$/m.exec(result.slice(0, 2000)) || [])[1]));
+    } else if (name === 'Browser') {
+      for (const url of browserUrls(input)) page(url, call);
+    } else if (name === 'WebSearch' && oneLine(input.query)) {
+      const results = [...result.matchAll(/^\d+\. (.+)\n\s+(https?:\/\/\S+)/gm)].map((m) => ({ title: m[1].trim(), url: m[2], host: hostOf(m[2]) }));
+      for (const r of results) titles.set(r.url.replace(/#.*$/, '').replace(/\/$/, ''), r.title);
+      const query = oneLine(input.query);
+      searches.set(query.toLowerCase(), { kind: 'search', id: `search:${query.toLowerCase()}`, query, results, status: call.status, at: (order += 1) });
+    }
+  }
+  for (const [key, p] of pages) if (!p.title && titles.has(key)) p.title = titles.get(key);
+  return [...pages.values(), ...searches.values()].sort((a, b) => b.at - a.at);
+}

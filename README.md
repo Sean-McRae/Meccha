@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.22.5-a78bfa?style=for-the-badge" alt="Version 0.22.5" />
+  <img src="https://img.shields.io/badge/version-v0.23.0-a78bfa?style=for-the-badge" alt="Version 0.23.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -89,13 +89,18 @@ ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 
 ### Desktop app
 
-The desktop client wraps the same binary in a native window on Windows, macOS and Linux. Download `Meccha-<version>-win-x64.exe` (or `.zip`), `Meccha-<version>-mac-x64.dmg` (or `.zip`) or `Meccha-<version>-linux-x64.AppImage` (or `.tar.gz`) from the latest release. No CLI features are lost:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/desktop-dark.png" />
+  <img src="assets/desktop-light.png" alt="Meccha Desktop: a chat with its work, and the activity panel beside it" />
+</picture>
 
-- **Chat** — an OpenWebUI-style conversation with streaming replies, thinking, tool cards with input and result, copy buttons, a permission-mode picker and multi-turn chats (continued with `-r <session-id>`). It runs `meccha -p --output-format stream-json` in your chosen folder.
-- **Terminal** — the full interactive TUI in a real PTY (xterm.js + node-pty): every key, picker, dialog and the subagent panel, started in the selected permission mode.
-- **Permissions** — Default, Accept edits, Sandbox, Plan only, Don't ask and Bypass (full access) for both views; an untrusted folder offers a Trust button.
-- **Sessions** — saved CLI sessions for the folder are listed in the sidebar and load into Chat with one click.
-- **Updates** — an update button checks GitHub, downloads the installer for your system with progress, and restarts into the new version; the bundled CLI updates with the app.
+The same Meccha in a window of its own, on Windows, macOS and Linux. Download `Meccha-<version>-win-x64.exe` (or `.zip`), `Meccha-<version>-mac-x64.dmg` (or `.zip`) or `Meccha-<version>-linux-x86_64.AppImage` (or `linux-x64.tar.gz`) from the latest release. It uses the same configuration, permissions, skills and saved chats as the terminal.
+
+- **Chat**: replies written live, work as one quiet line that opens into commands, diffs and searches, several chats at once, files and pictures by `@`, paste or drop, skills by `/`, voice.
+- **Terminal**: the full interactive interface, one per folder.
+- **Activity**: the plan, changed files, commands, helpers and sources of the chat on screen.
+- **Permissions**: from Ask first to Full access. What was refused is shown whole and can be allowed for one reply.
+- **Search** over all chats, **settings** with a guided first start and a tested model connection, light and dark, and updates from inside the app.
 
 To build it from source, see [`desktop/README.md`](desktop/README.md): put a built `meccha` in `desktop/vendor/`, then `npm ci && npm start` (or `npm run dist`). Set `MECCHA_BIN` to use another binary. CI builds installers for all three platforms in `.github/workflows/desktop.yml` on every `v*` tag.
 
@@ -123,8 +128,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.22.5 && cargo build --release
-scripts/upload-release-asset.sh v0.22.5    # needs gh, logged in; the release must exist
+git checkout v0.23.0 && cargo build --release
+scripts/upload-release-asset.sh v0.23.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:

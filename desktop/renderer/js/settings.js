@@ -1,0 +1,171 @@
+// Settings: a list of pages on the left, one readable column on the right.
+// Changes apply at once; only the connection to a model is saved and tested.
+import { on } from './bus.js';
+import { appInfo } from './state.js';
+import { action } from './actions.js';
+import { update, advanceUpdate } from './updates.js';
+import { h, clear } from './ui/dom.js';
+import { icon } from './ui/icon.js';
+import { openDialog } from './ui/dialog.js';
+import { toast, installToasts } from './ui/toast.js';
+import { findSettings } from './settings/find.js';
+import general from './settings/general.js';
+import appearance from './settings/appearance.js';
+import model from './settings/model.js';
+import permissions from './settings/permissions.js';
+import voice from './settings/voice.js';
+import capabilities from './settings/capabilities.js';
+import keyboard from './settings/keyboard.js';
+import about from './settings/about.js';
+
+const PAGES = [general, appearance, model, permissions, voice, capabilities, keyboard, about];
+const pageOf = (id) => PAGES.find((p) => p.id === id);
+
+let opened = null; // { go } while the dialog is open
+let lastPage = 'general';
+
+export function openSettings(pageId) {
+  const wanted = pageOf(pageId) ? pageId : null;
+  if (opened) {
+    if (wanted) opened.go(wanted);
+    return;
+  }
+  let page = null; // the page on screen, with what ends when it is left
+
+  const search = h('input.field', { type: 'search', placeholder: 'Search settings', 'aria-label': 'Search settings', spellcheck: 'false' });
+  const nav = h('nav.settings-nav', { 'aria-label': 'Settings pages' });
+  const title = h('h2', { tabindex: '-1' });
+  const column = h('div.settings-column');
+  const scroller = h('div.settings-scroll', column);
+  scroller.addEventListener('scroll', () => scroller.parentElement.classList.toggle('scrolled', scroller.scrollTop > 0), { passive: true });
+  const closeButton = h('button.icon-btn.settings-close', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'));
+
+  function leave() {
+    if (!page) return;
+    page.gone = true;
+    for (const fn of page.ends) fn();
+    page = null;
+  }
+
+  function go(id, setting = '') {
+    leave();
+    const spec = pageOf(id);
+    lastPage = id;
+    const mine = { id, gone: false, ends: [] };
+    page = mine;
+    const reveal = () => {
+      const el = setting && [...column.querySelectorAll('[data-setting]')].find((e) => e.dataset.setting === setting);
+      if (!el) return;
+      el.scrollIntoView({ block: 'center' });
+      el.classList.remove('found');
+      void el.offsetWidth; // start the highlight again
+      el.classList.add('found');
+      const control = el.querySelector('input:checked, [aria-checked="true"]') || el.querySelector('input:not(:disabled), button:not(:disabled)');
+      if (control) control.focus({ preventScroll: true });
+    };
+    const ctx = {
+      setting,
+      alive: () => !mine.gone,
+      on: (name, fn) => {
+        const off = on(name, fn);
+        mine.ends.push(off);
+        return off;
+      },
+      leave: (fn) => mine.ends.push(fn),
+      ready: () => !mine.gone && reveal(), // for parts that arrive later
+      close: () => dialog.close(),
+    };
+    title.textContent = spec.title;
+    clear(column).append(h('div.settings-page', { dataset: { page: id } }, spec.build(ctx)));
+    scroller.scrollTop = 0;
+    drawNav();
+    reveal();
+  }
+
+  function drawNav() {
+    const hits = findSettings(search.value, PAGES);
+    clear(nav);
+    // One stop for Tab; the arrow keys move inside.
+    if (search.value.trim()) {
+      if (!hits.length) nav.append(h('div.empty-note', 'No setting matches'));
+      for (const hit of hits) {
+        nav.append(h('button.nav-item.hit', { type: 'button', tabindex: hit === hits[0] ? '0' : '-1', onclick: () => go(hit.page, hit.id) }, icon(pageOf(hit.page).icon), h('span.nav-words', h('span.truncate', hit.label), hit.id ? h('span.nav-page.truncate', hit.pageTitle) : null)));
+      }
+      return;
+    }
+    for (const p of PAGES) {
+      const here = !!page && p.id === page.id;
+      const news = p.id === 'about' && ['available', 'ready'].includes(update.status);
+      nav.append(h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null));
+    }
+  }
+  const current = () => nav.querySelector('[aria-current]') || search;
+
+  search.addEventListener('input', drawNav);
+  search.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && search.value) {
+      ev.preventDefault();
+      search.value = '';
+      drawNav();
+    } else if (ev.key === 'Enter' || ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      const first = nav.querySelector('[aria-current]') || nav.querySelector('button');
+      if (first && ev.key === 'Enter' && search.value.trim()) first.click();
+      else if (first) first.focus();
+    }
+  });
+  nav.addEventListener('keydown', (ev) => {
+    const items = [...nav.querySelectorAll('button')];
+    const at = items.indexOf(document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[ev.key];
+    if (next == null || at < 0) return;
+    ev.preventDefault();
+    if (next < 0) search.focus();
+    else if (items[next]) {
+      items[next].focus();
+      // As in a list of tabs, the page follows the arrow keys.
+      if (!search.value.trim()) go(items[next].dataset.page), current().focus();
+    }
+  });
+
+  const offUpdate = on('update', () => !search.value.trim() && !nav.contains(document.activeElement) && drawNav());
+  const dialog = openDialog({
+    label: 'Settings',
+    className: 'settings',
+    body: h('div.settings-frame', h('div.settings-side', h('div.search-box', icon('search', 14), search), nav), h('div.settings-main', h('header.settings-head', title, closeButton), scroller)),
+    onClose: () => {
+      leave();
+      offUpdate();
+      opened = null;
+    },
+  });
+  opened = { go };
+  go(wanted || lastPage);
+  current().focus();
+}
+
+const STEPS = { available: () => `Download version ${update.latest}`, ready: () => 'Restart to update' };
+
+async function nextUpdateStep() {
+  const before = update.status;
+  await advanceUpdate();
+  if (opened || ['available', 'ready'].includes(before)) return;
+  if (update.status === 'current') toast(`You have the latest version, ${appInfo.appVersion}`, { tone: 'ok' });
+  else if (update.status === 'available') toast(`Version ${update.latest} is out`, { action: { label: 'Download', run: () => advanceUpdate() } });
+  else if (update.status === 'error') toast('Looking for a new version did not work', { tone: 'error', action: { label: 'Show', run: () => openSettings('about') } });
+}
+
+export function installSettings() {
+  installToasts();
+  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', inTerminal: true, run: (page) => openSettings(page) });
+  action({
+    id: 'update.next',
+    get title() {
+      return STEPS[update.status] ? STEPS[update.status]() : 'Check for updates';
+    },
+    group: 'App',
+    icon: 'download',
+    when: () => !['checking', 'downloading', 'installing'].includes(update.status),
+    run: nextUpdateStep,
+  });
+}

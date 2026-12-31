@@ -84,8 +84,8 @@ test('the Windows installer check refuses HTML and accepts a PE file', () => {
     const good = path.join(dir, 'good.exe');
     fs.writeFileSync(good, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(150_000)]));
     assert.equal(updater.isWindowsInstaller(good), true);
-    const script = updater.windowsInstallerScript(good);
-    assert.ok(script.includes(`"${good}" /S --updated --force-run`), script);
+    const script = updater.windowsInstallerScript('Meccha-0.23.0-win-x64.exe');
+    assert.ok(script.includes('"%~dp0Meccha-0.23.0-win-x64.exe" /S --updated --force-run'), script);
     assert.ok(script.startsWith('@echo off'), script);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -108,7 +108,10 @@ test('download asks for asset bytes and rejects a wrong-sized file', async () =>
   const path = require('node:path');
   const payload = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(150_000, 3)]);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-download-test-'));
+  const sha256 = require('node:crypto').createHash('sha256').update(payload).digest('hex');
+  let requests = 0;
   const server = http.createServer((req, res) => {
+    requests += 1;
     // Like GitHub's API asset endpoint: JSON unless octet-stream is asked for.
     const accepts = String(req.headers.accept || '');
     if (!accepts.includes('application/octet-stream')) {
@@ -123,14 +126,22 @@ test('download asks for asset bytes and rejects a wrong-sized file', async () =>
   const url = `http://127.0.0.1:${server.address().port}/assets/1`;
   try {
     const dest = path.join(dir, 'installer.exe');
-    const result = await updater.download(url, dest, null, { expectedBytes: payload.length });
+    const result = await updater.download(url, dest, null, { expectedBytes: payload.length, sha256 });
     assert.equal(result.bytes, payload.length);
     assert.equal(updater.isWindowsInstaller(dest), true);
     await assert.rejects(
-      updater.download(url, path.join(dir, 'wrong.exe'), null, { expectedBytes: payload.length + 1 }),
+      updater.download(url, path.join(dir, 'wrong.exe'), null, { expectedBytes: payload.length + 1, sha256 }),
       /not the expected file/
     );
     assert.equal(fs.existsSync(path.join(dir, 'wrong.exe')), false);
+    await assert.rejects(updater.download(url, path.join(dir, 'wrong.exe'), null, { sha256: 'a'.repeat(64) }), /does not match its checksum/);
+    assert.equal(fs.existsSync(path.join(dir, 'wrong.exe')), false);
+    const asked = requests;
+    for (const none of [undefined, '', 'sha256:abc']) await assert.rejects(updater.download(url, path.join(dir, 'wrong.exe'), null, { sha256: none }), /gives no checksum/);
+    assert.equal(requests, asked, 'not even fetched');
+    assert.equal(await updater.matches(dest, sha256), true);
+    fs.appendFileSync(dest, 'x');
+    assert.equal(await updater.matches(dest, sha256), false);
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -175,4 +186,56 @@ test('parseLatest offers the download when a newer release has no build for this
   assert.equal(parsed.updateAvailable, false);
   assert.equal(parsed.versionIsNewer, true);
   assert.equal(parsed.asset, null);
+});
+
+test('a checksum comes from the release, and only names of ours are taken', () => {
+  const digest = `sha256:${'AB'.repeat(32)}`;
+  const pick = (name, extra = {}) => updater.pickAsset([{ name, size: 1, url: 'x', ...extra }], { platform: 'win32', arch: 'x64' });
+  assert.equal(pick('Meccha-0.23.0-win-x64.exe', { digest }).sha256, 'ab'.repeat(32));
+  assert.equal(pick('Meccha-0.23.0-win-x64.exe').sha256, '');
+  assert.equal(pick('Meccha-0.23.0-win-x64.exe', { digest: 'md5:abc' }).sha256, '');
+  assert.equal(updater.pickCliAsset([{ name: 'meccha-0.23.0-x86_64-pc-windows-msvc.zip', url: 'x', digest }], { platform: 'win32', arch: 'x64' }).sha256, 'ab'.repeat(32));
+  for (const bad of ['0.23.0&calc', '0.23.0%PATH%', '../0.23.0', '0.23.0"', '0.23.0\\x', '0.23.0 x', '0.23.0^', '0..23.0']) {
+    assert.equal(pick(`Meccha-${bad}-win-x64.exe`, { digest }), null, bad);
+    assert.throws(() => updater.windowsInstallerScript(`Meccha-${bad}-win-x64.exe`), /does not know/, bad);
+  }
+  assert.throws(() => updater.parseLatest({ tag_name: 'v1.2.3/../../x', assets: [] }, { current: '0.1.0', platform: 'linux', arch: 'x64' }), /version/);
+});
+
+test('a download is not led from https to http', async () => {
+  const https = require('node:https');
+  const { EventEmitter } = require('node:events');
+  const real = https.get;
+  https.get = (_url, _opts, cb) => {
+    setImmediate(() => cb({ statusCode: 302, headers: { location: 'http://127.0.0.1:1/x' }, resume() {} }));
+    return Object.assign(new EventEmitter(), { setTimeout() {} });
+  };
+  try {
+    await assert.rejects(updater.download('https://example.test/x', 'never', null, { sha256: 'a'.repeat(64) }), /not encrypted/);
+  } finally {
+    https.get = real;
+  }
+});
+
+test('the update script runs whatever the person is called', { skip: process.platform !== 'win32' }, async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawnSync } = require('node:child_process');
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-script-test-'));
+  const name = 'Meccha-9.9.9-win-x64.exe';
+  try {
+    for (const user of ['Jürgen', '山田', 'A&B', '100% Me', 'x^y', "O'Neil (Work)", 'a!b']) {
+      const dir = path.join(work, user, 'updates');
+      fs.mkdirSync(dir, { recursive: true });
+      // A program that takes the installer's place and leaves a file: whoami with its output kept.
+      fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'whoami.exe'), path.join(dir, name));
+      const script = updater.windowsInstallerScript(name).replace('ping -n 2 127.0.0.1 >nul', 'rem').replace('start "" /wait', '').replace('/S --updated --force-run', '> ran.txt');
+      fs.writeFileSync(path.join(dir, 'install-update.cmd'), script, 'ascii');
+      spawnSync(process.env.ComSpec, ['/d', '/c', '.\\install-update.cmd'], { cwd: dir, windowsHide: true });
+      assert.ok(fs.existsSync(path.join(dir, 'ran.txt')) && fs.statSync(path.join(dir, 'ran.txt')).size > 3, user);
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

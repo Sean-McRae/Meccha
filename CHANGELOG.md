@@ -2,6 +2,31 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.23.0 (2026-12-30)
+
+### Security
+- **A rule that allows one tool no longer allows shell commands.** In 0.5.0 to 0.22.5 any allow rule without a command of its own, such as `Read` or `Read(*)` in your settings or after `--allowed-tools`, also let every shell command run without asking. Deny and ask rules were not affected. If you have such rules, update.
+- **An allow rule on a path allows only that path.** Up to 0.22.5 a rule such as `Edit(src/**)` was compared with the path as the call wrote it, so a call written in certain ways could change files outside the folder without asking. Rules are now compared with the file the tool really changes, with links followed, and notebook edits are judged by the notebook they change, also where edits are accepted. Deny and ask rules were not affected. If you have allow rules for `Edit`, `Write`, `MultiEdit` or `NotebookEdit` with a path, update. **What you will notice:** a relative rule (`Edit(src/**)`, `Edit(**)`, `Write(*.md)`) counts inside the project only. For files elsewhere write the whole path (`Edit(~/notes/**)`, `Edit(/srv/site/**)`). `Edit` and `Edit(*)` still mean every file.
+- **"Don't ask again" covers what was shown.** From 0.10.0 to 0.22.5 that answer on a patch, a symbol edit or a generated file covered every later call of the same tool, files outside the project included, and on a plugin every later install. Now an answer on files in the project covers changes in the project, and a file elsewhere or a plugin is asked about one by one. An allow rule that is only the name of a tool (`ApplyPatch`, `Plugins`) still allows everything that tool does; remove it in `/permissions` if you do not want that.
+- **`Edit(**)` means this folder.** The rule `/permissions` saves for "edits in this directory" also matched files outside it, from 0.10.0 to 0.22.5. Rules you saved that way now mean what they said; nothing has to be changed.
+- **Allowing a host allows no command.** From 0.10.0 to 0.22.5 a command you had refused because of where it sends data could run when it came again, once you had allowed that host for something else in the same session. Now it is asked about again.
+
+### Desktop
+- **The desktop app is new from end to end.** One design for every screen, in light and dark, with its own typefaces, icons and app icon. Your chats, folders and settings from 0.22 are taken over.
+- **Chat reads like a document and shows the work.** Prose, tables and highlighted code appear live. Everything Meccha did stands in one line that opens into its steps: commands with output, changes as diffs, searches with their hits. A failed reply says in plain words what is wrong and what helps.
+- **Several chats work at the same time.** Stopping one ends its commands and keeps the chat. A message written while Meccha works waits its turn. A notification says when a reply is ready and the window is not in front.
+- **What was refused can be allowed.** The whole command is shown, and "Allow and continue" lets exactly that through for the next reply only.
+- **Activity panel** (Ctrl+J): the plan, changed files with their diffs, commands, helpers and sources of the chat on screen.
+- **Search** over chats and commands (Ctrl+K), find in the open chat (Ctrl+F), pinned and renamed chats, delete with undo, export as Markdown.
+- **The message box** names files with `@`, picks skills with `/`, takes dropped and pasted files and pictures, and has model, thinking effort and permissions at hand.
+- **Settings and a first start.** The model connection is tested before it is saved, and a saved key never goes to another server. Settings also cover permissions, voice, skills, helpers, connectors, shortcuts and updates.
+- **Terminal** has readable colours in both themes, find, a right-click menu, and says plainly when it ended or could not start.
+- **Keyboard and screen readers.** Every screen works without a mouse, the focus is always visible and stays where it was, and high contrast and reduced motion are respected.
+- **Chats are saved more safely.** Saving no longer holds up the window, a damaged file is set aside and you are told where, and a failed save is said.
+- **Updates are checked before they run**, against the checksum GitHub publishes for each file.
+- **If the update button does nothing for you in 0.22:** on Windows, 0.22 cannot update itself when your user folder has letters such as `ü` or signs such as `&` in its name. Download the installer below once; from this version on it works.
+- **A folder you have not trusted cannot start programs.** Opening one no longer runs git in it.
+
 ## v0.22.5 (2026-12-29)
 
 ### Desktop

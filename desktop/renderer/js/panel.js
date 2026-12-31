@@ -1,0 +1,639 @@
+// The activity panel: what Meccha did and is doing in the chat on screen.
+// activity.js reads it out of the messages; this file draws it, and while a
+// reply streams changes only the rows that changed.
+import { state, currentChat, prefs, setPref, DEFAULT_PREFS } from './state.js';
+import { on, emit } from './bus.js';
+import { action } from './actions.js';
+import { $, h, append, clear } from './ui/dom.js';
+import { keepFocus, focusHome } from './ui/focus.js';
+import { icon } from './ui/icon.js';
+import { showMenu, menuIsOpen } from './ui/menu.js';
+import { toast } from './ui/toast.js';
+import { renderMarkdown } from './chat/markdown.js';
+import { activityOf, activitySignature, summaryOf, pathInfo, duration, count } from './activity.js';
+import { diffView } from './chat/diff.js';
+
+const MIN = 300;
+const MAX = 640;
+const OUTPUT_MOST = 40000; // characters of a command's output drawn at once
+
+let ui = null;
+let open = false;
+let signature = null;
+let drawnChat = null;
+let timer = null;
+let clock = null;
+const memory = new Map(); // chat id -> { open: Set of row ids, all: Set of sections, scroll }
+const folded = new Set(); // sections closed by the person, in every chat
+
+const shown = () => open && state.view === 'chat';
+const isOverlay = () => ['absolute', 'fixed'].includes(getComputedStyle($('panel')).position);
+const cwd = () => (currentChat() || {}).workspace || state.activeWorkspace || '';
+
+function remembered(chat = currentChat()) {
+  const id = (chat && chat.id) || '';
+  if (!memory.has(id)) memory.set(id, { open: new Set(), all: new Set(), scroll: 0 });
+  return memory.get(id);
+}
+
+// ── What a row can do ────────────────────────────────────────────────────
+
+async function ask(call, fallback) {
+  let res;
+  try {
+    res = await call;
+  } catch (err) {
+    res = { ok: false, error: String((err && err.message) || err) };
+  }
+  if (res === false || (res && res.ok === false)) toast((res && res.error) || fallback, { tone: 'error' });
+}
+
+const openFile = (file) => ask(window.meccha.openFile({ path: file.path }), 'The file could not be opened.');
+const reveal = (file) => ask(window.meccha.showItem(file.path), 'The folder could not be opened.');
+const openPage = (url) => ask(window.meccha.openExternal(url), 'The page could not be opened.');
+const copy = (text, said) => {
+  window.meccha.clipboardWrite(text).catch(() => {});
+  toast(said);
+};
+
+// ── The kinds of rows ────────────────────────────────────────────────────
+// Each: look (changes when the row must be drawn again), main (what the row
+// says), body (what a click shows, or null; opens: whether there is any), menu,
+// and tool: a button of its own.
+
+const STATUS = {
+  running: ['circle-dot', 'Running'],
+  queued: ['clock', 'Waiting its turn'],
+  background: ['circle-dot', 'Runs in the background'],
+  ok: ['check', 'Done'],
+  error: ['x', 'Failed'],
+  denied: ['shield-alert', 'Not allowed'],
+  stopped: ['square', 'Stopped'],
+};
+// What stands in words at the end of a row; its mark then need not say it too.
+const SAID = { queued: 'Waiting', background: 'In background', error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
+const named = (label) => (label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' });
+const mark = (status) => {
+  const [name, label] = STATUS[status] || STATUS.ok;
+  return h('span.act-mark', { class: `is-${status}`, ...named(SAID[status] ? null : label) }, icon(name, 14));
+};
+const isLive = (item) => item.status === 'running' || item.status === 'queued' || item.running === true;
+
+function timeOf(item) {
+  if (item.status === 'running' && item.startedAt) return h('span.act-time.tnum', { dataset: { since: item.startedAt } }, duration(Date.now() - item.startedAt));
+  const said = SAID[item.status];
+  if (said) return h('span.act-time', { class: { denied: 'warn', error: 'bad' }[item.status] || '' }, said);
+  return item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null;
+}
+
+const counts = (add, del) => (add || del ? h('span.act-counts.tnum', { 'aria-label': `${add} added, ${del} removed` }, add ? h('span.add', `+${add}`) : null, del ? h('span.del', `−${del}`) : null) : null);
+
+const KINDS = {
+  file: {
+    look: (f) => [f.version, f.kind, f.running, f.add, f.del].join(),
+    main: (f) => [
+      h('span.act-mark', { class: f.running ? 'is-running' : '', ...named(f.running ? f.changes.length && 'Being changed' : { created: 'New', deleted: null, changed: 'Changed' }[f.kind]) }, icon(f.running ? 'circle-dot' : { created: 'file-plus', deleted: 'trash-2' }[f.kind] || 'file-pen', 14)),
+      h('span.act-title', { class: f.kind === 'deleted' ? 'gone' : '' }, f.name),
+      f.dir ? h('span.act-side', h('bdi', f.dir)) : null,
+      h('span.act-gap'),
+      f.running && !f.changes.length ? h('span.act-time', 'Writing') : f.kind === 'deleted' ? h('span.act-time', 'Deleted') : counts(f.add, f.del),
+    ],
+    tip: (f) => f.path,
+    body: fileBody,
+    tool: (f) => (f.kind === 'deleted' ? null : ['external-link', 'Open', () => openFile(f)]),
+    menu: (f) => [
+      { label: 'Open', icon: 'external-link', disabled: f.kind === 'deleted', run: () => openFile(f) },
+      { label: 'Show in folder', icon: 'folder-open', disabled: f.kind === 'deleted', run: () => reveal(f) },
+      { separator: true },
+      { label: 'Copy path', icon: 'copy', run: () => copy(f.path, 'Path copied') },
+    ],
+  },
+  command: {
+    look: (c) => [c.status, c.exit, c.output.length].join(),
+    main: (c) => [mark(c.status), h('span.act-title', { class: c.described ? '' : 'code' }, c.title), h('span.act-gap'), timeOf(c)],
+    body: commandBody,
+    tool: (c) => ['copy', 'Copy command', () => copy(c.code, 'Command copied')],
+    menu: (c) => [
+      { label: 'Copy command', icon: 'copy', run: () => copy(c.code, 'Command copied') },
+      { label: 'Copy output', icon: 'clipboard', disabled: !c.output, run: () => copy(c.output, 'Output copied') },
+    ],
+  },
+  agent: {
+    look: (a) => [a.status, a.report.length].join(),
+    main: (a) => [mark(a.status), h('span.act-title', a.title), a.type && a.type !== 'general-purpose' ? h('span.act-side', a.type) : null, h('span.act-gap'), timeOf(a)],
+    body: agentBody,
+    menu: (a) => [{ label: 'Copy report', icon: 'copy', disabled: !a.report, run: () => copy(a.report, 'Report copied') }],
+  },
+  page: {
+    look: (p) => [p.status, p.title, p.url].join(),
+    main: (p) => [
+      h('span.act-mark', { class: `is-${p.status === 'ok' ? 'plain' : p.status}` }, icon('globe', 14)),
+      h('span.act-title', p.title || p.url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '')),
+      p.title ? h('span.act-side', p.host) : null,
+      h('span.act-gap'),
+      p.status === 'error' ? h('span.act-time.bad', 'Not reached') : p.status === 'denied' ? h('span.act-time', 'Not allowed') : p.status === 'running' ? h('span.act-time', 'Opening') : null,
+    ],
+    tip: (p) => p.url,
+    press: (p) => openPage(p.url),
+    menu: (p) => [
+      { label: 'Open in browser', icon: 'external-link', run: () => openPage(p.url) },
+      { label: 'Copy address', icon: 'link', run: () => copy(p.url, 'Address copied') },
+    ],
+  },
+  search: {
+    look: (s) => [s.status, s.results.length].join(),
+    main: (s) => [
+      h('span.act-mark', { class: `is-${s.status === 'ok' ? 'plain' : s.status}` }, icon('search', 14)),
+      h('span.act-title', s.query),
+      h('span.act-gap'),
+      h('span.act-time', { class: s.status === 'error' ? 'bad' : '' }, s.status === 'running' ? 'Searching' : s.status === 'error' ? 'Failed' : s.status === 'denied' ? 'Not allowed' : s.results.length ? count(s.results.length, 'result') : s.status === 'ok' ? 'No results' : 'Stopped'),
+    ],
+    opens: (s) => s.results.length > 0,
+    body: (s) => (s.results.length ? h('div.act-results', s.results.map((r) => h('button.act-result', { type: 'button', title: r.url, onclick: () => openPage(r.url) }, h('span.truncate', r.title), h('span.truncate', r.host)))) : null),
+    menu: (s) => [{ label: 'Copy search', icon: 'copy', run: () => copy(s.query, 'Search copied') }],
+  },
+};
+
+function fileBody(file) {
+  const el = h('div.act-body');
+  if (file.image && file.kind !== 'deleted') {
+    const box = h('button.act-picture', { type: 'button', 'aria-label': `Open ${file.name}`, onclick: () => openFile(file) });
+    window.meccha
+      .thumbnail({ path: file.path, size: 640 })
+      .then((res) => (res && res.ok ? box.append(h('img', { src: res.dataUrl, alt: '' })) : box.replaceWith(h('p.act-note', 'No preview of this picture.'))))
+      .catch(() => box.remove());
+    el.append(box);
+  }
+  file.changes.forEach((change, i) => {
+    if (file.changes.length > 1) el.append(h('p.act-label', `Change ${i + 1} of ${file.changes.length}`));
+    for (const part of change.parts) el.append(diffView(part.old, part.new, { path: file.path, line: part.line }));
+    if (change.partial) el.append(h('p.act-note', 'The rest of this change was too long to keep. Open the file to see it.'));
+    else if (!change.parts.length && !file.image) el.append(h('p.act-note', file.kind === 'deleted' && i === file.changes.length - 1 ? 'The file was deleted.' : 'Meccha replaced the file; the lines were not kept.'));
+  });
+  if (!file.changes.length) el.append(h('p.act-note', 'The change appears here when it is made.'));
+  return el;
+}
+
+function commandBody(cmd) {
+  const cut = cmd.output.length > OUTPUT_MOST;
+  const live = cmd.status === 'running';
+  return h(
+    'div.act-body',
+    h('pre.act-code.selectable', cmd.code),
+    cut ? h('p.act-note', 'Only the end of the output is shown. Copy output gives all of it.') : null,
+    cmd.output
+      ? h('pre.act-output.selectable', { tabindex: '0', 'aria-label': 'Output' }, cut ? cmd.output.slice(-OUTPUT_MOST) : cmd.output)
+      : h('p.act-note', live ? 'The output appears here when the command ends.' : cmd.status === 'denied' ? 'It was not run: it needs your permission.' : 'No output.'),
+    cmd.exit ? h('p.act-note.bad', `Ended with exit code ${cmd.exit}`) : null
+  );
+}
+
+function agentBody(agent) {
+  return h(
+    'div.act-body',
+    agent.report ? h('div.act-report', renderMarkdown(agent.report)) : h('p.act-note', isLive(agent) ? 'The report appears here when the helper is done.' : agent.status === 'stopped' ? 'It was stopped before it could report.' : 'Its report went into the reply.'),
+    agent.task ? h('details.act-task', { open: !agent.report }, h('summary', icon('chevron-right', 14), 'What it was asked'), h('p.selectable', agent.task)) : null
+  );
+}
+
+// ── Rows and sections ────────────────────────────────────────────────────
+
+function makeRow(kind, item) {
+  const row = { kind: KINDS[kind], item, look: null, body: null };
+  row.button = h('button.act-main', { type: 'button', onclick: () => press(row) });
+  // Made once: a button that is drawn again drops the keyboard's focus. They
+  // act on row.item, which by the time of a click may be a newer one.
+  if (row.kind.tool) row.tool = toolButton(null, null, () => row.kind.tool(row.item)[2]());
+  row.more = toolButton('ellipsis', 'More', () => showMenu(row.more, row.kind.menu(row.item), { align: 'end' }));
+  row.tools = h('div.act-tools', row.tool, row.more);
+  row.head = h('div.act-row', row.button, row.tools);
+  row.el = h('div.act-item', { dataset: { id: item.id }, oncontextmenu: (ev) => rowMenu(row, ev) }, row.head);
+  return row;
+}
+
+function rowMenu(row, ev) {
+  if (row.body && row.body.contains(ev.target)) return; // selected text keeps the usual menu
+  ev.preventDefault();
+  showMenu({ x: ev.clientX, y: ev.clientY }, row.kind.menu(row.item));
+}
+
+const toolButton = (name, tip, run) => h('button.icon-btn.sm', { type: 'button', 'data-tip': tip, onclick: run }, name ? icon(name, 14) : null);
+
+function updateRow(row, item) {
+  const { kind } = row;
+  row.item = item;
+  const look = kind.look(item);
+  if (look !== row.look) {
+    row.look = look;
+    clear(row.button);
+    append(row.button, kind.main(item));
+    if (kind.tip) row.button.title = kind.tip(item);
+    if (row.tool) drawTool(row, kind.tool(item));
+    if (row.body) keepFocus(row.el, () => drawBody(row), row.button);
+    if (canOpen(row)) row.button.setAttribute('aria-expanded', String(!!row.body));
+    else row.button.removeAttribute('aria-expanded');
+  }
+  const expanded = remembered().open.has(item.id);
+  if (expanded !== !!row.body) toggleBody(row, expanded);
+}
+
+const canOpen = ({ kind, item }) => !!kind.body && (!kind.opens || kind.opens(item));
+
+function drawTool({ tool: button, button: main }, tool) {
+  if (!tool && button === document.activeElement) main.focus({ preventScroll: true });
+  button.classList.toggle('hidden', !tool);
+  if (!tool || button.dataset.tip === tool[1]) return;
+  button.dataset.tip = tool[1];
+  button.replaceChildren(icon(tool[0], 14));
+}
+
+function drawBody(row) {
+  const old = row.body;
+  const next = row.kind.body(row.item);
+  const scroll = old && old.querySelector('.act-output') ? old.querySelector('.act-output').scrollTop : 0;
+  if (old) old.replaceWith(next || '');
+  else if (next) row.el.append(next);
+  row.body = next;
+  if (scroll && next && next.querySelector('.act-output')) next.querySelector('.act-output').scrollTop = scroll;
+}
+
+function toggleBody(row, expanded) {
+  if (expanded && row.kind.body) drawBody(row);
+  else if (row.body) {
+    row.body.remove();
+    row.body = null;
+  }
+  row.el.classList.toggle('open', !!row.body);
+  if (canOpen(row)) row.button.setAttribute('aria-expanded', String(!!row.body));
+}
+
+function press(row) {
+  if (row.kind.press) {
+    row.kind.press(row.item);
+    return;
+  }
+  const { open: opened } = remembered();
+  const expand = !row.body;
+  if (expand) opened.add(row.item.id);
+  else opened.delete(row.item.id);
+  // Closing a long diff from its stuck row must not throw the list about.
+  const top = row.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top - headHeight();
+  toggleBody(row, expand);
+  if (!expand && top < 0) ui.scroll.scrollTop += top;
+}
+
+const headHeight = () => (ui.sections.files.head.offsetHeight || 32);
+
+function makeSection(id, title, limit) {
+  const section = { id, limit, rows: new Map() };
+  section.count = h('span.act-count.tnum');
+  section.side = h('span.act-head-side');
+  section.head = h(
+    'button.act-head',
+    {
+      type: 'button',
+      'aria-expanded': 'true',
+      onclick: () => {
+        if (folded.has(id)) folded.delete(id);
+        else folded.add(id);
+        foldSection(section);
+      },
+    },
+    h('span.act-head-title', title),
+    section.count,
+    icon('chevron-down', 14),
+    h('span.act-gap'),
+    section.side
+  );
+  section.list = h('div.act-list');
+  section.more = h('button.act-more.hidden', { type: 'button', onclick: () => {
+    const { all } = remembered();
+    if (all.has(id)) all.delete(id);
+    else all.add(id);
+    draw(true);
+  } });
+  section.content = h('div', section.list, section.more);
+  section.el = h('section.act-section.hidden', { 'aria-label': title }, section.head, section.content);
+  return section;
+}
+
+function foldSection(section) {
+  const closed = folded.has(section.id);
+  section.content.classList.toggle('hidden', closed);
+  section.head.setAttribute('aria-expanded', String(!closed));
+}
+
+function fill(section, items, kindOf, noun) {
+  section.el.classList.toggle('hidden', !items.length);
+  const all = remembered().all.has(section.id);
+  const visible = all ? items : items.slice(0, section.limit);
+  const keep = new Set(visible.map((i) => i.id));
+  for (const [id, row] of section.rows) {
+    if (keep.has(id)) continue;
+    if (row.el.contains(document.activeElement)) section.head.focus({ preventScroll: true });
+    row.el.remove();
+    section.rows.delete(id);
+  }
+  let at = section.list.firstChild;
+  for (const item of visible) {
+    let row = section.rows.get(item.id);
+    const isNew = !row;
+    if (isNew) {
+      row = makeRow(kindOf(item), item);
+      section.rows.set(item.id, row);
+    }
+    updateRow(row, item);
+    if (row.el === at) at = at.nextSibling;
+    else if (!isNew && section.list.moveBefore) section.list.moveBefore(row.el, at); // keeps focus and scroll inside
+    else section.list.insertBefore(row.el, at);
+  }
+  section.count.textContent = items.length || '';
+  section.more.classList.toggle('hidden', items.length <= section.limit);
+  section.more.textContent = all ? 'Show fewer' : `Show all ${items.length} ${noun}`;
+}
+
+const STEP_ICON = { pending: 'circle', in_progress: 'circle-dot', completed: 'circle-check', stopped: 'circle-x' };
+const STEP_LABEL = { pending: 'To do', in_progress: 'In progress', completed: 'Done', stopped: 'Dropped' };
+
+function drawPlan(plan, working) {
+  const section = ui.sections.plan;
+  section.el.classList.toggle('hidden', !plan);
+  if (!plan) return;
+  const look = JSON.stringify([plan, working]);
+  if (section.look === look) return;
+  section.look = look;
+  section.el.classList.toggle('idle', !working);
+  section.count.textContent = `${plan.done} of ${plan.total}`;
+  section.bar.style.transform = `scaleX(${plan.done / plan.total})`;
+  section.list.replaceChildren(
+    ...plan.steps.map((step) =>
+      h(
+        'div.act-step',
+        { class: `is-${step.status}` },
+        h('span.act-mark', { role: 'img', 'aria-label': STEP_LABEL[step.status] }, icon(STEP_ICON[step.status], 14)),
+        h('span.selectable', step.status === 'in_progress' && working && step.active ? step.active : step.text)
+      )
+    )
+  );
+}
+
+// ── Drawing ──────────────────────────────────────────────────────────────
+
+/** What the eye is on: the open row in view, else the first row in view once the list was scrolled. */
+function anchor() {
+  const top = ui.scroll.getBoundingClientRect().top + headHeight();
+  const bottom = top + ui.scroll.clientHeight;
+  let first = null;
+  for (const el of ui.scroll.querySelectorAll('.act-item')) {
+    const at = el.getBoundingClientRect();
+    if (!at.height || at.bottom <= top) continue;
+    if (at.top >= bottom) break;
+    if (el.classList.contains('open')) return { el, top: at.top };
+    first = first || { el, top: at.top };
+  }
+  return ui.scroll.scrollTop > 0 ? first : null;
+}
+
+function draw(force = false) {
+  clearTimeout(timer);
+  timer = null;
+  if (!shown()) return;
+  const chat = currentChat();
+  const messages = (chat && chat.messages) || [];
+  const other = drawnChat !== chat;
+  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}`;
+  if (!force && !other && now === signature) return;
+  signature = now;
+
+  const hold = other ? null : anchor();
+  if (other) {
+    if (drawnChat) remembered(drawnChat).scroll = ui.scroll.scrollTop;
+    drawnChat = chat;
+    for (const s of Object.values(ui.sections)) {
+      s.rows.clear();
+      s.look = null;
+      s.list.replaceChildren();
+    }
+  }
+  const a = activityOf(messages, { cwd: cwd() });
+  ui.empty.classList.toggle('hidden', !a.empty);
+  ui.summary.textContent = summaryOf(a);
+  const { files, commands, agents, sources } = ui.sections;
+  drawPlan(a.plan, a.working);
+  fill(files, a.files, () => 'file', 'files');
+  clear(files.side);
+  append(files.side, [counts(a.files.reduce((n, f) => n + f.add, 0), a.files.reduce((n, f) => n + f.del, 0))]);
+  fill(commands, a.commands, () => 'command', 'commands');
+  fill(agents, a.agents, () => 'agent', 'helpers');
+  fill(sources, a.sources, (s) => s.kind, 'sources');
+
+  if (other) ui.scroll.scrollTop = remembered().scroll;
+  else if (hold && hold.el.isConnected) ui.scroll.scrollTop += hold.el.getBoundingClientRect().top - hold.top;
+
+  const live = [...a.commands, ...a.agents].some((i) => i.status === 'running');
+  if (live && !clock) clock = setInterval(tick, 1000);
+  if (!live) stopClock();
+}
+
+function tick() {
+  for (const el of ui.scroll.querySelectorAll('.act-time[data-since]')) el.textContent = duration(Date.now() - el.dataset.since);
+}
+
+function stopClock() {
+  clearInterval(clock);
+  clock = null;
+}
+
+// A reply sends up to 200 events a second; the panel follows a few times a second.
+function drawSoon() {
+  if (!timer && shown()) timer = setTimeout(draw, 120);
+}
+
+function showFocus(focus) {
+  if (!focus) return;
+  const path = focus.path ? pathInfo(String(focus.path), cwd()).key : null;
+  const id = path || focus.id;
+  if (!id) return;
+  const chat = currentChat();
+  const a = activityOf((chat && chat.messages) || [], { cwd: cwd() });
+  const where = ['files', 'commands', 'agents', 'sources'].find((s) => a[s].some((i) => i.id === id));
+  if (!where) return;
+  const section = ui.sections[where];
+  const mine = remembered();
+  mine.open.add(id);
+  if (a[where].findIndex((i) => i.id === id) >= section.limit) mine.all.add(where);
+  folded.delete(where);
+  foldSection(section);
+  draw(true);
+  const row = section.rows.get(id);
+  if (!row) return;
+  ui.scroll.scrollTop += row.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top - headHeight() - 4;
+  row.button.focus({ preventScroll: true });
+  row.head.classList.remove('found');
+  void row.head.offsetWidth; // start the animation again
+  row.head.classList.add('found');
+}
+
+// ── Opening, closing, width ──────────────────────────────────────────────
+
+let returnFocus = null;
+let changedAt = 0;
+
+function apply({ open: want, focus } = {}) {
+  changedAt = performance.now();
+  const next = want === undefined ? true : !!want;
+  const panel = $('panel');
+  if (next !== open) {
+    open = next;
+    if (open) returnFocus = document.activeElement;
+    show();
+    if (open && isOverlay() && !focus) ui.close.focus({ preventScroll: true });
+    if (!open && (panel.contains(document.activeElement) || document.activeElement === document.body)) giveFocusBack();
+  }
+  if (open) showFocus(focus);
+  cover();
+}
+
+function giveFocusBack() {
+  const to = returnFocus;
+  returnFocus = null;
+  if (to && to !== document.body) to.focus();
+  if (!to || document.activeElement !== to) focusHome();
+}
+
+/**
+ * Lying over the chat, the panel closes it to the keyboard too. The focus goes
+ * in without scrolling: the panel is still sliding in from outside the window.
+ */
+function cover() {
+  const chat = $('chat-view');
+  const over = shown() && isOverlay();
+  $('panel').classList.toggle('overlay', over);
+  if (chat.inert === over) return;
+  chat.inert = over;
+  const at = document.activeElement;
+  if (!over || !(chat.contains(at) || $('terminal-view').contains(at) || at === document.body)) return;
+  if (chat.contains(at)) returnFocus = at;
+  ui.close.focus({ preventScroll: true });
+}
+
+function show() {
+  const panel = $('panel');
+  const visible = shown();
+  if (visible === !panel.classList.contains('hidden')) return;
+  if (!visible) {
+    remembered(drawnChat).scroll = ui.scroll.scrollTop;
+    panel.classList.add('hidden');
+    stopClock();
+    cover();
+    return;
+  }
+  panel.classList.remove('hidden');
+  // The room is made at once and only the panel moves: the conversation
+  // finds its new width one time, not on every frame.
+  cover();
+  // Hidden, the list forgot its place; draw() is about to note it for the chat it showed.
+  if (drawnChat && drawnChat !== currentChat()) ui.scroll.scrollTop = remembered(drawnChat).scroll;
+  const place = remembered().scroll;
+  draw(true);
+  ui.scroll.scrollTop = place;
+}
+
+const clampWidth = (w) => Math.round(Math.min(MAX, Math.max(MIN, Number(w) || DEFAULT_PREFS.panelWidth)));
+
+function setWidth(width) {
+  document.documentElement.style.setProperty('--panel', `min(${width}px, calc(100vw - 56px))`);
+  ui.handle.setAttribute('aria-valuenow', String(width));
+}
+
+function installHandle() {
+  const { handle } = ui;
+  let from = null;
+  let width = 0;
+  handle.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    from = { x: ev.clientX, width: $('panel').offsetWidth };
+    width = clampWidth(from.width);
+    handle.setPointerCapture(ev.pointerId);
+    handle.classList.add('dragging');
+    ev.preventDefault();
+  });
+  handle.addEventListener('pointermove', (ev) => {
+    if (!from) return;
+    width = clampWidth(from.width + from.x - ev.clientX);
+    setWidth(width);
+  });
+  const end = () => {
+    if (!from) return;
+    from = null;
+    handle.classList.remove('dragging');
+    setPref('panelWidth', width);
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+  handle.addEventListener('dblclick', () => setPref('panelWidth', DEFAULT_PREFS.panelWidth));
+  handle.addEventListener('keydown', (ev) => {
+    const step = { ArrowLeft: 16, ArrowRight: -16 }[ev.key];
+    if (!step) return;
+    ev.preventDefault();
+    setPref('panelWidth', clampWidth(clampWidth(prefs().panelWidth) + step));
+  });
+}
+
+export function installPanel() {
+  const sections = {
+    plan: makeSection('plan', 'Plan', Infinity),
+    files: makeSection('files', 'Files', 40),
+    commands: makeSection('commands', 'Commands', 10),
+    agents: makeSection('agents', 'Helpers', 10),
+    sources: makeSection('sources', 'Sources', 12),
+  };
+  sections.plan.bar = h('span');
+  sections.plan.list.before(h('div.act-progress', { 'aria-hidden': 'true' }, sections.plan.bar));
+  const close = () => emit('panel', { open: false });
+  ui = {
+    sections,
+    summary: h('span.panel-summary.truncate'),
+    close: h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close', 'data-keys': 'mod+j', onclick: close }, icon('x')),
+    handle: h('div.panel-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Width of the activity panel', 'aria-valuemin': MIN, 'aria-valuemax': MAX }),
+    empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
+  };
+  ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.summary, ui.close), ui.scroll));
+  setWidth(clampWidth(prefs().panelWidth));
+  installHandle();
+
+  action({ id: 'panel.toggle', title: 'Show or hide activity', group: 'View', icon: 'panel-right', keys: 'mod+j', when: () => state.view === 'chat', run: () => emit('panel', { open: !open }) });
+
+  // Links and copy buttons inside a helper's report.
+  ui.scroll.addEventListener('click', (ev) => {
+    const link = ev.target.closest('.act-report [data-link], .act-report .code-copy');
+    if (!link) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (link.dataset.link) openPage(link.dataset.link);
+    else copy(decodeURIComponent(link.dataset.code || ''), 'Code copied');
+  });
+  // Beside the chat Esc closes the panel from inside it; over the chat, from
+  // the top bar and from nowhere too, but not from what lies above the panel.
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    const over = isOverlay() && !('sidebarOver' in document.documentElement.dataset);
+    if (!over && !$('panel').contains(ev.target)) return;
+    ev.preventDefault();
+    close();
+  });
+  // Lying over the chat, it goes away when the chat is clicked, unless that click just asked for it.
+  $('content').addEventListener('click', (ev) => {
+    if (!shown() || !isOverlay() || $('panel').contains(ev.target) || performance.now() - changedAt < 80) return;
+    close();
+  });
+  window.addEventListener('resize', cover);
+
+  on('panel', apply);
+  on('view', show);
+  on('chat', () => draw());
+  on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
+  on('finished', ({ chatId }) => chatId === (currentChat() || {}).id && draw());
+  on('prefs', ({ key, value }) => key === 'panelWidth' && setWidth(clampWidth(value)));
+}

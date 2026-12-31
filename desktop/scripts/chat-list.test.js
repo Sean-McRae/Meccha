@@ -1,0 +1,107 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const load = () => import('../renderer/js/chat-list.js');
+const at = (...parts) => new Date(...parts).getTime();
+const NOW = at(2026, 2, 18, 14, 30); // a Wednesday
+
+test('in the sidebar a time is as short as it can be', async () => {
+  const { briefTime } = await load();
+  assert.equal(briefTime(at(2026, 2, 18, 9, 0), NOW), '5 h');
+  assert.equal(briefTime(at(2026, 2, 17, 6, 0), at(2026, 2, 18, 14, 30)), '1 d');
+  assert.equal(briefTime(at(2026, 2, 12, 8, 0), NOW), '6 d');
+  assert.equal(briefTime(at(2026, 1, 2, 8, 0), NOW), '2 Feb');
+  assert.equal(briefTime(0, NOW), '');
+});
+
+test('times are relative while recent and dates when old', async () => {
+  const { shortTime } = await load();
+  const say = (when) => shortTime(when, NOW);
+  assert.equal(say(NOW - 20e3), 'now');
+  assert.equal(say(NOW + 5e3), 'now'); // a clock that was set back
+  assert.equal(say(NOW - 3 * 60e3), '3 min');
+  assert.equal(say(NOW - 59.9 * 60e3), '59 min');
+  assert.equal(say(at(2026, 2, 18, 9, 0)), '5 h');
+  assert.equal(say(at(2026, 2, 18, 0, 5)), '14 h');
+  assert.equal(say(at(2026, 2, 17, 23, 50)), 'Yesterday');
+  assert.equal(say(at(2026, 2, 16, 23, 50)), 'Mon');
+  assert.equal(say(at(2026, 2, 12, 8, 0)), 'Thu');
+  assert.equal(say(at(2026, 2, 11, 8, 0)), '11 Mar'); // not "Wed": that is today
+  assert.equal(say(at(2025, 11, 9)), '9 Dec');
+  assert.equal(say(at(2024, 5, 9)), 'Jun 2024');
+  assert.equal(say(0), '');
+  assert.equal(say(NaN), '');
+});
+
+test('just after midnight, two hours ago is not yesterday', async () => {
+  const { shortTime } = await load();
+  assert.equal(shortTime(at(2026, 2, 17, 23, 10), at(2026, 2, 18, 1, 20)), '2 h');
+});
+
+test('days are counted by the calendar when the clocks change', async () => {
+  const { shortTime } = await load();
+  // Whatever zone this runs in, every day of the year has a yesterday.
+  for (let d = 1; d <= 365; d += 1) assert.equal(shortTime(at(2026, 0, d - 1, 1, 0), at(2026, 0, d, 23, 0)), 'Yesterday');
+});
+
+const chat = (id, updatedAt, fields = {}) => ({ id, title: id, workspace: '/a', updatedAt, messages: [], ...fields });
+const session = (id, time, title = id) => ({ id, title, updated_at: new Date(time).toISOString() });
+
+test('chats and terminal sessions are one list in time order', async () => {
+  const { mergeEntries } = await load();
+  const list = mergeEntries([chat('old', NOW - 9e6), chat('new', NOW)], [session('s1', NOW - 5e6), session('gone', NOW)], '/a', ['gone']);
+  assert.deepEqual(list.map((e) => e.key), ['new', 'session:s1', 'old']);
+  assert.equal(list[1].kind, 'session');
+  assert.equal(list[1].path, '/a');
+});
+
+test('a session without a title or a time still has a row', async () => {
+  const { mergeEntries } = await load();
+  const [entry] = mergeEntries([], [{ id: 'x', title: '  ' }], '/a');
+  assert.equal(entry.title, 'Chat from the terminal');
+  assert.equal(entry.at, 0);
+});
+
+test('five rows, then more, and the open chat is always there', async () => {
+  const { cutEntries, nextLimit, PAGE } = await load();
+  const entries = Array.from({ length: 12 }, (_, i) => ({ key: `c${i}` }));
+  assert.deepEqual([PAGE, nextLimit(5), nextLimit(10)], [5, 10, 20]);
+  assert.equal(cutEntries(entries, 5).more, 7);
+  const cut = cutEntries(entries, 5, 'c9');
+  assert.deepEqual(cut.shown.map((e) => e.key), ['c0', 'c1', 'c2', 'c3', 'c4', 'c9']);
+  assert.equal(cut.more, 6);
+  assert.equal(cutEntries(entries, 5, 'c2').shown.length, 5);
+  assert.equal(cutEntries(entries, 20).more, 0);
+});
+
+test('the model: pinned apart, closed folders keep their count, removed folders are left out', async () => {
+  const { listModel, chatOrder } = await load();
+  const chats = Object.fromEntries(
+    [chat('a1', 3), chat('a2', 5), chat('p1', 1, { pinned: true, pinnedAt: 10 }), chat('p2', 9, { pinned: true, pinnedAt: 4 }), chat('b1', 8, { workspace: '/b' }), chat('x', 9, { workspace: '/gone', pinned: true })].map((c) => [c.id, c])
+  );
+  const model = listModel({ workspaces: [{ path: '/a' }, { path: '/b', collapsed: true }], chats, sessionsIn: () => [] });
+  assert.deepEqual(model.pinned.map((e) => e.id), ['p1', 'p2']);
+  assert.deepEqual(model.folders[0].entries.map((e) => e.id), ['a2', 'a1']);
+  assert.equal(model.folders[1].open, false);
+  assert.equal(model.folders[1].entries.length, 1);
+  assert.deepEqual(chatOrder(model), ['p1', 'p2', 'a2', 'a1']);
+});
+
+test('next and previous go round', async () => {
+  const { neighbour } = await load();
+  assert.equal(neighbour(['a', 'b', 'c'], 'c', 1), 'a');
+  assert.equal(neighbour(['a', 'b', 'c'], 'a', -1), 'c');
+  assert.equal(neighbour(['a', 'b', 'c'], null, 1), 'a');
+  assert.equal(neighbour(['a', 'b', 'c'], null, -1), 'c');
+  assert.equal(neighbour([], null, 1), null);
+});
+
+test('a dragged folder lands where the line was', async () => {
+  const { moveItem } = await load();
+  assert.deepEqual(moveItem(['a', 'b', 'c'], 0, 3), ['b', 'c', 'a']);
+  assert.deepEqual(moveItem(['a', 'b', 'c'], 2, 0), ['c', 'a', 'b']);
+  assert.deepEqual(moveItem(['a', 'b', 'c'], 0, 2), ['b', 'a', 'c']);
+  assert.deepEqual(moveItem(['a', 'b', 'c'], 1, 1), ['a', 'b', 'c']);
+});

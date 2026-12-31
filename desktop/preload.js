@@ -1,10 +1,13 @@
 'use strict';
 
 // The only bridge between the window and the main process. The window has no
-// Node access; every call goes through these named channels.
+// Node access; every call goes through these named channels. What each call
+// takes and returns is written down in ARCHITECTURE.md; scripts/mock-preload.js
+// answers the same calls without a CLI, for screenshots and interface work.
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+const call = (channel) => (payload) => ipcRenderer.invoke(channel, payload);
 const on = (channel) => (callback) => {
   const listener = (_event, payload) => callback(payload);
   ipcRenderer.on(channel, listener);
@@ -12,44 +15,85 @@ const on = (channel) => (callback) => {
 };
 
 contextBridge.exposeInMainWorld('meccha', {
-  info: () => ipcRenderer.invoke('app:info'),
-  pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
-  confirm: (opts) => ipcRenderer.invoke('dialog:confirm', opts),
-  openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
-  clipboardWrite: (text) => ipcRenderer.invoke('app:clipboardWrite', text),
-  clipboardRead: () => ipcRenderer.invoke('app:clipboardRead'),
-  setTitle: (title) => ipcRenderer.invoke('app:setTitle', title),
-  showItem: (target) => ipcRenderer.invoke('app:showItem', target),
+  // Known before the first paint: { platform, prefs }
+  initial: ipcRenderer.sendSync('app:initial'),
 
-  storeLoad: () => ipcRenderer.invoke('store:load'),
-  storeSave: (state) => ipcRenderer.invoke('store:save', state),
+  // App and window
+  info: call('app:info'),
+  setTitle: call('app:setTitle'),
+  windowTheme: call('window:theme'),
+  onWindowState: on('window:state'),
+  onMenu: on('menu:action'),
+  openExternal: call('app:openExternal'),
+  clipboardWrite: call('app:clipboardWrite'),
+  clipboardRead: call('app:clipboardRead'),
+  notify: call('app:notify'),
+  onNotifyClick: on('app:notifyClick'),
+  setBusy: call('app:setBusy'),
+  onWake: on('app:wake'),
+  onStoreState: on('store:state'),
+  onAccessibility: on('app:accessibility'),
 
+  // Files and folders
+  pickFolder: call('dialog:pickFolder'),
+  pickFiles: call('dialog:pickFiles'),
+  pathForFile: (file) => webUtils.getPathForFile(file),
+  saveImage: call('files:saveImage'),
+  saveText: call('files:saveText'),
+  searchFiles: call('files:search'),
+  thumbnail: call('files:thumbnail'),
+  openFile: call('files:open'),
+  showItem: call('app:showItem'),
+  gitInfo: call('git:info'),
+
+  // Saved state
+  storeLoad: call('store:load'),
+  storeAside: call('store:aside'),
+  storeSave: call('store:save'),
+  storeSaveNow: (state) => ipcRenderer.sendSync('store:saveNow', state),
+
+  // Meccha's own configuration
+  providerGet: call('provider:get'),
+  providerSet: call('provider:set'),
+  providerTest: call('provider:test'),
+  modelsList: call('models:list'),
+  skillsList: (cwd) => ipcRenderer.invoke('skills:list', { cwd }),
+  agentsList: (cwd) => ipcRenderer.invoke('agents:list', { cwd }),
+  connectorsList: (cwd) => ipcRenderer.invoke('connectors:list', { cwd }),
+  openConfig: call('config:open'),
+
+  // Sessions and trust
   sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
   folderTrust: (cwd) => ipcRenderer.invoke('folder:trust', { cwd }),
 
-  termCreate: (opts) => ipcRenderer.invoke('term:create', opts),
+  // Terminal
+  termCreate: call('term:create'),
   termWrite: (id, data) => ipcRenderer.invoke('term:write', { id, data }),
   termResize: (id, cols, rows) => ipcRenderer.invoke('term:resize', { id, cols, rows }),
   termKill: (id) => ipcRenderer.invoke('term:kill', { id }),
   onTermData: on('term:data'),
   onTermExit: on('term:exit'),
 
-  chatSend: (opts) => ipcRenderer.invoke('chat:send', opts),
-  chatAbort: (id) => ipcRenderer.invoke('chat:abort', id),
+  // Chat
+  chatSend: call('chat:send'),
+  chatAbort: (id) => ipcRenderer.invoke('chat:abort', { id }),
   onChatEvent: on('chat:event'),
   onChatStderr: on('chat:stderr'),
   onChatDone: on('chat:done'),
 
-  updateCheck: () => ipcRenderer.invoke('update:check'),
+  // Updates
+  updateCheck: call('update:check'),
   updateDownload: (assetName) => ipcRenderer.invoke('update:download', { assetName }),
-  updateInstall: () => ipcRenderer.invoke('update:install'),
+  updateInstall: call('update:install'),
   onUpdateProgress: on('update:progress'),
   onCliUpdated: on('cli:updated'),
 
-  voiceStatus: () => ipcRenderer.invoke('voice:status'),
-  voiceDownload: () => ipcRenderer.invoke('voice:download'),
-  voiceStart: (opts) => ipcRenderer.invoke('voice:start', opts),
+  // Voice
+  voiceStatus: call('voice:status'),
+  voiceDownload: call('voice:download'),
+  voiceDownloadCancel: call('voice:downloadCancel'),
+  voiceStart: call('voice:start'),
   voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
   voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),
   voiceSetMicrophone: (id) => ipcRenderer.invoke('voice:setMicrophone', { id }),

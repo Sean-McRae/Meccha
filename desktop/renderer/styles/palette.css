@@ -1,0 +1,256 @@
+/* Search and commands, and the sheet of shortcuts. */
+
+dialog.palette {
+  width: min(620px, calc(100vw - 48px));
+  max-height: min(520px, calc(100vh - 96px));
+  margin-top: max(56px, 13vh);
+  border-radius: var(--r-lg);
+}
+
+.palette > .dialog-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  color: var(--text);
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.palette-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 50px;
+  flex: none;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.palette-head > svg {
+  color: var(--text-3);
+}
+
+.palette-field {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-title);
+}
+
+.palette-field:focus-visible {
+  outline: none;
+}
+
+.palette-field::placeholder {
+  color: var(--text-3);
+}
+
+.palette-scope {
+  height: 24px;
+  border: none;
+  font-size: var(--fs-small);
+}
+
+.palette-scope:hover {
+  color: var(--text);
+}
+
+.palette-list {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 6px 6px;
+  overflow-y: auto;
+  scroll-padding: 30px 0 6px;
+}
+
+.palette-section .menu-label {
+  padding: 8px 10px 4px;
+  font-size: var(--fs-small);
+}
+
+.palette-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+}
+
+.palette-row.two {
+  height: 50px;
+}
+
+.palette-row.active {
+  background: var(--selected);
+}
+
+.palette-row.active :is(.palette-end, .palette-path, .palette-snippet) {
+  color: var(--text-2);
+}
+
+.palette-row:active {
+  background: var(--press);
+}
+
+.palette-glyph {
+  color: var(--text-3);
+}
+
+.palette-row.active .palette-glyph {
+  color: var(--text-2);
+}
+
+.palette-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.palette-title,
+.palette-snippet {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-title {
+  font-size: var(--fs-ui);
+}
+
+.palette-snippet {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.palette-path {
+  margin-left: 8px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.palette mark {
+  margin: 0 -1px;
+  padding: 1px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.palette-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  max-width: 40%;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.palette-time {
+  min-width: 56px;
+  text-align: right;
+}
+
+.palette-none {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 44px 32px 52px;
+  text-align: center;
+}
+
+.palette-none > svg {
+  margin-bottom: 8px;
+  color: var(--text-3);
+}
+
+.palette-none p {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.palette-none strong {
+  font-weight: 500;
+}
+
+.palette-none-more {
+  max-width: 380px !important;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.palette-foot {
+  display: flex;
+  gap: 18px;
+  flex: none;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.palette-foot > span {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.palette-foot > span > .keys:last-of-type {
+  margin-right: 3px;
+}
+
+/* ── Shortcuts ────────────────────────────────────────────────────────── */
+
+dialog.shortcuts {
+  width: min(720px, calc(100vw - 48px));
+}
+
+.shortcut-groups {
+  columns: 2;
+  column-gap: 40px;
+  padding-top: 8px;
+  color: var(--text);
+}
+
+.shortcut-groups section {
+  break-inside: avoid;
+  padding-bottom: 18px;
+}
+
+.shortcut-groups h3 {
+  padding-bottom: 4px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.shortcut-groups dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 30px;
+  font-size: var(--fs-ui);
+}
+
+.shortcut-groups dl > div + div {
+  border-top: 1px solid var(--line);
+}
+
+.shortcut-groups dd {
+  display: flex;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .shortcut-groups {
+    columns: 1;
+  }
+}

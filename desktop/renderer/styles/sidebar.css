@@ -1,0 +1,451 @@
+/* The sidebar. Everything sits on two lines: marks are centred 24px from the
+   edge, words begin at 40px. */
+
+.side-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--topbar);
+  flex: none;
+  padding: 0 8px 0 14px;
+}
+
+:root[data-platform='darwin']:not([data-fullscreen]) .side-top {
+  padding-left: 86px;
+}
+
+.side-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.side-head {
+  flex: none;
+  padding: 2px 8px 8px;
+}
+
+.side-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 4px 0 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.side-row:hover,
+.side-row.menu-open {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.side-row:active:not(:has(button:active, input)) {
+  background: var(--press);
+}
+
+.side-row.selected {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.side-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.side-mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--text-3);
+}
+
+.side-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-time {
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  white-space: nowrap;
+}
+
+/* ── New chat, Search, Settings ───────────────────────────────────────── */
+
+.top-row {
+  height: 32px;
+  color: var(--text);
+}
+
+.top-row .side-mark {
+  color: var(--text-2);
+}
+
+.side-keys {
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.top-row:hover .side-keys,
+.top-row:focus-visible .side-keys {
+  opacity: 1;
+}
+
+/* ── The list ─────────────────────────────────────────────────────────── */
+
+.side-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 0 0 12px 8px;
+  border-top: 1px solid transparent;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  transition: border-color var(--t-base) var(--ease);
+}
+
+.scrolled > .side-list {
+  border-top-color: var(--line);
+}
+
+/* As wide as the space it stands in, so both edges stay 8px. */
+.side-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.side-list::-webkit-scrollbar-thumb {
+  border-width: 2px;
+}
+
+.side-section:not(.hidden) + .side-section {
+  margin-top: 10px;
+}
+
+.side-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.side-label .icon-btn {
+  color: var(--text-3);
+}
+
+.side-label .icon-btn:hover {
+  color: var(--text);
+}
+
+.side-folder + .side-folder {
+  margin-top: 4px;
+}
+
+.side-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: none;
+}
+
+.side-end > .side-time,
+.side-inside {
+  padding-right: 4px;
+}
+
+/* The buttons take the place of the time while the row is pointed at. */
+.side-act {
+  display: none;
+}
+
+.side-row:hover .side-act,
+.side-row:focus-visible .side-act,
+.side-row.menu-open .side-act {
+  display: inline-grid;
+}
+
+.side-row:hover .side-end > .side-time,
+.side-row:focus-visible .side-end > .side-time,
+.side-row.menu-open .side-end > .side-time {
+  display: none;
+}
+
+.dragging .side-row:hover .side-act {
+  display: none;
+}
+
+.chat-row.unread {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.chat-row.unread .side-time {
+  font-weight: 400;
+}
+
+.side-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+[data-mark='failed'] > svg {
+  color: var(--danger);
+}
+
+/* Slow enough to be at the edge of sight. The chat on screen shows its own
+   work, so its row stands still. */
+[data-mark='running'] > svg {
+  color: var(--text-2);
+  animation: spin 5s linear infinite;
+}
+
+[data-mark='here'] > svg {
+  color: var(--text-2);
+}
+
+.chat-row.opening .side-mark > svg {
+  animation: soft-pulse 1.4s var(--ease) infinite;
+}
+
+/* ── Folders ──────────────────────────────────────────────────────────── */
+
+.folder-row {
+  font-weight: 500;
+}
+
+.folder-row.current {
+  color: var(--text);
+}
+
+.folder-row .side-inside:empty {
+  display: none;
+}
+
+.folder-mark > svg {
+  grid-area: 1 / 1;
+}
+
+.folder-mark > svg:last-child {
+  opacity: 0;
+  transition: transform var(--t-base) var(--ease);
+}
+
+.folder-row:hover .folder-mark > svg:first-child,
+.folder-row:focus-visible .folder-mark > svg:first-child {
+  opacity: 0;
+}
+
+.folder-row:hover .folder-mark > svg:last-child,
+.folder-row:focus-visible .folder-mark > svg:last-child {
+  opacity: 1;
+}
+
+.folder-row[aria-expanded='true'] .folder-mark > svg:last-child {
+  transform: rotate(90deg);
+}
+
+.side-folder.closed > .side-group {
+  display: none;
+}
+
+.side-folder > .side-group {
+  animation: fade-in var(--t-base) var(--ease);
+}
+
+.side-empty {
+  height: 28px;
+  padding-left: 32px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 28px;
+}
+
+.more-row {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.side-folders-box {
+  position: relative;
+}
+
+.side-folder.dragged {
+  opacity: 0.45;
+}
+
+.side-drop-host {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.side-drop {
+  position: absolute;
+  inset: 0 4px auto;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--text-2);
+}
+
+/* ── A name being edited ──────────────────────────────────────────────── */
+
+.rename-field {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  margin: 0 0 0 -6px;
+  padding: 0 5px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-xs);
+  background: var(--raised);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 400;
+}
+
+.rename-field:focus-visible {
+  outline: none;
+}
+
+.renaming .side-end {
+  display: none;
+}
+
+/* ── Bottom ───────────────────────────────────────────────────────────── */
+
+.side-foot {
+  flex: none;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--line);
+}
+
+.status-row {
+  height: 32px;
+  padding-right: 8px;
+  color: var(--text);
+}
+
+.status-row[aria-disabled]:is(:hover, :active) {
+  background: transparent;
+}
+
+.status-row.warn .side-mark {
+  color: var(--warn);
+}
+
+.side-status {
+  position: relative;
+}
+
+.status-bar {
+  position: absolute;
+  inset: auto 8px 1px 32px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--press);
+  overflow: hidden;
+}
+
+.status-bar > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text-2);
+  transform-origin: 0 0;
+  transition: transform var(--t-base) linear;
+}
+
+/* ── The edge that sets the width ─────────────────────────────────────── */
+
+.side-edge {
+  position: absolute;
+  inset: 0 -5px 0 auto;
+  z-index: 1;
+  width: 9px;
+  cursor: col-resize;
+  -webkit-app-region: no-drag;
+}
+
+.side-edge::after {
+  content: '';
+  position: absolute;
+  inset: 0 4px 0 auto;
+  width: 1px;
+  background: transparent;
+  transition: background var(--t-base) var(--ease);
+}
+
+.side-edge:hover::after {
+  background: var(--line-strong);
+  transition-delay: 120ms;
+}
+
+.side-edge.active::after,
+.side-edge:focus-visible::after {
+  width: 2px;
+  background: var(--text-3);
+}
+
+.side-edge:focus-visible {
+  outline: none;
+}
+
+@media (max-width: 899px) {
+  .side-edge {
+    display: none;
+  }
+}
+
+/* ── Details, and what is missing ─────────────────────────────────────── */
+
+.details {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 9px 20px;
+  padding: 8px 0 4px;
+  font-size: var(--fs-ui);
+}
+
+.details dt {
+  color: var(--text-3);
+}
+
+.details dd {
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.details .details-note {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.missing-path {
+  margin-top: 10px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}

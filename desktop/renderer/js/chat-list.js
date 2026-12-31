@@ -1,0 +1,115 @@
+// What the sidebar and the palette show about chats, worked out without the
+// page: times as people say them, which rows a folder has, in what order.
+
+const MINUTE = 60e3;
+const HOUR = 60 * MINUTE;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+const midnight = (at) => new Date(at.getFullYear(), at.getMonth(), at.getDate());
+
+/** "now", "5 min", "3 h", "Yesterday", "Mon", "12 Mar", "Mar 2024" */
+export function shortTime(at, now = Date.now()) {
+  const when = new Date(at);
+  if (!at || Number.isNaN(when.getTime())) return '';
+  const ago = now - when.getTime();
+  if (ago < MINUTE) return 'now';
+  if (ago < HOUR) return `${Math.floor(ago / MINUTE)} min`;
+  const today = new Date(now);
+  // Rounded: a day is 23 or 25 hours long when the clocks change.
+  const days = Math.round((midnight(today) - midnight(when)) / (24 * HOUR));
+  // Late at night "2 h" says more than "Yesterday".
+  if (days === 0 || ago < 6 * HOUR) return `${Math.floor(ago / HOUR)} h`;
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return DAYS[when.getDay()].slice(0, 3);
+  if (when.getFullYear() === today.getFullYear() || days < 180) return `${when.getDate()} ${MONTHS[when.getMonth()]}`;
+  return `${MONTHS[when.getMonth()]} ${when.getFullYear()}`;
+}
+
+/** The same for the sidebar, where every letter costs the title one: "1 d". */
+export function briefTime(at, now = Date.now()) {
+  const text = shortTime(at, now);
+  if (text === 'Yesterday') return '1 d';
+  if (!DAYS.some((d) => d.startsWith(text)) || !text) return text;
+  return `${Math.round((midnight(new Date(now)) - midnight(new Date(at))) / (24 * HOUR))} d`;
+}
+
+/** "Tuesday 3 March 2026, 14:05" for details, the clock as this computer shows it. */
+export function fullTime(at) {
+  const when = new Date(at);
+  if (!at || Number.isNaN(when.getTime())) return '';
+  const month = when.toLocaleDateString('en-GB', { month: 'long' });
+  return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+export const PAGE = 5;
+
+/** How many rows a folder shows after "Show more": 5, 10, 20, 40… */
+export const nextLimit = (limit) => (limit < PAGE ? PAGE : limit * 2);
+
+export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Chat from the terminal';
+
+export const chatEntry = (chat) => ({ kind: 'chat', key: chat.id, id: chat.id, title: chat.title || 'New chat', at: chat.updatedAt || 0, path: chat.workspace, chat });
+
+export const sessionEntry = (session, path) => ({ kind: 'session', key: `session:${session.id}`, id: session.id, title: sessionTitle(session), at: Date.parse(session.updated_at || '') || 0, path, session });
+
+const newestFirst = (a, b) => b.at - a.at || (a.key < b.key ? -1 : 1);
+
+/** Chats and terminal sessions of one folder as one list, newest first. */
+export function mergeEntries(chats, sessions, path, hidden = []) {
+  const gone = new Set(hidden);
+  return [...chats.map(chatEntry), ...sessions.filter((s) => s && !gone.has(s.id)).map((s) => sessionEntry(s, path))].sort(newestFirst);
+}
+
+/**
+ * The first `limit` entries. The one on screen is always among them, in its
+ * place in time, however old it is. `more` is how many are left out.
+ */
+export function cutEntries(entries, limit, keepKey = null) {
+  const shown = entries.slice(0, limit);
+  const kept = keepKey && entries.slice(limit).find((e) => e.key === keepKey);
+  if (kept) shown.push(kept);
+  return { shown, more: entries.length - shown.length };
+}
+
+/**
+ * Everything the list shows: { pinned: [entry], folders: [{ ws, entries,
+ * shown, more, open }] }. Pinned chats are only under "Pinned"; chats of a
+ * folder that was taken off the list are not shown.
+ */
+export function listModel({ workspaces, chats, sessionsIn, hidden = [], limits = new Map(), currentId = null }) {
+  const byFolder = new Map(workspaces.map((ws) => [ws.path, []]));
+  const pinned = [];
+  for (const chat of Object.values(chats)) {
+    const folder = byFolder.get(chat.workspace);
+    if (!folder) continue;
+    if (chat.pinned) pinned.push(chatEntry(chat));
+    else folder.push(chat);
+  }
+  pinned.sort((a, b) => (b.chat.pinnedAt || 0) - (a.chat.pinnedAt || 0) || newestFirst(a, b));
+  const folders = workspaces.map((ws) => {
+    const entries = mergeEntries(byFolder.get(ws.path), sessionsIn(ws.path), ws.path, hidden);
+    return { ws, entries, open: !ws.collapsed, ...cutEntries(entries, limits.get(ws.path) || PAGE, currentId) };
+  });
+  return { pinned, folders };
+}
+
+/** The chats in the order they are on screen, for "next chat". */
+export function chatOrder(model) {
+  return [...model.pinned, ...model.folders.flatMap((f) => (f.open ? f.shown : []))].filter((e) => e.kind === 'chat').map((e) => e.id);
+}
+
+export function neighbour(order, id, by) {
+  if (!order.length) return null;
+  const at = order.indexOf(id);
+  if (at < 0) return order[by > 0 ? 0 : order.length - 1];
+  return order[(at + by + order.length) % order.length];
+}
+
+/** Move one item of a list to stand before the item now at `to`. */
+export function moveItem(list, from, to) {
+  const next = [...list];
+  const [item] = next.splice(from, 1);
+  next.splice(to > from ? to - 1 : to, 0, item);
+  return next;
+}

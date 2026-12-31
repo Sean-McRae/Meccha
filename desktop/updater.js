@@ -12,6 +12,7 @@ const https = require('node:https');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { URL } = require('node:url');
 
 const REPO = 'Sean-McRae/Meccha';
@@ -44,8 +45,17 @@ function archAliases(arch) {
 }
 
 /**
+ * The names our releases use. They become file names, and one stands in a
+ * script: nothing with a meaning there (& % ^ " \\ / ..) gets through.
+ */
+const isAssetName = (name) => /^meccha-\d+\.\d+\.\d+[0-9a-z._+-]*\.(exe|zip|dmg|tar\.gz|AppImage)$/i.test(name) && !name.includes('..');
+
+/** What GitHub says the file must hash to, or ''. */
+const sha256Of = (asset) => (/^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || '')) || [])[1]?.toLowerCase() || '';
+
+/**
  * Choose the asset that fits this machine, most preferred first.
- * Returns { name, url, size, kind } or null.
+ * Returns { name, url, size, sha256, kind } or null.
  */
 function pickAsset(assets, { platform, arch, preferAppImage }) {
   if (!Array.isArray(assets)) return null;
@@ -75,13 +85,13 @@ function pickAsset(assets, { platform, arch, preferAppImage }) {
 
   for (const pattern of candidates) {
     const re = new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^-]+')}$`);
-    // The version can contain dots and digits only; match any single token.
-    const hit = known.find((a) => re.test(a.name));
+    const hit = known.find((a) => re.test(a.name) && isAssetName(a.name));
     if (hit) {
       return {
         name: hit.name,
         url: hit.browser_download_url || hit.url,
         size: hit.size || 0,
+        sha256: sha256Of(hit),
         kind: hit.name.endsWith('.AppImage')
           ? 'appimage'
           : hit.name.endsWith('.tar.gz')
@@ -115,14 +125,18 @@ function isWindowsInstaller(file) {
 }
 
 /** The cmd.exe script that runs the installer silently, then starts the new version. */
-function windowsInstallerScript(file) {
+function windowsInstallerScript(name) {
+  if (!isAssetName(name)) throw new Error('The update has a file name that Meccha does not know.');
+  // Only the plain name stands here: cmd.exe reads a script in the system's
+  // old code page and takes %, & and ^ apart, and the folder has the person's
+  // name in it. %~dp0 is the folder of the script, whatever it is called.
   // --updated tells the installer to wait for the old app to exit and to keep
   // shortcuts. --force-run makes the silent one-click installer start the app
   // again when it is done. Without it the app stays closed until opened by hand.
   return [
     '@echo off',
     'ping -n 2 127.0.0.1 >nul',
-    `start "" /wait "${String(file)}" /S --updated --force-run`,
+    `start "" /wait "%~dp0${name}" /S --updated --force-run`,
   ].join('\r\n') + '\r\n';
 }
 
@@ -130,7 +144,7 @@ function windowsInstallerScript(file) {
  * Choose the CLI archive for this machine (the same release that carries the
  * desktop installer). The desktop app keeps its bundled CLI in sync with
  * this build, so Terminal always runs the latest released `meccha`.
- * Returns { name, url, size, kind } or null.
+ * Returns { name, url, size, sha256, kind } or null.
  */
 function pickCliAsset(assets, { platform, arch }) {
   if (!Array.isArray(assets)) return null;
@@ -152,12 +166,13 @@ function pickCliAsset(assets, { platform, arch }) {
   for (const target of targets) {
     for (const ext of ['tar.gz', 'zip']) {
       const suffix = `-${target}.${ext}`;
-      const hit = known.find((asset) => asset.name.startsWith('meccha-') && asset.name.endsWith(suffix));
+      const hit = known.find((asset) => asset.name.startsWith('meccha-') && asset.name.endsWith(suffix) && isAssetName(asset.name));
       if (hit) {
         return {
           name: hit.name,
           url: hit.browser_download_url || hit.url,
           size: hit.size || 0,
+          sha256: sha256Of(hit),
           kind: ext === 'zip' ? 'zip' : 'targz',
         };
       }
@@ -169,7 +184,7 @@ function pickCliAsset(assets, { platform, arch }) {
 /** Turn a GitHub "latest release" body into the app's update description. */
 function parseLatest(release, { current, platform, arch, preferAppImage }) {
   const latest = String((release && (release.tag_name || release.name)) || '').replace(/^v/i, '');
-  if (!latest || !/^\d+\.\d+\.\d+/.test(latest)) {
+  if (!latest || !/^\d+\.\d+\.\d+([-+][0-9a-z.+-]+)?$/i.test(latest)) {
     throw new Error('The update server did not return a release version.');
   }
   const asset = pickAsset((release && release.assets) || [], { platform, arch, preferAppImage });
@@ -201,7 +216,7 @@ function request(url, { token, timeoutMs = 20000, redirects = 0, accept = null }
       'User-Agent': 'Meccha-Desktop',
       Accept: accept || 'application/vnd.github+json, */*;q=0.8',
     };
-    if (token && parsed.hostname === 'api.github.com') headers.Authorization = `Bearer ${token}`;
+    if (token && parsed.protocol === 'https:' && parsed.hostname === 'api.github.com') headers.Authorization = `Bearer ${token}`;
     const req = transport.get(parsed, { headers }, (res) => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location) {
@@ -210,8 +225,18 @@ function request(url, { token, timeoutMs = 20000, redirects = 0, accept = null }
           reject(new Error('Too many redirects from the update server.'));
           return;
         }
-        const next = new URL(res.headers.location, parsed).toString();
-        request(next, { token, timeoutMs, accept, redirects: redirects + 1 }).then(resolve, reject);
+        let next;
+        try {
+          next = new URL(res.headers.location, parsed);
+        } catch {
+          reject(new Error('The update server sent Meccha to an address that does not exist.'));
+          return;
+        }
+        if (next.protocol !== 'https:' && (parsed.protocol === 'https:' || next.protocol !== 'http:')) {
+          reject(new Error('The update server sent Meccha on to an address that is not encrypted. Nothing was downloaded.'));
+          return;
+        }
+        request(next.href, { token, timeoutMs, accept, redirects: redirects + 1 }).then(resolve, reject);
         return;
       }
       if (status < 200 || status >= 300) {
@@ -247,9 +272,26 @@ async function fetchLatest() {
   }
 }
 
-/** Stream a URL to a file. onProgress(received, total) is called as data arrives. */
-function download(url, dest, onProgress, { expectedBytes = 0 } = {}) {
+const NO_CHECKSUM = 'The update server gives no checksum for this file, so Meccha cannot tell whether it is the right one. Nothing was downloaded. A mirror has to pass on the "digest" of each file from GitHub.';
+
+/** Whether a file is still what was downloaded. */
+async function matches(file, sha256) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return !!sha256 && hash.digest('hex') === sha256;
+}
+
+/**
+ * Stream a URL to a file and check it against its SHA-256, without which
+ * nothing is fetched. onProgress(received, total) is called as data arrives.
+ */
+function download(url, dest, onProgress, { expectedBytes = 0, sha256 = '' } = {}) {
   return new Promise((resolve, reject) => {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      reject(new Error(NO_CHECKSUM));
+      return;
+    }
+    const hash = crypto.createHash('sha256');
     // GitHub's API asset URL (releases/assets/<id>) returns JSON metadata unless
     // the request asks for application/octet-stream. Ask for the bytes, and
     // check the length so an error page can never pass as an installer.
@@ -271,6 +313,7 @@ function download(url, dest, onProgress, { expectedBytes = 0 } = {}) {
       };
       res.on('data', (chunk) => {
         received += chunk.length;
+        hash.update(chunk);
         if (typeof onProgress === 'function') {
           try {
             onProgress(received, total);
@@ -289,6 +332,10 @@ function download(url, dest, onProgress, { expectedBytes = 0 } = {}) {
           fail(new Error(`The download was not the expected file (${received} of ${expectedBytes} bytes).`));
           return;
         }
+        if (hash.digest('hex') !== sha256) {
+          fail(new Error('The downloaded file does not match its checksum, so it was thrown away. Try again later.'));
+          return;
+        }
         resolve({ bytes: received, total });
       });
       res.pipe(out);
@@ -298,6 +345,8 @@ function download(url, dest, onProgress, { expectedBytes = 0 } = {}) {
 
 module.exports = {
   REPO,
+  isAssetName,
+  matches,
   compareVersions,
   releaseApiUrl,
   pickAsset,

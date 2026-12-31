@@ -1,0 +1,724 @@
+/* The component kit: buttons, fields, menus, dialogs, toasts, tooltips. The
+   matching code is in js/ui/. Parts of the app compose these and add layout;
+   they do not restyle them. */
+
+/* ── Button ───────────────────────────────────────────────────────────── */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control);
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.btn:hover {
+  background-image: linear-gradient(var(--hover), var(--hover));
+}
+
+.btn:active {
+  background-image: linear-gradient(var(--press), var(--press));
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+
+.btn.primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn.danger {
+  color: var(--danger);
+}
+
+.btn.danger.solid {
+  background: var(--danger);
+  border-color: transparent;
+  color: var(--on-danger);
+}
+
+.btn.quiet {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+.btn.quiet:hover {
+  color: var(--text);
+}
+
+.btn.sm {
+  height: var(--control-sm);
+  padding: 0 9px;
+  font-size: var(--fs-small);
+}
+
+.btn:disabled,
+.icon-btn:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.btn.busy > svg:first-child,
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* ── Icon button ──────────────────────────────────────────────────────── */
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: var(--control);
+  height: var(--control);
+  padding: 0;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  flex: none;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.icon-btn:hover,
+.icon-btn[aria-expanded='true'],
+.icon-btn[aria-pressed='true'] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.icon-btn:active {
+  background: var(--press);
+}
+
+.icon-btn.sm {
+  width: var(--control-sm);
+  height: var(--control-sm);
+  border-radius: var(--r-xs);
+}
+
+/* ── Chip: a quiet button that shows a current value and opens a menu ─── */
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--control-sm);
+  max-width: 220px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 450;
+  min-width: 0;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip:hover,
+.chip[aria-expanded='true'] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.chip.warn {
+  color: var(--warn);
+}
+
+/* ── Fields ───────────────────────────────────────────────────────────── */
+
+.field {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-control);
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--fs-ui);
+  transition: border-color var(--t-fast) var(--ease);
+}
+
+textarea.field {
+  height: auto;
+  padding: 8px 10px;
+  resize: vertical;
+}
+
+.field::placeholder {
+  color: var(--text-3);
+}
+
+.field:focus {
+  outline: 1px solid var(--focus);
+  outline-offset: 0;
+  border-color: var(--focus);
+}
+
+.field[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.field:disabled {
+  color: var(--text-disabled);
+  background: var(--sunken);
+  border-color: var(--line-strong);
+}
+
+input[type='search']::-webkit-search-cancel-button {
+  display: none;
+}
+
+/* ── Switch (a checkbox) ──────────────────────────────────────────────── */
+
+.switch {
+  appearance: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border: 1px solid var(--line-control);
+  border-radius: 99px;
+  background: transparent;
+  flex: none;
+  transition: background var(--t-base) var(--ease), border-color var(--t-base) var(--ease);
+}
+
+.switch:hover {
+  background: var(--hover);
+}
+
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--line-control);
+  transition: transform var(--t-base) var(--ease-out), background var(--t-base) var(--ease);
+}
+
+.switch:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switch:checked::after {
+  background: var(--on-accent);
+  transform: translateX(14px);
+}
+
+.switch:disabled {
+  opacity: 0.45;
+}
+
+/* ── Segmented control ────────────────────────────────────────────────── */
+
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--r-sm);
+  background: var(--press);
+}
+
+.segmented > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.segmented > button:hover {
+  color: var(--text);
+}
+
+.segmented > button[aria-selected='true'],
+.segmented > button[aria-checked='true'] {
+  background: var(--segment);
+  color: var(--text);
+  box-shadow: var(--shadow-1);
+}
+
+/* ── Small marks ──────────────────────────────────────────────────────── */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-xs);
+  background: var(--press);
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.badge.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.badge.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+kbd,
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: var(--r-xs);
+  background: var(--press);
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+}
+
+.keys {
+  display: inline-flex;
+  gap: 3px;
+}
+
+/* ── Notice: one line about a state, with an action ───────────────────── */
+
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+}
+
+.notice > .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.notice.warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--text);
+}
+
+.notice.warn > svg {
+  color: var(--warn);
+}
+
+.notice.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--text);
+}
+
+.notice.danger > svg {
+  color: var(--danger);
+}
+
+/* ── Menu ─────────────────────────────────────────────────────────────── */
+
+.menu {
+  position: fixed;
+  z-index: var(--z-menu);
+  min-width: 190px;
+  max-width: 340px;
+  max-height: min(440px, calc(100vh - 24px));
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-3);
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.menu-label {
+  padding: 7px 8px 4px;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+}
+
+.menu-sep {
+  height: 1px;
+  margin: 5px 8px;
+  background: var(--line);
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.menu-item > svg {
+  color: var(--text-2);
+}
+
+.menu-item:hover {
+  background: var(--hover);
+}
+
+.menu-item:focus-visible,
+.menu-item.active {
+  background: var(--selected);
+}
+
+.menu-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.menu-item > .menu-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.menu-item .menu-detail {
+  display: block;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.menu-item:is(:hover, :focus-visible, .active) .menu-detail {
+  color: var(--text-2);
+}
+
+.menu-item > .menu-check {
+  color: var(--accent);
+}
+
+.menu-item.danger,
+.menu-item.danger > svg {
+  color: var(--danger);
+}
+
+.menu-item:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.menu-search {
+  position: sticky;
+  top: -5px;
+  z-index: 1;
+  margin: -5px -5px 4px;
+  padding: 8px 8px 6px;
+  background: var(--overlay);
+}
+
+/* The title bar's drag region swallows clicks on whatever lies above it. */
+dialog.dialog,
+.menu,
+.toast,
+#tip {
+  -webkit-app-region: no-drag;
+}
+
+/* ── Dialog ───────────────────────────────────────────────────────────── */
+
+dialog.dialog {
+  width: min(440px, calc(100vw - 48px));
+  max-height: calc(100vh - 64px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  background: var(--overlay);
+  color: var(--text);
+  box-shadow: var(--shadow-3);
+}
+
+dialog.dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: pop-in var(--t-slow) var(--ease-out);
+}
+
+dialog.dialog::backdrop {
+  background: var(--scrim);
+  animation: fade-in var(--t-base) var(--ease);
+}
+
+.dialog-head {
+  padding: 20px 22px 0;
+}
+
+.dialog-head h2 {
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.dialog-body {
+  padding: 8px 22px 4px;
+  color: var(--text-2);
+  line-height: 1.55;
+  overflow-y: auto;
+}
+
+.dialog-body p + p {
+  margin-top: 8px;
+}
+
+.dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px 22px 20px;
+}
+
+/* ── Toast ────────────────────────────────────────────────────────────── */
+
+#toasts {
+  position: fixed;
+  z-index: var(--z-toast);
+  /* Top right, under the bar: nothing people type in or press lives there. */
+  right: 16px;
+  top: calc(var(--topbar) + 10px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 400px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-3);
+  font-size: var(--fs-ui);
+  pointer-events: auto;
+  animation: pop-in var(--t-slow) var(--ease-out);
+}
+
+/* What is said to a screen reader takes no room. */
+.live {
+  top: 0;
+  left: 0;
+}
+
+.toast .btn {
+  gap: 7px;
+  margin: -4px -6px -4px 4px;
+}
+
+.toast.error > svg {
+  color: var(--danger);
+}
+
+.toast.ok > svg {
+  color: var(--ok);
+}
+
+.toast.leaving {
+  opacity: 0;
+  transition: opacity var(--t-base) var(--ease);
+}
+
+/* ── Tooltip ──────────────────────────────────────────────────────────── */
+
+#tip {
+  position: fixed;
+  z-index: var(--z-tip);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 280px;
+  padding: 5px 9px;
+  white-space: pre-line;
+  border-radius: var(--r-sm);
+  background: #2b2f30;
+  color: #f1f3f2;
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  pointer-events: none;
+  box-shadow: var(--shadow-2);
+  animation: fade-in var(--t-fast) var(--ease);
+}
+
+:root[data-theme='dark'] #tip {
+  background: #3a3f40;
+}
+
+#tip .kbd {
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+}
+
+/* ── Empty state ──────────────────────────────────────────────────────── */
+
+.empty-note {
+  padding: 10px 12px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* ── High contrast ────────────────────────────────────────────────────── */
+
+/* Windows takes away every background and shadow there, and with them all that
+   is only said by one. What is chosen gets the system's own highlight, here
+   for the whole window, because it has to win over each part's styles. */
+@media (forced-colors: active) {
+  .nav-item[aria-current],
+  .side-row.selected,
+  .palette-row.active,
+  .menu-item:focus-visible,
+  .menu-item.active,
+  .segmented > button:is([aria-selected='true'], [aria-checked='true']),
+  .icon-btn:is([aria-pressed='true'], [aria-expanded='true']),
+  .chip[aria-expanded='true'],
+  .act-item.open > .act-row,
+  .choice:has(input:checked),
+  .preset[aria-pressed='true'],
+  .btn.primary {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  .nav-item[aria-current] *,
+  .side-row.selected *,
+  .palette-row.active *,
+  .menu-item:focus-visible *,
+  .menu-item.active *,
+  .choice:has(input:checked) *,
+  .preset[aria-pressed='true'] *,
+  .act-item.open > .act-row * {
+    background-color: transparent !important;
+    color: HighlightText !important;
+  }
+
+  .nav-dot,
+  .side-dot,
+  .progress > i,
+  .first-dots i.on {
+    forced-color-adjust: none;
+    background: Highlight !important;
+  }
+
+  :is(.nav-item[aria-current], .side-row.selected) :is(.nav-dot, .side-dot) {
+    background: HighlightText !important;
+  }
+
+  .progress,
+  .segmented,
+  .kbd,
+  .badge,
+  #tip {
+    border: 1px solid;
+  }
+
+  .progress {
+    height: 8px;
+  }
+
+  .segmented > button {
+    height: 22px;
+  }
+
+  /* A picture of colours keeps them. */
+  .theme-picture {
+    forced-color-adjust: none;
+  }
+
+  .theme input:checked + .theme-picture {
+    outline: 3px solid Highlight !important;
+  }
+
+  .switch {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas !important;
+  }
+
+  .switch::after {
+    background: ButtonText;
+  }
+
+  .switch:checked {
+    border-color: Highlight;
+    background: Highlight !important;
+  }
+
+  .switch:checked::after {
+    background: HighlightText;
+  }
+
+  :is(.btn, .icon-btn, .menu-item, .field, .switch):disabled {
+    opacity: 1;
+    border-color: GrayText;
+    color: GrayText;
+  }
+
+  .field:focus,
+  .rename-field:focus,
+  .composer-box:focus-within {
+    outline: 2px solid Highlight;
+  }
+
+  :is(.side-edge, .panel-handle):focus-visible::after {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+}

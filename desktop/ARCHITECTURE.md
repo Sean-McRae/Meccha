@@ -1,0 +1,145 @@
+# Meccha Desktop: how the code fits together
+
+The app is a window around the real `meccha` binary. The main process starts
+it, the window shows it. No framework, no bundler: the renderer is ES modules
+and CSS files the browser loads as they are.
+
+```
+main.js, main/        Electron main process: window, CLI processes, files, updates
+preload.js            the bridge: every call the window can make
+updater.js            release check and download
+renderer/index.html   mount points only
+renderer/styles/      tokens.css → base.css → components.css → shell.css → one file per part
+renderer/js/main.js   starts everything
+renderer/js/state.js  what is remembered, and the functions that change it
+renderer/js/bus.js    events between parts
+renderer/js/actions.js  everything a person can do, with its shortcut
+renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
+renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
+renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
+                      terminal, settings, onboarding, updates, voice, sessions, theme, brand
+                      chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
+scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
+```
+
+## Rules
+
+- A part exports `installX()`, builds its DOM inside its own mount point and
+  touches no other part's DOM. It reads `state`, changes it through
+  `state.js`, and hears about changes through `on(event)`.
+- Text from a model, a file, a session or the CLI reaches the page through
+  `h()` / `textContent`, never `innerHTML`. The one exception is
+  `chat/markdown.js`, which escapes first. The CSP allows no inline script, no
+  remote image, no network.
+- Anything a person can do is an `action()`; buttons, menus, the palette and
+  shortcuts call `runAction(id)`.
+- Update what changed. The chat list and transcript may hold hundreds of
+  entries and a reply sends up to 200 events a second: no full rebuild per
+  event, no forced layout in a loop.
+
+## Events (`bus.js`)
+
+| Event | Payload | When |
+| --- | --- | --- |
+| `chats` | | the list changed: added, removed, renamed, pinned, unread, reordered |
+| `chat` | chat or null | another chat is on screen (null: home) |
+| `message` | `{ chatId, msg, added? }` | a message was added or its content changed |
+| `busy` | chatId | a reply started or ended in that chat |
+| `finished` | `{ chatId, msg }` | a reply ended |
+| `queue` | chatId | messages waiting for that chat changed |
+| `trust` | chatId | the CLI said the chat's folder is not trusted |
+| `workspace` | path | another folder is current |
+| `sessions` | path | the CLI's saved sessions of a folder were read |
+| `view` | `chat` \| `terminal` | |
+| `mode`, `model` | | permission mode; model or effort |
+| `prefs` | `{ key, value }` | a preference changed |
+| `theme` | dark? | light became dark or the reverse |
+| `voice` | voice | microphone state or its line of text changed |
+| `update` | update | update state changed |
+| `provider` | | the model connection was changed in settings or onboarding |
+| `panel` | `{ open, focus? }` | the activity panel opened, closed or should show something |
+
+## Shapes
+
+`state` is saved as `desktop-state.json` (see `defaults()` and
+`DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
+sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
+`state.homeDrafts` keeps what was typed on each folder's home screen, and
+`prefs.fullAccessExplained` that full access was explained once.
+`#home-below` is added by home.js after `#composer`. Files written by older versions load.
+
+```
+chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
+          unread, draft, draftFiles[], fromCli?, createdAt, updatedAt }
+user    { role: 'user', text, attachments: [{ path, name, kind: image|file|folder }], at }
+reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, agents?,
+          failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId }],
+          meta?: { durationMs, turns, usage, subtype, costUsd }, startedAt, endedAt }
+block   { type: 'text' | 'thinking', text, live? }
+        { type: 'tool', id, name, input, summary, result, startedAt, endedAt,
+          status: running | ok | error | denied | stopped }
+```
+
+## Shared actions
+
+Core: `chat.new`, `chat.stop`, `view.chat`, `view.terminal`. Each owner adds
+its own with exactly these ids, which other parts call:
+
+| Id | Owner | Keys |
+| --- | --- | --- |
+| `sidebar.toggle` | sidebar | mod+b |
+| `chat.search`, `palette.open` | palette | mod+k |
+| `chat.rename`, `chat.pin`, `chat.delete`, `chat.export`, `chat.next`, `chat.previous` | sidebar | |
+| `folder.open` | sidebar | mod+o |
+| `shortcuts.show` | palette | mod+slash |
+| `composer.focus`, `composer.attach`, `composer.voice`, `mode.pick`, `model.pick` | composer | composer.voice: mod+shift+m |
+| `panel.toggle` | panel | mod+j |
+| `chat.find` | find (js/chat/find.js) | mod+f in Chat |
+| `terminal.restart`, `terminal.find` | terminal | terminal.find: mod+f in Terminal |
+| `settings.open` (argument: page id) | settings | mod+comma |
+| `update.next`, `setup.open` | settings | |
+| `folder.trust` | transcript | |
+
+## The bridge (`window.meccha`, preload.js)
+
+Calls return promises. Unless noted they answer `{ ok: true, … }` or
+`{ ok: false, error: 'one sentence for the person' }`, and never throw for
+something that can happen in normal use.
+
+| Call | Takes → gives |
+| --- | --- |
+| `initial` | `{ platform, prefs }`, known before the first paint |
+| `info()` | `{ appVersion, cliVersion, platform, arch, binary, binaryFound, home, cwd, pty, ptyError, isPackaged, userName, userData, sandbox, accessibility }`; `sandbox` is null when it cannot be known |
+| `windowTheme({ theme, dark })` | window buttons, background and native theme follow |
+| `onWindowState` | `{ fullscreen, maximized, focused }` |
+| `onWake`, `onAccessibility(enabled)` | the computer woke up; a screen reader came or went |
+| `onMenu` | `{ id }`: an action chosen in the macOS menu |
+| `notify({ title, body, chatId })` | a system notification; `onNotifyClick({ chatId })` |
+| `setBusy({ running })` | taskbar or dock shows that work is going on |
+| `pickFiles()` | paths, `[]` when cancelled; `pickFolder()` → path or null |
+| `saveImage({ bytes, type })` | a pasted picture → `{ ok, path, name }` |
+| `saveText({ text, name })` | asks where → `{ ok, path }`, `{ ok: false, cancelled: true }` |
+| `searchFiles({ cwd, query, limit })` | `{ ok, files: [{ rel, path, kind }] }`, best first, ignored files left out |
+| `thumbnail({ path, size })` | `{ ok, dataUrl }` for pictures |
+| `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
+| `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
+| `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
+| `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
+| `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
+| → | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |
+| → | `{ ok, current, models: [{ id }] }` from the server |
+| `skillsList(cwd)`, `agentsList(cwd)` | `{ ok, items: [{ name, description, builtin }] }` |
+| `connectorsList(cwd)` | `{ ok, items: [{ name, status: connected|error|off, tools, detail }], configPath }` |
+| `openConfig({ which })` | opens `config` or `mcp` in the editor |
+| `chatSend({ id, cwd, sessionId, prompt, permissionMode, model, effort, allowedTools })` | `{ ok }` or `{ error }`; then `onChatEvent({ id, events })`, `onChatStderr({ id, line })`, `onChatDone({ id, code, signal })` |
+| `storeAside()` | where a damaged file of chats was set aside, or an empty string; answers once |
+| `voiceDownloadCancel()` | stops the download of the speech model |
+| `storeSaveNow(state)` | synchronous, only while the window closes |
+
+The rest (sessions, trust, terminal, updates, voice) is as it was.
+
+## Looking at it
+
+`npm run shots -- --only=NAME[,NAME*] --theme=light,dark --size=1320x860 --out=DIR`
+draws scenes from `scripts/scenes/*.js` with the mock engine, in seconds, and
+fails on console errors. Each part keeps its scenes in its own file there.

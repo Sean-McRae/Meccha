@@ -1,21 +1,24 @@
 {
   "name": "meccha-desktop",
   "productName": "Meccha",
-  "version": "0.22.5",
-  "description": "Meccha desktop client — the Meccha CLI with an OpenWebUI-style chat and a real terminal",
+  "version": "0.23.0",
+  "description": "Meccha desktop client: chat with Meccha, and its real terminal, in one window",
   "main": "main.js",
   "author": "Sean McRae",
   "license": "Apache-2.0",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node --test scripts/updater.test.js",
+    "test": "node --test \"scripts/*.test.js\"",
+    "shots": "electron scripts/shots.js",
+    "playtest": "electron . --playtest=playtest-out",
+    "icons": "node scripts/build-icons.js",
+    "brand": "electron scripts/build-brand.js",
     "postinstall": "node scripts/copy-vendor.js && electron-builder install-app-deps",
     "dist": "electron-builder --publish never",
     "dist:linux": "electron-builder --linux --publish never",
     "dist:win": "electron-builder --win --publish never",
-    "dist:mac": "electron-builder --mac --publish never",
-    "playtest": "electron . --playtest=playtest-out"
+    "dist:mac": "electron-builder --mac --publish never"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
@@ -24,8 +27,15 @@
     "node-pty": "^1.1.0"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^6.0.2",
+    "@fontsource-variable/jetbrains-mono": "^6.0.2",
+    "@highlightjs/cdn-assets": "^11.13.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/addon-unicode11": "^0.9.0",
+    "@xterm/addon-webgl": "^0.19.0",
     "electron": "^45.8.2",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "lucide-static": "^1.97.0"
   },
   "build": {
     "appId": "com.meccha.desktop",
@@ -36,6 +46,7 @@
     },
     "files": [
       "main.js",
+      "main/**/*",
       "preload.js",
       "updater.js",
       "renderer/**/*",
@@ -53,14 +64,14 @@
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
-      "icon": "build/icon.png",
+      "icon": "build/icon-mac.png",
       "target": [
         "dmg",
         "zip"
       ]
     },
     "win": {
-      "icon": "build/icon.png",
+      "icon": "build/icon.ico",
       "target": [
         "nsis",
         "zip"
@@ -68,12 +79,15 @@
     },
     "linux": {
       "category": "Development",
-      "icon": "build/icon.png",
+      "icon": "build/icons",
       "syncDesktopName": true,
       "target": [
         "AppImage",
         "tar.gz"
       ]
+    },
+    "nsis": {
+      "installerHeaderIcon": "build/icon.ico"
     }
   }
 }

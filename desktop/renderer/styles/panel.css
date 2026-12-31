@@ -1,0 +1,546 @@
+/* The activity panel. shell.css says where #panel is (beside the chat, or
+   over it in a narrow window); everything here is inside it. */
+
+.panel-inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  animation: panel-in var(--t-slow) var(--ease-out);
+}
+
+#panel.overlay > .panel-inner {
+  animation-name: panel-over;
+  box-shadow: var(--shadow-3);
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+}
+
+@keyframes panel-over {
+  from {
+    transform: translateX(100%);
+  }
+}
+
+.panel-handle {
+  position: absolute;
+  z-index: 3;
+  inset: 0 auto 0 -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.panel-handle::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px;
+  background: transparent;
+  transition: background var(--t-fast) var(--ease);
+}
+
+.panel-handle:hover::after {
+  background: var(--line-strong);
+}
+
+.panel-handle.dragging::after,
+.panel-handle:focus-visible::after {
+  background: var(--accent);
+}
+
+.panel-handle:focus-visible {
+  outline: none;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex: none;
+  height: 42px;
+  padding: 0 10px 0 18px;
+}
+
+.panel-head > h2 {
+  font-size: var(--fs-ui);
+  font-weight: 600;
+}
+
+.panel-summary {
+  flex: 1;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.panel-scroll {
+  flex: 1;
+  min-height: 0;
+  padding-bottom: var(--s6);
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none; /* panel.js holds the place itself */
+}
+
+.panel-empty {
+  max-width: 270px;
+  margin: 16vh auto 0;
+  color: var(--text-3);
+  text-align: center;
+}
+
+.panel-empty > svg {
+  margin: 0 auto var(--s3);
+}
+
+.panel-empty > h3 {
+  margin-bottom: var(--s1);
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 600;
+}
+
+.panel-empty > p {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.55;
+}
+
+/* ── Sections ─────────────────────────────────────────────────────────── */
+
+.act-section + .act-section {
+  margin-top: var(--s2);
+}
+
+.act-head {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px 0 18px;
+  border: none;
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: left;
+}
+
+.act-head:focus-visible {
+  outline-offset: -3px;
+}
+
+.act-head-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.act-count {
+  color: var(--text-3);
+}
+
+.act-head > svg {
+  color: var(--text-3);
+  opacity: 0;
+  transition: transform var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease);
+}
+
+.act-head:hover > svg,
+.act-head:focus-visible > svg,
+.act-head[aria-expanded='false'] > svg {
+  opacity: 1;
+}
+
+.act-head[aria-expanded='false'] > svg {
+  transform: rotate(-90deg);
+}
+
+.act-gap {
+  flex: 1;
+}
+
+.act-more {
+  display: block;
+  margin: 2px 8px 0 32px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.act-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* ── Rows ─────────────────────────────────────────────────────────────── */
+
+.act-list {
+  padding: 0 0 0 8px;
+}
+
+.act-row {
+  display: flex;
+  align-items: center;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+
+.act-row:hover,
+.act-row:focus-within {
+  background: linear-gradient(var(--hover), var(--hover)) var(--bg);
+}
+
+/* The row of what is open stays while its content goes by. */
+.act-item.open > .act-row {
+  position: sticky;
+  z-index: 1;
+  top: 32px;
+}
+
+.act-row.found {
+  animation: found 1.4s var(--ease);
+}
+
+@keyframes found {
+  0%,
+  40% {
+    background-color: var(--accent-soft);
+  }
+}
+
+.act-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+  scroll-margin-block: 36px; /* clear of the stuck heading */
+}
+
+.act-main:focus-visible {
+  outline-offset: -2px;
+}
+
+.act-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.act-title.code {
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  font-variant-ligatures: none;
+}
+
+.act-title.gone {
+  color: var(--text-2);
+  text-decoration: line-through;
+}
+
+/* What stands beside the name gives way before the name does. */
+.act-side {
+  flex: 0 1000000 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A folder is cut at its start: the end says more. */
+.act-side:has(bdi) {
+  direction: rtl;
+}
+
+.act-counts,
+.act-time {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.act-counts {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.act-counts > .add {
+  color: var(--ok);
+}
+
+.act-counts > .del {
+  color: var(--danger);
+}
+
+.act-time.bad,
+.act-note.bad {
+  color: var(--danger);
+}
+
+.act-time.warn {
+  color: var(--warn);
+}
+
+.act-mark {
+  flex: none;
+  color: var(--text-3);
+}
+
+.act-mark.is-running,
+.act-mark.is-background {
+  color: var(--accent);
+}
+
+.act-mark.is-error {
+  color: var(--danger);
+}
+
+.act-mark.is-denied {
+  color: var(--warn);
+}
+
+.act-tools {
+  display: none;
+  flex: none;
+  padding-right: 2px;
+}
+
+.act-row:hover > .act-tools,
+.act-row:focus-within > .act-tools,
+.act-item.open > .act-row > .act-tools {
+  display: flex;
+}
+
+/* ── Plan ─────────────────────────────────────────────────────────────── */
+
+.act-progress {
+  height: 2px;
+  margin: 1px 8px 7px 18px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--press);
+}
+
+.act-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--text-3);
+  transform-origin: left;
+  transition: transform var(--t-slow) var(--ease);
+}
+
+.act-step {
+  display: flex;
+  gap: 7px;
+  padding: 4px 10px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.act-step > .act-mark {
+  margin-top: 2px;
+}
+
+.act-step > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.act-step.is-in_progress {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.act-step.is-in_progress > .act-mark {
+  color: var(--accent);
+}
+
+.act-section.idle .act-step.is-in_progress > .act-mark {
+  color: var(--text-2);
+}
+
+.act-step.is-completed > .act-mark {
+  color: var(--ok);
+}
+
+.act-step.is-completed,
+.act-step.is-stopped {
+  color: var(--text-3);
+}
+
+.act-step.is-stopped > span:last-child {
+  text-decoration: line-through;
+}
+
+/* ── What a click shows ───────────────────────────────────────────────── */
+
+.act-body {
+  margin: 4px 0 var(--s3);
+  padding: 0 8px 0 10px;
+  animation: fade-in var(--t-base) var(--ease);
+}
+
+.act-label {
+  margin: var(--s3) 0 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.act-label:first-child {
+  margin-top: var(--s1);
+}
+
+.act-note {
+  padding: 4px 0;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.act-code,
+.act-output {
+  margin: 0;
+  padding: 9px 12px;
+  background: var(--sunken);
+  color: var(--code-text);
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.act-code {
+  max-height: 180px;
+  overflow-y: auto;
+  border-radius: var(--r-md);
+}
+
+.act-code:has(+ .act-output) {
+  border-radius: var(--r-md) var(--r-md) 0 0;
+}
+
+.act-output {
+  max-height: 340px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 var(--r-md) var(--r-md);
+  color: var(--text-2);
+}
+
+.act-note + .act-output {
+  border-top: none;
+  border-radius: var(--r-md);
+}
+
+.act-report {
+  padding: 2px 0 var(--s1);
+  font-size: var(--fs-ui);
+  line-height: 1.55;
+}
+
+.act-report .md {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.act-task > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  margin-left: -4px;
+  padding: 3px 8px 3px 4px;
+  border-radius: var(--r-xs);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  list-style: none;
+}
+
+.act-task > summary:hover {
+  color: var(--text);
+}
+
+.act-task[open] > summary > svg {
+  transform: rotate(90deg);
+}
+
+.act-task > p {
+  padding: 2px 0 var(--s1);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.act-results {
+  display: flex;
+  flex-direction: column;
+  margin-left: 11px;
+}
+
+.act-result {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 4px 8px 4px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: left;
+}
+
+.act-result:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.act-result > :first-child {
+  flex: 0 1 auto;
+}
+
+.act-result > :last-child {
+  flex: 0 10 auto;
+  color: var(--text-3);
+}
+
+.act-picture {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 180px;
+  padding: var(--s2);
+  border: none;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+}
+
+.act-picture > img {
+  max-width: 100%;
+  max-height: 164px;
+  border-radius: var(--r-xs);
+  object-fit: contain;
+}
+

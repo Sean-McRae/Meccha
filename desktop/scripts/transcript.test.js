@@ -1,0 +1,145 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+let diff;
+let tools;
+let transcript;
+let highlight;
+test.before(async () => {
+  globalThis.window = { addEventListener() {} };
+  diff = await import('../renderer/js/chat/diff.js');
+  tools = await import('../renderer/js/chat/tools.js');
+  highlight = await import('../renderer/js/chat/highlight.js');
+  transcript = await import('../renderer/js/chat/transcript.js');
+});
+
+const ROOT = 'C:\\code\\atlas';
+const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', name, input, result, status: 'ok', ...extra });
+const show = (rows) => rows.map((r) => ({ add: '+', del: '-', same: ' ', gap: '@' })[r.type] + (r.text || '')).join('|');
+
+test('line diffs', () => {
+  assert.equal(show(diff.diffLines('a\nb\nc\n', 'a\nx\nc\nd\n')), ' a|-b|+x| c|+d');
+  assert.equal(show(diff.diffLines('', 'a\nb')), '+a|+b');
+  assert.equal(show(diff.diffLines('a\r\nb', 'a\nb')), ' a| b');
+  assert.deepEqual(diff.countChanges(diff.diffLines('a\nb', 'b\nc\nd')), { added: 2, removed: 1 });
+  const big = diff.diffLines(Array.from({ length: 5000 }, (_, i) => `a${i}`).join('\n'), Array.from({ length: 5000 }, (_, i) => `b${i}`).join('\n'));
+  assert.equal(big.length, 10000);
+});
+
+test('a diff always rebuilds both texts', () => {
+  let seed = 7;
+  const next = (n) => (seed = (seed * 16807) % 2147483647) % n;
+  for (let i = 0; i < 400; i += 1) {
+    const make = () => Array.from({ length: next(12) + 1 }, () => 'abc'[next(3)]);
+    const a = make();
+    const b = make();
+    const rows = diff.diffLines(a.join('\n'), b.join('\n'));
+    assert.deepEqual(rows.filter((r) => r.type !== 'add').map((r) => r.text), a);
+    assert.deepEqual(rows.filter((r) => r.type !== 'del').map((r) => r.text), b);
+  }
+});
+
+test('word diffs mark the part that changed, or nothing', () => {
+  assert.deepEqual(diff.diffWords('const a = 1;', 'const a = 22;'), { old: [[10, 11]], new: [[10, 12]] });
+  assert.equal(diff.diffWords('return null;', 'if (ready) go(there, now)'), null);
+});
+
+test('unified diffs keep their line numbers', () => {
+  const rows = diff.parseUnified('Updated a.\n--- before\n+++ after\n@@ -3,2 +3,2 @@\n a\n-b\n+c\n@@ -20 +20 @@\n-x\n+y\n\nNote.');
+  assert.equal(show(rows), ' a|-b|+c|@|-x|+y');
+  assert.deepEqual([rows[0].old, rows[1].old, rows[2].new, rows[5].new], [3, 4, 4, 20]);
+  assert.equal(diff.parseUnified('Created a (3 bytes).'), null);
+  assert.equal(diff.parseUnified('@@ -1 +1 @@\n-a\n\n[... 9000 chars total; 3000 chars omitted ...]\n\n+b'), null);
+});
+
+test('highlighter markup becomes lines of plain tokens', () => {
+  assert.deepEqual(highlight.tokenLines('<span class="hljs-comment">/* a\nb */</span> x &lt; <span class="hljs-string">&quot;&amp;lt;&quot;</span>'), [[['comment', '/* a']], [['comment', 'b */'], ['', ' x < '], ['string', '"&lt;"']]]);
+  assert.equal(highlight.languageOf('C:\\a\\Dockerfile'), 'dockerfile');
+  assert.equal(highlight.languageOf('a/b.test.ts'), 'ts');
+});
+
+test('one step in words', () => {
+  const say = (block) => {
+    const s = tools.describeStep(block, ROOT);
+    return `${s.done} ${s.target}`.trim();
+  };
+  assert.equal(say(tool('Read', { file_path: `${ROOT}\\src\\a.ts` })), 'Read src/a.ts');
+  assert.equal(say(tool('Read', { file_path: 'C:\\code\\atlas-two\\a.ts' })), 'Read C:\\code\\atlas-two\\a.ts');
+  assert.equal(say(tool('Bash', { command: 'cd C:/code/atlas && npm test' })), 'Ran npm test');
+  assert.equal(say(tool('Bash', { command: 'cd src && ls' })), 'Ran cd src && ls');
+  assert.equal(say(tool('WebFetch', { url: 'https://www.docs.example.com/a/b' })), 'Read docs.example.com');
+  assert.equal(say(tool('mcp__my_tracker__create_issue', {})), 'Used my tracker: create issue');
+  assert.equal(say(tool('TaskCreate', { subject: 'Fix it' })), 'Added to the plan: Fix it');
+  assert.equal(say(tool('SomethingNew', {})), 'Used something new');
+  assert.equal(say(tool('Write', { file_path: 'a.ts', content: 'x' }, 'Updated a.ts.')), 'Edited a.ts');
+  for (const input of [null, undefined, 'text', 7, []]) assert.ok(tools.describeStep(tool('Bash', input)));
+});
+
+test('a run of steps in one sentence', () => {
+  const read = (name) => tool('Read', { file_path: `${ROOT}\\${name}` });
+  const run = (command, extra) => tool('Bash', { command }, '', extra);
+  const lead = (blocks) => tools.summarize(blocks, ROOT).lead;
+  assert.equal(lead([read('a'), read('b'), read('c'), run('x'), run('y')]), 'Read 3 files, ran 2 commands');
+  assert.equal(lead([read('a'), read('a')]), 'Read a');
+  assert.equal(lead([read('a'), read('b')]), 'Read a and b');
+  assert.equal(lead([{ type: 'thinking', text: 'x' }]), 'Thought');
+  assert.equal(lead([{ type: 'thinking', text: 'x', startedAt: 1000, endedAt: 13000 }]), 'Thought for 12 s');
+  assert.equal(lead([tool('Grep', { pattern: 'a' }), tool('Glob', { pattern: 'b' }), read('a'), run('x'), tool('Edit', { file_path: 'q', old_string: 'a', new_string: 'b' })]), 'Ran 1 command, edited 1 file and 3 other steps');
+  const failed = tools.summarize([run('x', { status: 'error' }), run('y'), run('z', { status: 'denied' })]);
+  assert.deepEqual([failed.lead, failed.failed, failed.denied], ['Ran 2 commands', 1, 1]);
+  assert.equal(lead([run('z', { status: 'denied' })]), 'Tried to run');
+  const edit = tools.summarize([tool('Edit', { file_path: 'a.ts', old_string: 'a\nb', new_string: 'a\nc\nd' })]);
+  assert.deepEqual([edit.lead, edit.target, edit.added, edit.removed], ['Edited', 'a.ts', 2, 1]);
+});
+
+test('what is going on now', () => {
+  const running = { status: 'running', startedAt: 5 };
+  assert.equal(tools.liveWords([]).lead, 'Thinking');
+  const one = tools.liveWords([tool('Read', { file_path: 'a' }), tool('Bash', { command: 'npm test' }, '', running)]);
+  assert.deepEqual([one.lead, one.target, one.since], ['Running', 'npm test', 5]);
+  const agents = [1, 2, 3].map((i) => tool('Agent', { description: `d${i}` }, '', running));
+  assert.equal(tools.liveWords(agents, '', { a: 'running', b: 'running', c: 'queued' }).lead, '2 helpers at work, 1 waiting for a turn');
+});
+
+test('results are read the way the CLI writes them', () => {
+  assert.deepEqual(tools.shellResult('stdout:\na\n\nstderr:\nb\n\nExit code: 3'), { out: 'a', err: 'b', code: 3 });
+  assert.deepEqual(tools.shellResult('stderr:\nb\n\nExit code: 1'), { out: '', err: 'b', code: 1 });
+  assert.deepEqual(tools.shellResult('(no output)\n\nExit code: 0'), { out: '', err: '', code: 0 });
+  assert.deepEqual(tools.numberedLines('    10\ta\n    11\tb\n\n[... 1,200 more lines; call Read with offset=12]'), { first: 10, lines: ['a', 'b'], more: 1200 });
+  assert.equal(tools.numberedLines('[binary file]'), null);
+  assert.deepEqual(tools.searchHits('src/a.ts:12: x: y\nsrc/a.ts:14: z\nC:\\b.ts:3: q').files, [{ path: 'src/a.ts', hits: [{ line: 12, text: 'x: y' }, { line: 14, text: 'z' }] }, { path: 'C:\\b.ts', hits: [{ line: 3, text: 'q' }] }]);
+  assert.deepEqual(tools.searchHits('a.ts\nb.ts\n\n[Meccha: showing files 1–2 of 9]', 'files_with_matches').files.length, 2);
+  assert.equal(tools.searchHits('a.ts:7\n\nTotal matches: 7 across 1 files', 'count').files[0].count, 7);
+  assert.deepEqual(tools.webHits('Search results for: x\n\n1. T\n   https://e.com/a\n   Words\n   via one\n\n2. U\n   https://e.com/b\n   via two'), [{ title: 'T', url: 'https://e.com/a', text: 'Words' }, { title: 'U', url: 'https://e.com/b', text: '' }]);
+});
+
+test('texts and work alternate; empty text and hidden thoughts do not split work', () => {
+  const blocks = [{ type: 'thinking', text: 'a' }, tool('Read', {}), { type: 'text', text: '  ' }, tool('Read', {}), { type: 'text', text: 'x' }, { type: 'thinking', text: 'b' }];
+  assert.deepEqual(transcript.segments(blocks).map((s) => (s.type === 'work' ? s.blocks.length : 'text')), [3, 'text', 1]);
+  assert.deepEqual(transcript.segments(blocks, { thinking: false }).map((s) => (s.type === 'work' ? s.blocks.length : 'text')), [2, 'text']);
+});
+
+test('text is revealed steadily and always arrives', () => {
+  let left = 400;
+  let frames = 0;
+  while (left > 0) {
+    const step = transcript.pace(left, 16);
+    assert.ok(step >= 1 && step <= left);
+    left -= step;
+    frames += 1;
+  }
+  assert.ok(frames > 10 && frames < 90, String(frames));
+  assert.equal(transcript.pace(50000, 16), 50000);
+});
+
+test('times and facts', () => {
+  const now = new Date(2026, 2, 12, 15, 0).getTime();
+  assert.doesNotMatch(transcript.timeText(new Date(2026, 2, 12, 9, 5).getTime(), now), /Yesterday|12/);
+  assert.match(transcript.timeText(new Date(2026, 2, 11, 23, 5).getTime(), now), /^Yesterday /);
+  assert.match(transcript.timeText(new Date(2025, 2, 11).getTime(), now), /2025/);
+  assert.equal(tools.formatDuration(64000), '1 min 4 s');
+  const facts = transcript.replyFacts({ model: 'm', meta: { durationMs: 48200, turns: 4, usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 20 }, costUsd: 0.0214 } });
+  assert.deepEqual(Object.fromEntries(facts), { Model: 'm', Took: '48 s', 'Model calls': '4', 'Tokens read': (1000).toLocaleString(), 'From the cache': '900', 'Tokens written': '20', Cost: '$0.02' });
+});
