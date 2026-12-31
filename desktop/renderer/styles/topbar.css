@@ -1,1 +1,141 @@
-/* topbar */
+/* The title bar: words on the left, controls on the right, and between them
+   as much empty bar as there is, to drag the window by. */
+
+#topbar {
+  container: topbar / inline-size;
+  border-bottom: 1px solid transparent;
+  transition: border-color var(--t-base) var(--ease);
+}
+
+#topbar.scrolled {
+  border-bottom-color: var(--line);
+}
+
+.topbar-lead {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+/* Only there while the sidebar is not. */
+.topbar-open {
+  display: none;
+}
+
+:root[data-sidebar='collapsed'] .topbar-open {
+  display: inline-grid;
+}
+
+.topbar-open + .topbar-title,
+.topbar-open + .rename-field {
+  margin-left: 0;
+}
+
+:root[data-sidebar='collapsed'] .topbar-open + :is(.topbar-title, .rename-field) {
+  margin-left: 6px;
+}
+
+.topbar-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: var(--control);
+  padding: 0 6px 0 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  transition: background var(--t-fast) var(--ease);
+}
+
+.topbar-title > svg {
+  color: var(--text-3);
+}
+
+.topbar-title:hover,
+.topbar-title[aria-expanded='true'] {
+  background: var(--hover);
+}
+
+.topbar-title:active {
+  background: var(--press);
+}
+
+.topbar-lead > .rename-field {
+  height: 28px;
+  max-width: 380px;
+  padding: 0 7px;
+  font-weight: 500;
+}
+
+.topbar-context {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: 8px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.topbar-fact {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 200px;
+}
+
+/* The title gives way last. */
+.topbar-title {
+  flex: 0 1 auto;
+}
+
+.topbar-context {
+  flex-shrink: 4;
+}
+
+#topbar .segmented {
+  flex: none;
+}
+
+#topbar .segmented svg {
+  display: none;
+}
+
+@container topbar (max-width: 660px) {
+  .topbar-context {
+    display: none;
+  }
+}
+
+@container topbar (max-width: 430px) {
+  #topbar .segmented > button {
+    width: 30px;
+    justify-content: center;
+    padding: 0;
+  }
+
+  #topbar .segmented svg {
+    display: block;
+  }
+
+  #topbar .segmented span {
+    display: none;
+  }
+}
+
+@media (max-width: 899px) {
+  .topbar-open {
+    display: inline-grid;
+  }
+
+  .topbar-open + :is(.topbar-title, .rename-field) {
+    margin-left: 6px;
+  }
+}
