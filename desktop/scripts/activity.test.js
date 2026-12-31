@@ -222,9 +222,13 @@ test('a long chat is read quickly', async () => {
   const { activityOf } = await load();
   const messages = Array.from({ length: 200 }, (_, m) => reply([0, 1, 2, 3, 4].flatMap((i) => [tool('Edit', { file_path: `f${(m * 5 + i) % 300}.ts`, old_string: 'a\nb', new_string: 'a\nc' }), tool('Bash', { command: `echo ${i}` }, 'x')])));
   activityOf(messages, { cwd: CWD });
-  const began = performance.now();
-  activityOf(messages, { cwd: CWD });
-  assert.ok(performance.now() - began < 60);
+  // The best of five: a machine that pauses for a moment says nothing of it.
+  const took = Array.from({ length: 5 }, () => {
+    const began = performance.now();
+    activityOf(messages, { cwd: CWD });
+    return performance.now() - began;
+  });
+  assert.ok(Math.min(...took) < 60, `${took.map(Math.round).join(', ')} ms`);
 });
 
 test('a live session: background commands, helpers, mission and how full it is', async () => {

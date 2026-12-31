@@ -107,6 +107,15 @@ fn the_agent_aims_call_by_call() {
     }
     let r = g.result().expect("30 targets within two minutes");
     println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
+    // Measured, as a rule: Windows 10 to 27 ms where a look was one picture,
+    // and 308 to 367 when it took the jump of the target for motion and waited
+    // for more of it; Linux 7 to 15 and 50 to 55; macOS 137.
+    let most = match std::env::consts::OS {
+        "windows" => 200,
+        "linux" => 150,
+        _ => 400,
+    };
+    assert!(mid(&looks) < most, "a look takes {} ms, and {most} are too many: {looks:?}", mid(&looks));
 }
 
 /// Give an order and look after it as a model does that takes so long to

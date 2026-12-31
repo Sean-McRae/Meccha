@@ -43,6 +43,12 @@ fn teal(p: &Picture) -> usize {
 #[test]
 fn the_own_pointer_is_seen_on_light_and_dark() {
     let Some(dir) = std::env::var_os("MECCHA_DESK_PICTURES").map(PathBuf::from).filter(|_| asked()) else { return };
+    // On X11 it hung on a second mouse, which programs built on Chromium do
+    // not bear: nothing is drawn there until it has a way of its own.
+    if cfg!(target_os = "linux") && !meccha_desk::open(&backend()).unwrap().beside() {
+        println!("POINTER linux: not drawn beside the person's");
+        return;
+    }
     std::fs::create_dir_all(&dir).unwrap();
     let _app = browser("shade.html").and_then(|(p, args)| run(&p, &args)).expect("a browser");
     std::env::set_var("MECCHA_POINTER_IN_PICTURES", "1");
