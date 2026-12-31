@@ -231,11 +231,39 @@ def read():
     asked.append("end")
 
 
+beat, main = [time.time()], threading.get_native_id()
+
+
+def watch():
+    """Where the window stands, when it has stood still for three seconds."""
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import stands
+    told = 0
+    while True:
+        time.sleep(0.25)
+        if time.time() - beat[0] < 3 or told == beat[0]:
+            continue
+        told = beat[0]
+        print(f"STANDS still since {time.time() - told:.1f} s, {len(sent)} keys", file=sys.stderr, flush=True)
+        for _ in range(2):
+            try:
+                stands.tell(main)
+            except Exception as e:
+                print("STANDS", repr(e), file=sys.stderr, flush=True)
+            time.sleep(1)
+        print("STANDS over" if beat[0] != told else "STANDS and goes on standing", file=sys.stderr, flush=True)
+
+
+sent = ""
+if sys.platform == "win32":
+    threading.Thread(target=watch, daemon=True).start()
 me = Windows() if sys.platform == "win32" else Mac() if sys.platform == "darwin" else X11()
 print(json.dumps({"ready": True}), flush=True)
 threading.Thread(target=read, daemon=True).start()
 sent, last = "", 0
 while True:
+    beat[0] = time.time()
     if time.time() - last > 0.04:
         last = time.time()
         faulthandler.dump_traceback_later(30)
@@ -257,6 +285,7 @@ while True:
         wrong, sent, got = [], "", ""
         # Told only once they are back: what comes next is not mixed with it.
         me.front()
+        beat[0] = time.time()
         print(said, flush=True)
         if what == "end":
             break

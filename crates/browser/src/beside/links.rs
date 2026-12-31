@@ -47,14 +47,6 @@ pub(crate) fn follow(inst: &Arc<BrowserInstance>) {
 }
 
 async fn opens(inst: &Arc<BrowserInstance>, asked: &Value) -> Result<(), String> {
-    // A click of the person's own in the tab before them is as ever.
-    if asked["theirs"] == true {
-        let mut tab = json!({"url": asked["opens"]});
-        if let Some(place) = asked["source"].as_str().and_then(|from| inst.place_of(from)) {
-            tab["browserContextId"] = json!(place);
-        }
-        return inst.cdp().send("Target.createTarget", tab, None).await.map(drop).map_err(|e| e.to_string());
-    }
     // With the logins of the tab it comes from.
     let from = asked["source"].as_str();
     let page = inst.new_page_in(from.and_then(|from| inst.place_of(from)).as_deref(), None).await.map_err(|e| e.to_string())?;

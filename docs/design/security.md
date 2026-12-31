@@ -353,7 +353,8 @@ again before it is taken up; so it is with tabs with logins of their own
 (`new_place`), where a window and its tab are matched by their title.
 What a page opens itself stays behind too. A link to a new tab is opened by
 Meccha (`beside/links.js`, `links.rs`) with the referrer and the logins it would
-have had; `window.open` and `rel=opener` are left to Chrome, since the two pages
+have had; one the person clicks, and one Meccha does not hear of, Chrome opens;
+`window.open` and `rel=opener` are left to Chrome, since the two pages
 may talk to each other (a sign-in window), and the tab is put behind again
 (`beside/worker.js`). On Linux any program may take the keyboard, so there
 Chrome talks to the X server through `beside/stand.rs`, which blanks the
