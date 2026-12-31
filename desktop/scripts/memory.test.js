@@ -103,3 +103,38 @@ test('the physics comes to rest, brings linked nodes together and stays quick wi
     assert.ok(ms < 60, `${ms} ms a step`);
   }
 });
+
+test('a brain: every entry inside it, each kind in one lobe, as few as five and as many as five thousand', async () => {
+  const { hull, inLobes, aroundCore, depth, sizeFor, LOBE_ORDER } = await import('../renderer/js/memory/brain.js');
+  for (const count of [1, 5, 300, 5000]) {
+    const groups = Array.from({ length: count }, (_, i) => (i * i) % 7);
+    const links = Array.from({ length: count }, (_, i) => (i * 7919) % count);
+    const began = process.cpuUsage();
+    const at = inLobes({ count, groups, links: links.length % 2 ? links.slice(1) : links, lobes: LOBE_ORDER.slice(0, 7) });
+    const ms = process.cpuUsage(began).user / 1000;
+    const S = sizeFor(count);
+    const seen = new Set();
+    for (let i = 0; i < count; i += 1) {
+      const p = [at[i * 3] / S, at[i * 3 + 1] / S, at[i * 3 + 2] / S];
+      assert.ok(depth(...p) < 0, `${count}: entry ${i} is outside, at ${p}`);
+      seen.add(p.join());
+    }
+    assert.equal(seen.size, count, 'no two in one place');
+    assert.ok(ms < 1500, `${count} took ${ms} ms`);
+  }
+  // The skin is closed: every edge of a face belongs to an even number of faces.
+  const { faces, folds } = hull();
+  const edges = new Map();
+  const corner = (f) => [0, 1, 2].map((d) => faces[f + d].toFixed(5)).join();
+  for (let f = 0; f < faces.length; f += 18) for (let e = 0; e < 3; e += 1) {
+    const key = [corner(f + e * 6), corner(f + ((e + 1) % 3) * 6)].sort().join('|');
+    edges.set(key, (edges.get(key) || 0) + 1);
+  }
+  assert.ok([...edges.values()].every((n) => n % 2 === 0));
+  assert.ok(folds.length > 0);
+  // Of a project's brain the goal is the core, between the halves, what holds is inside, what fell outside.
+  const shares = Float32Array.from([0, 0.5, 0.5, 0.93, 0.93, 1.27, 0.5, 1.16]);
+  const at = aroundCore({ count: 8, links: [1, 2, 3, 4], shares });
+  const deep = (i) => depth(...[0, 1, 2].map((d) => at[i * 3 + d] / sizeFor(8)));
+  assert.ok(deep(0) < 0.04 && [1, 2, 3, 4, 6].every((i) => deep(i) < 0) && deep(5) > 0 && deep(7) > 0, [0, 1, 2, 3, 4, 5, 6, 7].map(deep).join());
+});

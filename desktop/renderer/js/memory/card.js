@@ -55,6 +55,8 @@ export function card(host, on) {
     shown = node;
     turn += 1;
     const mine = turn;
+    // Drawn anew under the hands: the button that had the focus has it again.
+    const held = host.contains(document.activeElement) ? document.activeElement.textContent : null;
     const words = h('div.mem-whole.selectable', { dir: 'auto' }, isPlace(node) ? node.text : (node.text || '').replace(/^#+\s*/, ''));
     const earlier = h('div');
     const drawEarlier = (before) => before && before.length && clear(earlier).append(h('details.mem-before', h('summary', `What it said before (${before.length})`), before.map((b) => h('p.selectable', { dir: 'auto' }, b.text, h('span.mem-quiet', ` until ${since(b.at || b.until) || 'then'}`)))));
@@ -73,7 +75,7 @@ export function card(host, on) {
         h('div.mem-acts', actions(node, model)),
         h('dl.mem-facts',
           fact('Holds', reach),
-          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : TRUST[node.trust]),
+          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : node.unchecked ? `A helper${node.task ? `, at “${node.task}”` : ''}. Nobody has checked it yet` : TRUST[node.trust]),
           fact('Learned', learned),
           fact('Changed', node.updated ? h('span', { dataset: { tip: fullTime(time(node.updated)) } }, since(node.updated)) : ''),
           fact('Used', node.used ? `${node.used} ${node.used === 1 ? 'time' : 'times'}` : ''),
@@ -85,6 +87,7 @@ export function card(host, on) {
     drawEarlier(node.before);
     host.hidden = false;
     host.scrollTop = 0;
+    if (held !== null) ([...host.querySelectorAll('button')].find((b) => b.textContent === held) || title).focus();
     const line = lineOf(model, 'read', { id: node.id });
     if (line && !isPlace(node) && (node.more || model.scope === 'brain')) whole(line).then(({ answer }) => {
       if (mine !== turn || !answer) return;

@@ -127,7 +127,17 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
             asked.iter().map(|s| format!("> {s}")).collect::<Vec<_>>().join("\n")
         ));
     }
-    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs));
+    // What they asked to be remembered since this chat began is not yet in
+    // the project memory every helper starts with.
+    let loaded = &ctx.runtime.loaded.memory;
+    let mut told: Vec<String> = Vec::new();
+    for root in [super::own::written(&ctx.cwd)[0].clone(), super::global_root(&ctx.config_dir)] {
+        told.extend(super::view::told_lines(&root).into_iter().filter(|line| !loaded.contains(line.trim_start_matches("- "))));
+    }
+    if !told.is_empty() {
+        sections.push(format!("What the person asked to be remembered (keep to it where it bears on your task):\n{}", told.join("\n")));
+    }
+    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
@@ -189,5 +199,11 @@ mod tests {
         ctx.state.rules.hear(wish);
         ctx.state.rules.take(&crate::rules::Named { quotes: vec![wish.into()], answered: true, ..Default::default() }, 1, &[]);
         assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("> Everything is written in French."));
+        // So does what they had remembered since the chat began, in whatever
+        // words the brief is.
+        ctx.state.security.note_user("Remember that I always want metric units.");
+        let claim = serde_json::json!({"action": "claim", "key": "units", "value": "always metric units", "from_user": true, "about": "person"});
+        assert!(!crate::memory::tool::memory_tool(&ctx, &claim).is_error);
+        assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("units: always metric units"));
     }
 }
