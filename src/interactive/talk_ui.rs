@@ -28,6 +28,8 @@ struct Seen {
     notice: String,
     /// Why nothing that is heard counts now.
     deaf: String,
+    /// This computer plays something: it does not listen.
+    plays: bool,
     key: bool,
     /// The key is held, or was pressed and not yet again.
     since: Option<Instant>,
@@ -80,6 +82,7 @@ impl Port for Terminal {
                 true
             }),
             "deaf" => change(|seen| {
+                seen.plays = event["why"] == "plays";
                 seen.deaf = match event["why"].as_str() {
                     Some("speaks") => text("message").replace(" Click or press Esc to interrupt.", ""),
                     _ => text("message"),
@@ -274,9 +277,10 @@ pub(crate) fn row(width: usize, color: bool) -> Option<String> {
         "speaking" => "Speaking",
         "muted" if seen.key => "Microphone off",
         "muted" => "Muted",
+        "listening" if seen.plays => "Not listening",
         _ => "Listening",
     };
-    let open = !matches!(seen.state.as_str(), "muted" | "preparing");
+    let open = !matches!(seen.state.as_str(), "muted" | "preparing") && !seen.plays;
     let mark = theme::paint_hex(if open { theme::MODE_VOICE } else { theme::MUTED }, if open { "●" } else { "○" }, color);
     let level = if open { format!(" {}", theme::paint_hex(theme::MUTED, &bars(&seen.levels), color)) } else { String::new() };
     let keys: &[(&str, &str)] = match (seen.key, seen.state.as_str()) {
@@ -373,6 +377,9 @@ mod tests {
         }
         *seen() = Some(Seen { state: "hearing".into(), live: "one two three four five six".into(), ..Seen::default() });
         assert_eq!(last_words("one two three four five six", 12), "… five six");
+        *seen() = Some(Seen { state: "listening".into(), plays: true, deaf: "This computer is playing something.".into(), ..Seen::default() });
+        let playing = row(160, false).unwrap();
+        assert!(playing.contains("○ Not listening") && playing.contains("is playing something"), "{playing}");
         *seen() = None;
         assert_eq!(row(80, false), None);
     }
