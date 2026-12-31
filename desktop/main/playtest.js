@@ -207,7 +207,7 @@ async function run(win) {
   const check = (name, ok, detail) => {
     const text = typeof detail === 'string' ? detail : detail === undefined ? '' : JSON.stringify(detail);
     checks.push({ name, ok: !!ok, detail: text.slice(0, 2000) });
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `\n     ${text.slice(0, 600)}`}`);
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `\n     ${text.slice(0, 1500)}`}`);
   };
   win.webContents.on('console-message', (event) => {
     if (event.level === 'error') problems.push(event.message);
@@ -618,7 +618,9 @@ async function withScriptedModel(t) {
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');
   await call('sessions.refreshSessions');
-  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', project())).some((s) => s.id === session));
+  const inList = (await call('sessions.allSessionsIn', project())).some((s) => s.id === session);
+  // A chat that is not to be found is the worst there is: say whether the program did not answer, left it out, or the window lost it.
+  check('sessions of the CLI are listed', inList, inList ? '' : { session, reading: await get('m.sessions.reading'), window: await get(`m.sessions.allSessionsIn(${JSON.stringify(project())}).map((s) => s.id)`), program: await bridge('sessionsList').then((r) => ({ ok: r.ok, error: r.error, ids: r.sessions.map((s) => [s.id, s.cwd, s.message_count]) })), files: fs.readdirSync(path.join(process.env.MECCHA_CONFIG_DIR, 'projects'), { recursive: true }).filter((f) => f.endsWith('.jsonl')) });
   await call('removeChat', await get('chat.id'));
   await call('sessions.openSession', session);
   check('a session opens as a chat', await get(`chat && chat.fromCli && m.replyText().includes('HELLO-OK')`), await get('chat'));
