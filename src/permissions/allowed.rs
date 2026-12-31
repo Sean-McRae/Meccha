@@ -102,3 +102,12 @@ fn a_lasting_answer_on_a_change_here_covers_none_elsewhere() {
     e.remember_session("Plugins", &install("one"));
     assert!(allowed(&e, "Plugins", &install("one")) && !allowed(&e, "Plugins", &install("two")));
 }
+
+#[test]
+fn the_rule_saved_for_edits_in_this_folder_stays_in_it() {
+    let (_dir, cwd) = project();
+    let e = engine(&cwd, PermissionMode::Default, &[&SessionGrant::WorkspaceEdits.rule_text()]);
+    let edit = |path: &str| allowed(&e, "Edit", &json!({"file_path": path, "old_string": "a", "new_string": "b"}));
+    assert!(edit("a.rs") && edit("src/deep/a.rs"));
+    assert!(!edit("../beside/a.rs") && !edit(&cwd.join("../a.rs").display().to_string()) && !edit(".git/config"));
+}
