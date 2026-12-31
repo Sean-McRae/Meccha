@@ -18,6 +18,7 @@ renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, ke
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
                       terminal, settings, onboarding, updates, voice, sessions, theme, brand
+                      chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 ```
 
@@ -61,10 +62,11 @@ scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preloa
 ## Shapes
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
-`DEFAULT_PREFS` in `state.js`). Files written by older versions load.
+`DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
+sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions. Files written by older versions load.
 
 ```
-chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned,
+chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
           unread, draft, fromCli?, createdAt, updatedAt }
 user    { role: 'user', text, attachments: [{ path, name, kind: image|file|folder }], at }
 reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, agents?,

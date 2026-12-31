@@ -255,7 +255,7 @@ input[type='search']::-webkit-search-cancel-button {
 
 .segmented > button[aria-selected='true'],
 .segmented > button[aria-checked='true'] {
-  background: var(--raised);
+  background: var(--segment);
   color: var(--text);
   box-shadow: var(--shadow-1);
 }

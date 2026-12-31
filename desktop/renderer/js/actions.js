@@ -16,6 +16,9 @@ export function action(spec) {
 
 export const allActions = () => [...actions.values()].filter((a) => !a.when || a.when());
 
+/** Also those that make no sense right now: for the list of shortcuts. */
+export const everyAction = () => [...actions.values()];
+
 export const getAction = (id) => actions.get(id) || null;
 
 export function runAction(id, ...args) {

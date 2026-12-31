@@ -11,6 +11,7 @@
   --raised: #ffffff;
   --sunken: #f3f3f0;
   --overlay: #ffffff;
+  --segment: #ffffff;
   --scrim: rgba(22, 26, 26, 0.32);
 
   /* State layers, painted over any surface */
@@ -135,6 +136,7 @@
   --raised: #252829;
   --sunken: #171919;
   --overlay: #282b2c;
+  --segment: #454a4b;
   --scrim: rgba(0, 0, 0, 0.5);
 
   --hover: rgba(255, 255, 255, 0.055);

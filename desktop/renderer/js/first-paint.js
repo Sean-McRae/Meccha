@@ -7,5 +7,6 @@
   const wanted = (first.prefs && first.prefs.theme) || 'system';
   const dark = wanted === 'dark' || (wanted === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   root.dataset.theme = dark ? 'dark' : 'light';
+  if (first.prefs && first.prefs.sidebarWidth) root.style.setProperty('--sidebar', `${first.prefs.sidebarWidth}px`);
   if (first.prefs && first.prefs.sidebarCollapsed) root.dataset.sidebar = 'collapsed';
 })();
