@@ -320,8 +320,9 @@ function closeIdle(now = Date.now()) {
 setInterval(closeIdle, 60000).unref();
 
 /** What a session read at its start has changed (trust, the connection): it starts anew when it has nothing to do. */
-function refresh(cwd = null) {
+function refresh(cwd = null, except = null) {
   for (const s of sessions.values()) {
+    if (s.chat === except) continue;
     if (cwd && path.resolve(s.opts.cwd) !== path.resolve(cwd)) continue;
     s.stale = true;
     if (!working(s) && !s.asks.size) close(s, 'idle');
@@ -593,6 +594,10 @@ function installChat() {
   handle('live:get', get);
   handle('live:unqueue', simple(({ id }) => ({ type: 'unqueue', id: text(id, 100) })));
   handle('live:stopTask', simple(({ id }) => ({ type: 'stop', task_id: text(id, 200) })));
+  handle('live:refresh', ({ cwd, except }) => {
+    refresh(typeof cwd === 'string' && cwd ? cwd : null, chatId(except) || null);
+    return { ok: true };
+  });
   handle('live:close', ({ chat }) => {
     const s = running(chat);
     if (s) close(s, 'stopped');

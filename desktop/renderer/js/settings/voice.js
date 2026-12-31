@@ -5,6 +5,8 @@ import { icon } from '../ui/icon.js';
 import { keysEl } from '../ui/keys.js';
 import { getAction } from '../actions.js';
 import { section, row, select, notice, waiting, errorText } from './kit.js';
+import { runLine } from './session.js';
+import { trouble, words } from './facts.js';
 
 const megabytes = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.ceil(bytes / 1e6)} MB`);
 
@@ -18,6 +20,7 @@ export default {
   entries: [
     { id: 'speech', label: 'Speech model', words: 'voice dictation download recognition' },
     { id: 'microphone', label: 'Microphone', words: 'voice input headset sound device' },
+    { id: 'language', label: 'Spoken language', words: 'voice speech english detect' },
   ],
   build(ctx) {
     const ready = h('div.speech-state', { dataset: { setting: 'speech' } }, waiting('Checking voice'));
@@ -112,6 +115,14 @@ export default {
         check();
       }
     });
+    // The program asks which one, step by step.
+    const said = h('div', { role: 'status' });
+    const language = h('button.btn', { type: 'button', onclick: async () => {
+      language.disabled = true;
+      const res = await runLine('/voice settings');
+      language.disabled = false;
+      if (ctx.alive()) clear(said).append(res.ok ? words(res) || '' : trouble(res, 'The language could not be chosen.'));
+    } }, 'Choose');
     drawMicrophones();
     refreshMicrophones();
     if (downloading()) drawProgress();
@@ -120,7 +131,8 @@ export default {
     const dictate = getAction('composer.voice');
     return [
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
-      section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem),
+      section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem,
+        row({ id: 'language', label: 'Spoken language', detail: 'Meccha hears by itself which language you speak. Choose one when it gets that wrong.', control: language }), said),
       dictate && dictate.keys ? section('Shortcut', row({ label: 'Start and stop speaking', control: keysEl(dictate.keys) })) : null,
     ];
   },

@@ -60,7 +60,7 @@ const call = async (name, payload) => {
 };
 
 /** Something is sent to a chat's session: from now on it has these settings. */
-async function toSession(name, chat, payload) {
+export async function toSession(name, chat, payload) {
   const life = lifeOf(chat.id);
   life.chat = chat;
   const start = startOf(chat);
