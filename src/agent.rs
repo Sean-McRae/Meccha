@@ -3548,10 +3548,7 @@ impl Agent {
     /// When the model gives a final answer while its background agents still
     /// run: wait (lending the slot) for the next report or a steer. True when
     /// the turn should continue.
-    /// `told`: of which helpers it was told that nothing is heard of them, and
-    /// their last signs then. Its answer after that is its decision to go
-    /// without them.
-    async fn await_background_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, told: &mut Option<(Vec<String>, u64)>) -> bool {
+    async fn await_background_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let background_state = self.state.clone();
         let parent = self.session_id.clone();
         if crate::tools::registry::has_notices(&parent) {
@@ -3565,7 +3562,7 @@ impl Agent {
             return background_state.background_agents.has_reports(&parent);
         }
         let ids: Vec<String> = helpers.iter().map(|(id, _)| id.clone()).collect();
-        if !monitors && told.as_ref().is_some_and(|(of, signs)| *of == ids && *signs == quiet::signs(&background_state, &ids)) {
+        if !monitors && quiet::told(&background_state, &ids) {
             if background_state.background_agents.has_reports(&parent) {
                 return true;
             }
@@ -3602,7 +3599,6 @@ impl Agent {
             })
             .await;
         if heard == Some(false) {
-            *told = Some((ids.clone(), quiet::signs(&background_state, &ids)));
             let text = quiet::text(&background_state, &helpers, limit);
             self.push_harness_message(tx, format!("{GO_ON_OPEN}\n{text}\n</work_goes_on>"));
         }
@@ -4344,7 +4340,6 @@ impl Agent {
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
         let mut refused_afresh = false;
-        let mut quiet_told = None;
         // From where on the person was told that nothing new comes.
         let mut barren_told = 0usize;
         // The last reply was cut off by an event.
@@ -4941,7 +4936,7 @@ impl Agent {
                 }
                 // Not done while background agents still run: wait (lending the
                 // slot) for the next report, deliver it, and keep going.
-                let more = in_time!(self, self.await_background_reports(tx, &mut quiet_told), {
+                let more = in_time!(self, self.await_background_reports(tx), {
                     heard = told_them(so_far);
                     said.clear();
                     continue
