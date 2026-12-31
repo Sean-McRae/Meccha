@@ -52,7 +52,13 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
     };
     go(&mut s, "read", json!({"action": "state"}), "Greet");
     go(&mut s, "picture of a covered window", json!({"action": "screenshot"}), "Picture ");
-    go(&mut s, "type into a field", json!({"action": "type", "target": "Name", "text": "Ada"}), "Ada");
+    if cfg!(target_os = "linux") {
+        // The person's keyboard before a second one was ever in the window:
+        // what fails here has nothing to do with it.
+        go(&mut s, "real keys at first", json!({"action": "type", "target": "Name", "text": "Kim", "clear": true, "by": "shared"}), "= \"Kim\"");
+        go(&mut s, "and again", json!({"action": "type", "target": "Name", "text": "Lou", "clear": true, "by": "shared"}), "= \"Lou\"");
+    }
+    go(&mut s, "type into a field", json!({"action": "type", "target": "Name", "text": "Ada", "clear": cfg!(target_os = "linux")}), "Ada");
     go(&mut s, "press a button", json!({"action": "click", "target": "Greet"}), "Hello Ada");
     go(&mut s, "clear and type", json!({"action": "type", "target": "Name", "text": "Bob", "clear": true}), "Bob");
     go(&mut s, "aim at a button", json!({"action": "click", "target": "Greet", "by": "mouse"}), "Hello Bob");

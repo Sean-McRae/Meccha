@@ -987,7 +987,8 @@ impl Hands {
                 run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
-                if let (Some(a), Some(b)) = (before, self.trace(run.window, true)) {
+                // Who chose this way has not tried the other.
+                if let (Some(a), Some(b)) = (before.filter(|_| !why.is_empty()), self.trace(run.window, true)) {
                     if a.1 != b.1 || a.0.differs(&b.0) {
                         for kind in ["mouse", "wheel", "keys", "text"].into_iter().filter(|k| uses(step, k)) {
                             self.heeds.entry((run.program.clone(), kind)).or_insert(false);
