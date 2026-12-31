@@ -86,10 +86,10 @@ test('every form leads to something that is there', async () => {
     reply: () => true,
   };
   const wrong = [];
-  for (const [name, { form, target, planned, at }] of Object.entries(FORMS)) {
+  for (const [name, { form, target, at }] of Object.entries(FORMS)) {
     if (at && !there.menu(at)) wrong.push(`${name}: its button is not at ${at}`);
     assert.ok(there[form], `${name}: ${form} is no form`);
-    if (there[form](target) === Boolean(planned)) wrong.push(`${name}: ${form} ${target} ${planned ? 'is there, so no longer planned' : 'does not exist'}`);
+    if (!there[form](target)) wrong.push(`${name}: ${form} ${target} does not exist`);
   }
   assert.deepEqual(wrong, []);
 });
