@@ -129,6 +129,8 @@ All notable changes to Meccha, newest first.
 - **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
 - **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
 - **On Windows, letters can be lost** if Meccha is held up just while it holds Shift, Ctrl or Alt in a window and you go into that same window and type. They may also act as shortcuts there.
+- **On macOS, in a browser, a click on something scrolled out of view may miss.** Scroll to it first. What a long page says it shows can also be wrong there after scrolling.
+- **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
 - **On macOS, a program that hangs can still hold up Meccha's answer about it**, in the worst case for about a minute. And a menu of a very slow program may open while you type.
 - **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
 - **The installers are not signed yet**, so Windows and macOS warn before the first start.
