@@ -162,10 +162,43 @@ fn bands(sound: &[f32]) -> Bands {
 // ── The room ────────────────────────────────────────────────────────────
 
 /// What becomes of its own voice on the way to the microphone.
+#[derive(Clone, Default)]
 struct Room {
     /// So many samples later it begins.
     late: usize,
     shape: Vec<f32>,
+    /// What it makes of what was said in the last second; and what goes on in
+    /// each band after that has ended, soon and long.
+    own: Vec<f32>,
+    soon: Bands,
+    long: Bands,
+}
+
+impl Room {
+    fn others(&self, heard: &[f32], from: usize) -> Vec<f32> {
+        heard[from..].iter().zip(&self.own[from..]).map(|(h, o)| h - o).collect()
+    }
+
+    /// The newest part of its own voice that is heard now.
+    fn hears(&mut self, next: i64, voice: &OwnVoice) {
+        let from = next - (PART + self.late) as i64;
+        let said = voice.said(from - (ROOM - 1) as i64, from + PART as i64);
+        self.own.extend((0..PART).map(|n| said[n..n + ROOM].iter().rev().zip(&self.shape).map(|(s, r)| s * r).sum::<f32>()));
+    }
+
+    /// Decibels above what there may be, on average over the bands.
+    fn measure(&mut self, heard: &[f32], stays: &Bands, rest: &Bands) -> f32 {
+        let from = heard.len().saturating_sub(WINDOW);
+        let (left, own) = (bands(&self.others(heard, from)), bands(&self.own[from..]));
+        let mut sum = 0.0;
+        for band in 0..BANDS {
+            self.soon[band] = (self.soon[band] * 0.75).max(own[band]);
+            self.long[band] = (self.long[band] * 0.89).max(own[band] * 0.03);
+            let may = self.soon[band] * stays[band] * 2.0 + self.long[band] + rest[band] * 4.0 + 1e-10;
+            sum += (10.0 * (left[band] / may).max(1e-9).log10()).clamp(0.0, 12.0);
+        }
+        sum / BANDS as f32
+    }
 }
 
 /// How many samples `heard` comes after `own`, and how clearly.
@@ -226,17 +259,16 @@ pub(crate) struct Apart {
     /// How far `next` was from where the clock wants it, at most, in the last
     /// so many samples: sound comes late or in time, never early.
     off: (usize, i64),
-    /// What was heard, and of it what is its own; the last second.
+    /// What was heard, the last second.
     heard: Vec<f32>,
-    own: Vec<f32>,
-    room: Option<Room>,
+    /// The room as it is known now, and as it was before that: one second in
+    /// between can say too little of it. Somebody is only who is neither.
+    rooms: Vec<Room>,
     /// It speaks where the microphone does not hear it: a headset.
     apart: bool,
-    /// What stays of its own voice, by band; what goes on after it has ended,
-    /// soon and long; and what is there when nobody speaks.
+    /// What stays of its own voice, by band, and what is there when nobody
+    /// speaks.
     stays: Bands,
-    soon: Bands,
-    long: Bands,
     rest: Option<Bands>,
     calm: Bands,
     /// Parts in which its voice sounded since it began to speak.
@@ -253,8 +285,7 @@ pub(crate) struct Apart {
 
 impl Apart {
     pub fn new() -> Apart {
-        let none = [0.0; BANDS];
-        Apart { waits: Vec::new(), next: None, off: (0, i64::MIN), heard: Vec::new(), own: Vec::new(), room: None, apart: false, stays: [UNTRIED; BANDS], soon: none, long: none, rest: None, calm: none, sounded: 0, silent: usize::MAX / 2, parts: 0, fresh: true, left: VecDeque::new() }
+        Apart { waits: Vec::new(), next: None, off: (0, i64::MIN), heard: Vec::new(), rooms: Vec::new(), apart: false, stays: [UNTRIED; BANDS], rest: None, calm: [0.0; BANDS], sounded: 0, silent: usize::MAX / 2, parts: 0, fresh: true, left: VecDeque::new() }
     }
 
     /// Another microphone: another room.
@@ -264,7 +295,7 @@ impl Apart {
 
     /// It knows what its own voice sounds like here.
     pub fn is_ready(&self) -> bool {
-        self.room.is_some() || self.apart
+        !self.rooms.is_empty() || self.apart
     }
 
     /// New sound came. What is not its own of all that is a whole part now.
@@ -285,7 +316,7 @@ impl Apart {
     }
 
     fn others(&self, from: usize) -> Vec<f32> {
-        self.heard[from..].iter().zip(&self.own[from..]).map(|(h, o)| h - o).collect()
+        self.rooms.first().map_or_else(|| self.heard[from..].to_vec(), |room| room.others(&self.heard, from))
     }
 
     /// Holds both sounds together by the clock. How late the loudspeaker is
@@ -317,9 +348,11 @@ impl Apart {
         self.heard.extend_from_slice(part);
         // Longer than the way through the room, and nothing of it is there.
         if self.silent > 100 {
-            self.own.resize(self.heard.len(), 0.0);
-            (self.sounded, self.fresh) = (0, !self.is_ready());
-            (self.stays, self.soon, self.long) = ([UNTRIED; BANDS], [0.0; BANDS], [0.0; BANDS]);
+            (self.sounded, self.fresh, self.stays) = (0, !self.is_ready(), [UNTRIED; BANDS]);
+            for room in &mut self.rooms {
+                room.own.resize(self.heard.len(), 0.0);
+                (room.soon, room.long) = ([0.0; BANDS], [0.0; BANDS]);
+            }
             self.rests();
             self.notes(Some(0.0));
             return;
@@ -327,23 +360,22 @@ impl Apart {
         if self.sounded >= 20 && self.parts.is_multiple_of(EVERY) {
             self.learns(next, voice);
         }
-        let own: Vec<f32> = match &self.room {
-            Some(room) => {
-                let from = next - (PART + room.late) as i64;
-                let said = voice.said(from - (ROOM - 1) as i64, from + PART as i64);
-                (0..PART).map(|n| said[n..n + ROOM].iter().rev().zip(&room.shape).map(|(s, r)| s * r).sum::<f32>()).collect()
-            }
-            None => vec![0.0; PART],
-        };
-        self.own.extend_from_slice(&own);
-        let left = self.is_ready().then(|| self.measure());
+        let rest = self.rest.unwrap_or([2.5e-8; BANDS]);
+        for room in &mut self.rooms {
+            room.hears(next, voice);
+        }
+        let measured = self.rooms.iter_mut().map(|room| room.measure(&self.heard, &self.stays, &rest)).reduce(f32::min);
+        // With a headset nothing of it is there.
+        let left = measured.or_else(|| self.apart.then(|| Room { own: vec![0.0; self.heard.len()], ..Room::default() }.measure(&self.heard, &self.stays, &rest)));
         self.notes(left);
     }
 
     fn notes(&mut self, left: Option<f32>) {
         let old = self.heard.len().saturating_sub(HELD);
         self.heard.drain(..old);
-        self.own.drain(..old);
+        for room in &mut self.rooms {
+            room.own.drain(..old);
+        }
         self.left.push_back(left);
         if self.left.len() > HELD / PART {
             self.left.pop_front();
@@ -363,24 +395,9 @@ impl Apart {
         }
     }
 
-    /// Decibels above what there may be, on average over the bands.
-    fn measure(&mut self) -> f32 {
-        let from = self.heard.len().saturating_sub(WINDOW);
-        let (left, own) = (bands(&self.others(from)), bands(&self.own[from..]));
-        let rest = self.rest.unwrap_or([2.5e-8; BANDS]);
-        let mut sum = 0.0;
-        for band in 0..BANDS {
-            self.soon[band] = (self.soon[band] * 0.75).max(own[band]);
-            self.long[band] = (self.long[band] * 0.89).max(own[band] * 0.03);
-            let may = self.soon[band] * self.stays[band] * 2.0 + self.long[band] + rest[band] * 4.0 + 1e-10;
-            sum += (10.0 * (left[band] / may).max(1e-9).log10()).clamp(0.0, 12.0);
-        }
-        sum / BANDS as f32
-    }
-
     /// Works the room out from the last second.
     fn learns(&mut self, next: i64, voice: &OwnVoice) {
-        // `heard` holds the newest part already, `own` does not.
+        // `heard` holds the newest part already, the rooms' own do not.
         let len = self.heard.len().min(KEEP);
         let heard = &self.heard[self.heard.len() - len..];
         let first = next - len as i64;
@@ -391,13 +408,15 @@ impl Apart {
         }
         let (late, sure) = lateness(&own, heard);
         if sure < SURE {
-            self.apart |= self.room.is_none() && self.sounded >= 60 && self.is_calm();
+            self.apart |= self.rooms.is_empty() && self.sounded >= 60 && self.is_calm();
             return;
         }
         self.apart = false;
         let late = late.saturating_sub(LEAD);
-        let (late, shape, steps) = match self.room.take() {
-            Some(room) => (if room.late.abs_diff(late) <= 8 { room.late } else { late }, room.shape, 5),
+        self.rooms.truncate(1);
+        let before = self.rooms.pop();
+        let (late, shape, steps) = match &before {
+            Some(room) => (if room.late.abs_diff(late) <= 8 { room.late } else { late }, room.shape.clone(), 5),
             None => (late, vec![0.0; ROOM], 12),
         };
         let from = first - late as i64;
@@ -424,11 +443,12 @@ impl Apart {
             }
         }
         // And what the last moments were with the room as it is known now.
-        let known = self.own.len();
-        let end = len - PART;
-        let count = end.min(known);
-        self.own[known - count..].copy_from_slice(&made[end - count..end]);
-        self.room = Some(Room { late, shape });
+        let mut room = before.clone().unwrap_or_else(|| Room { own: vec![0.0; self.heard.len() - PART], ..Room::default() });
+        let known = room.own.len();
+        room.own[known + PART - len..].copy_from_slice(&made[..len - PART]);
+        (room.late, room.shape) = (late, shape);
+        self.rooms.push(room);
+        self.rooms.extend(before);
     }
 
     /// It speaks, and the microphone hears no more than when it does not.
@@ -474,6 +494,7 @@ fn median(mut all: Vec<f32>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::Resampler;
 
     /// The same numbers every time, from -1 to 1.
     struct Dice(u64);
@@ -567,7 +588,8 @@ mod tests {
     ];
 
     /// Meccha says `own` after a second of silence, and somebody else says
-    /// `person`. When somebody was noticed, and what was heard of them then.
+    /// `person`. When somebody was noticed, each a doubt as if nobody had been
+    /// there, and what was heard of them the first time.
     fn stands(hall: Hall, own: &[f32], person: &[f32]) -> (Vec<usize>, Vec<f32>) {
         let (voice, mut apart, mut dice) = (OwnVoice::default(), Apart::new(), Dice(3));
         let mut said = vec![0.0; RATE];
@@ -585,7 +607,8 @@ mod tests {
             let sound: Vec<f32> = (end - PART..end).map(|n| room[n] + person.get(n).unwrap_or(&0.0) + 0.0002 * dice.next()).collect();
             let shaken = ((dice.next() + 1.0) * 70.0) as i64;
             apart.hear_at(end as i64 + shaken, &sound, &voice);
-            if apart.is_somebody(0) {
+            if noticed.last().is_none_or(|last| end - last > 2 * RATE) && apart.is_somebody(voice.doubts()) {
+                voice.doubt();
                 noticed.push(end);
                 if heard.is_empty() {
                     heard = apart.since_they_began();
@@ -628,6 +651,67 @@ mod tests {
         took.sort_unstable();
         println!("noticed after {} ms, at worst {} ms", took[took.len() / 2], took[took.len() - 1]);
         assert!(took[took.len() / 2] <= 200 && took[took.len() - 1] <= 700, "{took:?}");
+    }
+
+    /// The rooms of the trial, each with the loudspeaker as loud as the person
+    /// and 10 dB louder, with real voices where there are some
+    /// (`.github/workflows/talk.yml`): how often nobody is taken for somebody,
+    /// and how soon somebody is noticed.
+    #[test]
+    fn a_whole_conversation_in_every_room() {
+        let (Ok(answer), Ok(questions)) = (std::env::var("MECCHA_EARS_SPEECH"), std::env::var("MECCHA_TALK_SPEECH")) else { return println!("not run: no voices") };
+        let read = |path: std::path::PathBuf| {
+            let (rate, sound) = crate::talk::mouth::wave(&std::fs::read(path).unwrap()).unwrap();
+            let sound = Resampler::new(rate).push(&sound);
+            let loud = 0.1 / power(&sound).sqrt();
+            let from = sound.iter().position(|s| s.abs() * loud > 0.02).unwrap();
+            sound[from..].iter().map(|s| s * loud).collect::<Vec<f32>>()
+        };
+        let answer = read(answer.into());
+        let mut questions: Vec<_> = std::fs::read_dir(questions).unwrap().map(|file| file.unwrap().path()).collect();
+        questions.sort();
+        let questions: Vec<Vec<f32>> = questions.into_iter().map(read).collect();
+        let mut own = Vec::new();
+        for _ in 0..4 {
+            own.extend_from_slice(&answer);
+            own.extend(vec![0.0; RATE * 5 / 2]);
+        }
+        let mut table = String::from("| room | loudspeaker | nobody taken for somebody, at s | in s of its voice | listens only when silent | somebody noticed after ms | not within 1.5 s |\n|---|---|---|---|---|---|---|\n");
+        let (mut wrong, mut gave_up, mut took, mut never) = (0, 0, Vec::new(), 0);
+        for (hall, louder) in HALLS[..4].iter().flat_map(|hall| [(hall, 1.0), (hall, 3.16)]) {
+            let hall = Hall { loud: louder, ..*hall };
+            let (noticed, _) = stands(hall, &own, &[]);
+            let mut late = Vec::new();
+            let mut missed = 0;
+            for (n, words) in questions.iter().enumerate().take(6) {
+                // Known by then, and somewhere in the middle of it.
+                let from = RATE * (4 + n) + n * RATE / 7;
+                let mut person = vec![0.0; from];
+                person.extend_from_slice(words);
+                let (noticed, _) = stands(hall, &answer[..(from + RATE).min(answer.len())], &person);
+                match noticed.iter().find(|at| **at > from && **at < from + RATE * 3 / 2) {
+                    Some(at) => late.push((at - from) * 1000 / RATE),
+                    None => missed += 1,
+                }
+            }
+            late.sort_unstable();
+            let given_up = noticed.len() >= 3;
+            let at: Vec<String> = noticed.iter().map(|at| format!("{:.1}", *at as f32 / RATE as f32 - 1.0)).collect();
+            table += &format!("| {} ms, fades in {} ms | {} | {} | {} | {} | {late:?} | {missed} |\n", hall.late, hall.fades, if louder > 1.0 { "10 dB louder" } else { "as loud" }, at.join(" "), 4 * answer.len() / RATE, if given_up { "yes" } else { "no" });
+            wrong += noticed.len();
+            gave_up += usize::from(given_up);
+            never += missed;
+            took.extend(late);
+        }
+        took.sort_unstable();
+        table += &format!("\nNobody taken for somebody {wrong} times; given up in {gave_up} of 8. Somebody noticed after {} ms, at worst {} ms, {never} times not within 1.5 s.\n", took[took.len() / 2], took[took.len() - 1]);
+        println!("{table}");
+        if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
+            writeln!(file, "### Its own voice in eight rooms, {}\n\n{table}", std::env::consts::OS).unwrap();
+        }
+        assert!(gave_up == 0, "{table}");
     }
 
     /// Ten times a second beside everything else.

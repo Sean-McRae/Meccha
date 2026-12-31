@@ -234,8 +234,8 @@ not beside a `dictate`: there is one microphone.
   falls silent in the middle of the word (`spoken` with `heard` below 1). A message or
   an answer ends what it was saying, and the model is told how far that was heard;
   "mhm", or nothing at all, and it goes on (`speaks` with the same `n`). After being
-  wrong three times in a row it listens only when it is silent (`deaf`). A yes said
-  over its voice allows nothing.
+  wrong three times it listens only when it is silent (`deaf`), until it has spoken
+  for a minute more. A yes said over its voice allows nothing.
 - Who goes on within four seconds of their last word may only have stopped to think:
   the model is told so with that message, with both parts as one.
 - While this computer plays anything else, and half a second after, nothing that is

@@ -391,7 +391,7 @@ impl<P: Parts> Engine<P> {
                 }
                 deaf.begins(why, cut);
                 let ready = |own: &OwnVoice| own.doubts() < DOUBTS && other.is_none() && apart.as_ref().is_some_and(Apart::is_ready);
-                let learns = |own: &OwnVoice| apart.is_some() && own.began().is_some_and(|began| began.elapsed() < LEARNS);
+                let learns = |own: &OwnVoice| apart.is_some() && own.doubts() < DOUBTS && own.began().is_some_and(|began| began.elapsed() < LEARNS);
                 match &options.own {
                     // Its own voice hides nobody where it is told apart.
                     Some(own) if why == Covered::OwnVoice && ready(own) => {

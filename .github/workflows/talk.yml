@@ -70,6 +70,7 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
       - run: cargo test --locked -p meccha-voice --test whole_way --no-run
+      - run: cargo test --locked -p meccha-voice --lib --no-run
       # The machines differ, and the speech model with them by more than half.
       - run: grep -m1 "model name" /proc/cpuinfo; grep -m1 -o "avx512[a-z_]*" /proc/cpuinfo || echo "no avx512"
       - name: Question and answer
@@ -99,6 +100,7 @@ jobs:
           pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20 source_dont_move=true sink_dont_move=true
           pactl list short source-outputs; pactl list short sink-inputs; pactl list short sources
           timeout -k 10 600 cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
+          timeout -k 10 900 cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
           timeout -k 10 1200 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"
@@ -190,6 +192,8 @@ jobs:
           export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
           node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
           exit ${PIPESTATUS[0]}
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
       - if: ${{ !cancelled() }}

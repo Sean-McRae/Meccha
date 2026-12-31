@@ -20,6 +20,8 @@ const SAME: Duration = Duration::from_secs(1);
 
 /// So much of what it said is kept, in samples.
 const KEPT: i64 = 3 * RATE as i64;
+/// After so much speaking without a mistake one is forgiven.
+const FORGIVES: u32 = 60 * RATE as u32;
 /// After such a gap in what the loudspeaker is given it begins anew.
 const GAP: i64 = RATE as i64 / 20;
 
@@ -39,13 +41,15 @@ pub struct OwnVoice {
     line: Mutex<Line>,
     /// The first sample of the line.
     zero: Instant,
-    /// So often it took something for the person, and nobody had spoken.
+    /// So often it took something for the person, and nobody had spoken; and
+    /// how much it has said since then.
     doubts: AtomicU32,
+    since: AtomicU32,
 }
 
 impl Default for OwnVoice {
     fn default() -> OwnVoice {
-        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0) }
+        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0), since: AtomicU32::new(0) }
     }
 }
 
@@ -75,6 +79,10 @@ impl OwnVoice {
         let Some((_, change)) = change else { return };
         let sound = change.push(sound);
         *end += sound.len() as i64;
+        if self.since.fetch_add(sound.len() as u32, SeqCst) > FORGIVES {
+            self.since.store(0, SeqCst);
+            let _ = self.doubts.fetch_update(SeqCst, SeqCst, |doubts| doubts.checked_sub(1));
+        }
         kept.extend(sound);
         let old = kept.len().saturating_sub(KEPT as usize);
         kept.drain(..old);
@@ -99,6 +107,7 @@ impl OwnVoice {
     /// It fell silent for somebody, and nobody had spoken.
     pub fn doubt(&self) {
         self.doubts.fetch_add(1, SeqCst);
+        self.since.store(0, SeqCst);
     }
 
     /// It fell silent for somebody, and they spoke.
