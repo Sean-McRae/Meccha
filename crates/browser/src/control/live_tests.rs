@@ -383,8 +383,11 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
         .spawn()
         .unwrap();
     assert!(wait_until(|| !processes_with(&needle).is_empty(), 20).await, "the orphan never started");
-    let killed = stop::sweep_orphaned_profile_dirs(&ProfileNaming::Port(port), &std::env::temp_dir(), Some(&persistent));
-    assert!(killed >= 1, "nothing killed");
+    // Chrome starts through a script that turns into the browser, and in that
+    // instant its command line reads empty: look again. A real leftover has
+    // long been running.
+    let sweep = || stop::sweep_orphaned_profile_dirs(&ProfileNaming::Port(port), &std::env::temp_dir(), Some(&persistent)) >= 1;
+    assert!(wait_until(sweep, 5).await, "nothing killed");
     let _ = orphan.wait();
     assert!(wait_until(|| processes_with(&needle).is_empty(), 10).await, "orphaned Chrome survived the boot sweep");
     // The next daemon on that profile starts cleanly.
