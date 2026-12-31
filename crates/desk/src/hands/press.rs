@@ -566,7 +566,7 @@ mod tests {
     fn recipients_beside_a_field_are_read_with_it() {
         let n = |depth: usize, role: &str, name: &str, x: i32, y: i32| Node { id: format!("{role}{x}.{y}"), depth, role: role.into(), name: name.into(), rect: Rect::new(x, y, 80, 20), ..Node::default() };
         let tall = |n: Node| Node { rect: Rect { h: 400, ..n.rect }, ..n };
-        let nodes = vec![
+        let nodes = [
             n(0, "window", "Letter", 0, 0),
             tall(n(1, "list", "Folders", 0, 40)),
             n(2, "list item", "Inbox", 0, 40),

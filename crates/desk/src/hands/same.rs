@@ -4,6 +4,7 @@
 //! control is known by itself and by what it stands with, and it is looked at
 //! once more right before anything is done to it.
 
+use super::press::Seen;
 use super::*;
 use crate::view::{says, ROWS};
 
