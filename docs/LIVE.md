@@ -251,3 +251,26 @@ Lines that stand for what a page or a picker does, beside those `/help all` list
   held action does not carry it out: it begins a turn, in which the agent looks
   again and does it if it still is what was approved, or asks anew
 - `/voice set microphone|language|send|waveform VALUE`
+
+## `memory_graph`
+
+A node: `id`; `kind` (`asked`, `told`, `fact`, `note`, `learned`, `decision`,
+`question`, `dead_end`, `conflict`, `research`, `method`, `skill`; of a chat
+`rule`, `chat_fact`, `to_self`, `failed`, `summary`; of a brain any word; and
+`source`, `chat`, `folder` for a place that several entries share); `text`, and
+`more: true` when `memory_entry` has more of it; `about`; `reach` (`everywhere`,
+`folder`, `chat`, `brain`); `folder`, a key of `folders`; `trust` (`person`: their
+own words, `own`: Meccha noted it, `outside`: from a page or file); `created`,
+`updated`, `used`, `used_at`; `doubtful`: why it should be looked at; `learned`;
+`before`; `can`: what may be done to it. A field that has nothing to say is left
+out. In a brain also `state` (`open`, `under test`, `holds`, `refuted`,
+`dormant`), `why`, `by`, `seen_in`, and `gone` for one that was struck.
+
+A link: `from`, `to`, `kind`, `why`. Each stands for something that is so:
+`derived`, `mentions`, `source`, `chat`, `folder`, `replaces`, `contradicts`,
+`linked` (by the person); in a brain the words it was linked with. Only `similar`
+is a guess from words alike, at most three for one node; draw it otherwise.
+
+`do` has the command of each act, once for all nodes: `"forget": "/memory forget
+{id}"`. Fill in `{id}`, `{to}` and `{words}`. `move` in `can` means `everywhere` and
+`folder`. The answer is made without a model and may be asked for during a turn.
