@@ -16,6 +16,7 @@ All notable changes to Meccha, newest first.
 - In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
 - When it watches several things in the app, each stands by its name above the message box and can be ended alone; "Stop all" ends them together.
 - The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
+- **Known limit when Meccha listens on a Mac:** now and then a short piece of the sound is missing, seldom more than a second, and Meccha does not notice.
 
 ### Pictures as evidence
 - **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
@@ -51,7 +52,12 @@ All notable changes to Meccha, newest first.
 - **What you type does not go into a menu that Meccha opens.** Where the entries of a menu could not be read while it was shut, it was opened on macOS while you typed. Now it stays shut, and the agent hears why and what else it can do.
 - **What you type stays yours while Meccha holds a key, on Windows.** When Meccha was held up just while it held Ctrl, Shift or Alt in a window, and you went into that same window, your letters were lost. A held key now has a thread of its own that waits for nobody and lets go as soon as you come. Nor does Meccha share the input of the window you are in any more to bring another to the front.
 - **Keys for a program that hangs are not waited for, on Windows.** Meccha says within a second that it does not answer and that nothing was pressed. Before, that took up to 19 seconds.
-- **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. Where Meccha did not get to a control, it says so and has pressed nothing.
+- **A click by place in a moving list goes to the row that was seen.** A program says where a row is before it has drawn it there, and in that moment the row that had just moved in could get the click. Meccha now keeps with each picture which row stood where, and compares before it presses: it follows the row it saw, or presses nothing and says so.
+- **A row that has moved on is found again on Windows.** Clicks by a picture a few seconds old were nearly always held back there, because the desktop behind shines through the frame of a window.
+- **Choosing from a list on a Mac takes no letters from you.** While a list that Meccha opened is open, what you type goes on to the window you are in, and Meccha waits for no pause of yours.
+- **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. On a Mac, a look at a list that goes on without an end takes 1.5 s as a rule and 2.5 s at worst. Where Meccha did not get to a control, it says so and has pressed nothing.
+- **Known limit: a checkbox on a web page in Chrome on a Mac.** Chrome can take the press, do nothing, and not tell whether the box is checked. Meccha then says that it does not know, and does not press again by itself.
+- **Known limit when Meccha has to borrow your keyboard:** a few programs only take real key presses. A letter you type in just that moment can go into its window.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.

@@ -102,7 +102,7 @@ const games = {
         const [w, h, round, color] = [[64, 30, 4, "#666"], [42, 42, 21, "#ff8c1a"], [36, 36, 18, "#ff8c1a"]][o.kind];
         // From when it is painted, which is in the next frame.
         requestAnimationFrame((t) => (b.shown = t));
-        b.textContent = "Buy"; b.onmousedown = (e) => { if (!o.done) this.said[o.kind].push(Math.max(0, Math.round(performance.now() - (b.shown ?? performance.now())))); o.done = true; };
+        b.textContent = "Buy"; b.onmousedown = (e) => { const at = e.timeStamp; if (!o.done) this.said[o.kind].push(Math.max(0, Math.round(at - (b.shown ?? at))), Math.round((performance.timeOrigin + at) % 1e8), Math.round(performance.now() - at)); o.done = true; };
         b.style.cssText = `position:absolute;box-sizing:border-box;padding:0;left:${at.x + o.x - w / 2}px;top:${at.y + o.y - h / 2}px;width:${w}px;height:${h}px;border:0;border-radius:${round}px;background:${color};color:${o.kind ? color : "#fff"}`;
         document.body.append(b);
       }
@@ -111,7 +111,8 @@ const games = {
       return this.n >= 100 && !this.it;
     },
     // For the title: hit, not clicked, and for each look how long the pressed
-    // ones had been there, in ms.
+    // ones had been there for the page, when that was, and how much later the
+    // page heard of it, in ms.
     end() { return this.score.concat(this.said.flatMap((all) => [-1, ...all])); },
     draw() { if (this.it && !this.it.done) disc(this.it.x, this.it.y, 18, "#ff8c1a"); },
   },

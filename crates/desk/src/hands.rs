@@ -337,6 +337,8 @@ struct Shot {
     whole: Option<Picture>,
     frame: Frame,
     at: Instant,
+    /// Which of several alike stood where when it was taken.
+    names: meant::Names,
 }
 
 /// Where something is done.
@@ -2939,6 +2941,20 @@ impl Hands {
 
     /// Open a list and take the entry that is called so.
     fn choose(&mut self, run: &mut Run, place: &mut Place, text: &str) -> Result<()> {
+        let mut left = false;
+        let done = self.choose_from(run, place, text, &mut left);
+        if left {
+            // It does not stay open, however this ended.
+            if let (Err(_), Some(line)) = (&done, &place.line) {
+                let _ = self.desk.act(&line.node, &Act::Open(false));
+            }
+            self.desk.leave_keys(None)?;
+        }
+        done
+    }
+
+    /// `left`: what the person types goes to their own window meanwhile.
+    fn choose_from(&mut self, run: &mut Run, place: &mut Place, text: &str, left: &mut bool) -> Result<()> {
         let session = run.ask.session.clone();
         let line = place.line.clone().unwrap_or_default();
         // Some have what is chosen as their name.
@@ -2978,6 +2994,9 @@ impl Hands {
         let (seen, hidden): (HashSet<String>, HashSet<String>) = (before.lines.into_iter().map(|l| l.node).collect(), before.away.into_iter().map(|l| l.node).collect());
         self.front(run, &place.window)?;
         if grabs {
+            *left = self.desk.leave_keys(Some(place.window.id))?;
+        }
+        if grabs && !*left {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
         }
         // Without the keyboard in it an opened list takes no choice. One that
@@ -3034,7 +3053,8 @@ impl Hands {
                     if self.desk.node(&line.node)?.is_none_or(|n| n.open != Some(true)) {
                         // Some say yes to a choice and keep what they had: they
                         // take its name from the keyboard.
-                        let end = Instant::now() + Duration::from_millis(250);
+                        // Others show it only when they are done closing.
+                        let end = Instant::now() + Duration::from_millis(if *left { 1_000 } else { 250 });
                         let mut now = shows(self)?.0;
                         while now == had && squash(&hit.name) != had && Instant::now() < end {
                             self.pause(run, 30)?;
@@ -3596,6 +3616,7 @@ impl Hands {
     fn give(&mut self, session: &str, picture: Picture, area: Rect, window: Option<&Window>) -> Picture {
         let whole = (picture.w.max(picture.h) > SIDE).then(|| picture.clone());
         let small = picture.within(SIDE);
+        let names = window.map(|w| self.names(w)).unwrap_or_default();
         let frame = Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) };
         let private = window.is_none() && self.private(&area);
         let of = window.map_or(String::new(), |w| if w.title.is_empty() { w.program.clone() } else { format!("{} \"{}\"", w.program, cap(&w.title, 80)) });
@@ -3610,7 +3631,7 @@ impl Hands {
             let words = words.collect();
             s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words, aside: false });
         }
-        s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now() });
+        s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now(), names });
         // Whoever looks often still means one of half a minute ago.
         let bytes = |o: &Shot| o.picture.rgb.len() + o.whole.as_ref().map_or(0, |p| p.rgb.len());
         let mut size: usize = s.shots.iter().map(bytes).sum();
@@ -4671,6 +4692,11 @@ mod tests {
         next: Option<Vec<Node>>,
         /// An open list takes the person's keyboard.
         greedy: bool,
+        /// What the person types can go its own way then, and whether it does.
+        leaves: bool,
+        left: bool,
+        /// So many pictures more still show these controls.
+        undrawn: (usize, Vec<Node>),
         /// A list that gets a new row every so many milliseconds, whose rows
         /// hand their controls on; since when, and how many so far.
         beat: Option<(Instant, u64, i32)>,
@@ -4807,10 +4833,16 @@ mod tests {
         fn grabs(&mut self, id: &str) -> Result<bool> {
             Ok(self.0.borrow().greedy && matches!(id, "m" | "c"))
         }
+        fn leave_keys(&mut self, opens: Option<u64>) -> Result<bool> {
+            let mut s = self.0.borrow_mut();
+            s.left = s.leaves && opens.is_some();
+            Ok(s.leaves)
+        }
         fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
             self.goes_on();
             let mut s = self.0.borrow_mut();
-            s.acts.push(format!("{id} {act:?}"));
+            let left = if s.left { " beside their keys" } else { "" };
+            s.acts.push(format!("{id} {act:?}{left}"));
             if let (Act::Press, Some(at), true) = (act, id.strip_prefix('b'), s.beat.is_some()) {
                 let row = s.nodes.iter().find(|n| n.id == format!("t{at}")).map(|n| n.name.clone()).unwrap_or_default();
                 s.rows.push(row);
@@ -4822,6 +4854,15 @@ mod tests {
                     s.turned.push((at, id.into()));
                 }
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
+                Act::Open(open) if s.leaves => {
+                    s.nodes.retain(|n| !matches!(n.id.as_str(), "e1" | "e2"));
+                    s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.open = Some(*open));
+                    if *open {
+                        for (id, name, y) in [("e1", "Blue", 420), ("e2", "Red", 440)] {
+                            s.nodes.push(Node { id: id.into(), depth: 2, role: "menu item".into(), name: name.into(), can: vec![Can::Press], rect: Rect::new(10, y, 80, 20), ..Node::default() });
+                        }
+                    }
+                }
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
                 Act::Press if s.next.is_some() => s.nodes = s.next.take().unwrap_or_default(),
                 Act::Press => s.nodes.push(Node { id: "done".into(), depth: 1, role: "text".into(), name: "Saved it".into(), ..Node::default() }),
@@ -4836,6 +4877,12 @@ mod tests {
         }
         fn capture(&mut self, area: Rect) -> Result<Picture> {
             let mut p = Picture::new(area.w as u32, area.h as u32);
+            let late = {
+                let mut s = self.0.borrow_mut();
+                let is = s.undrawn.0 > 0;
+                s.undrawn.0 = s.undrawn.0.saturating_sub(1);
+                is.then(|| s.undrawn.1.clone())
+            };
             let game = self.0.borrow().game;
             if let Some((ball, paddle)) = game {
                 let mut s = self.0.borrow_mut();
@@ -4876,7 +4923,7 @@ mod tests {
                 p.rgb.iter_mut().take(3_000).for_each(|b| *b = 200);
             }
             // Of the eighty rows each looks different.
-            for t in s.nodes.iter().filter(|n| s.crowd.is_some() && n.id.starts_with('t')) {
+            for t in late.as_ref().unwrap_or(&s.nodes).iter().filter(|n| s.crowd.is_some() && n.id.starts_with('t')) {
                 let n = t.id[1..].parse::<u32>().unwrap();
                 let color = [60 + n % 8 * 24, 60 + n / 8 % 8 * 24, 60 + n / 64 % 8 * 24].map(|c| c as u8);
                 let r = Rect::new(t.rect.x - area.x, t.rect.y - area.y, t.rect.w, t.rect.h).meet(&Rect::new(0, 0, area.w, area.h));
@@ -5408,6 +5455,38 @@ mod tests {
         }
     }
 
+    /// A program says where its rows are before it has drawn them there. The
+    /// row that has just moved in is not taken for the one that is still to be
+    /// seen at that place: it is waited for the drawing, or nothing is done.
+    #[test]
+    fn a_row_that_is_not_drawn_yet_is_not_taken_for_another() {
+        for late in [3, 1_000_000] {
+            let (mut h, d) = desk();
+            crowd(&d, 139);
+            {
+                let mut s = d.0.borrow_mut();
+                (s.crowd, s.tells, s.beat) = (Some(0), true, Some((Instant::now(), 3_600_000, 0)));
+            }
+            // It goes on, as two looks tell.
+            call(&mut h, json!({"action": "state", "window": "Letter"}));
+            crowd(&d, 140);
+            call(&mut h, json!({"action": "state", "window": "Letter"}));
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            {
+                let mut s = d.0.borrow_mut();
+                s.undrawn = (late, s.nodes.clone());
+            }
+            crowd(&d, 141);
+            let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69}));
+            let rows = d.0.borrow().rows.clone();
+            if late == 3 {
+                assert!(!r.error && rows == ["Request 139"], "{rows:?}: {}", r.text);
+            } else {
+                assert!(r.error && r.text.contains("showed another one than") && rows.is_empty(), "{rows:?}: {}", r.text);
+            }
+        }
+    }
+
     /// A list that was read before is not read again for a press by place,
     /// and not for the answer that what was meant is gone.
     #[test]
@@ -5579,6 +5658,35 @@ mod tests {
         let s = d.0.borrow();
         assert!(s.acts.contains(&"c2 Press".to_string()) && s.acts.contains(&"m1 Press".to_string()), "{:?}", s.acts);
         assert!(!s.acts.iter().any(|a| a.contains("Open") || a == "m Press"), "{:?}", s.acts);
+    }
+
+    /// Entries that are there only while it is open: what they type meanwhile
+    /// goes to their own window, from before it opens until it is shut, also
+    /// when nothing comes of it.
+    #[test]
+    fn what_they_type_while_a_list_is_open_goes_to_their_window() {
+        for value in ["Blue", "Green"] {
+            let (mut h, d) = desk();
+            {
+                let mut s = d.0.borrow_mut();
+                (s.greedy, s.leaves, s.idle) = (true, true, Some(0));
+                s.nodes.push(Node { id: "c".into(), depth: 1, role: "combo box".into(), name: "Color".into(), value: Some("Red".into()), can: vec![Can::Open], open: Some(false), rect: Rect::new(10, 400, 80, 20), ..Node::default() });
+                let mut next = s.nodes.clone();
+                next.iter_mut().filter(|n| n.id == "c").for_each(|n| n.value = Some("Blue".into()));
+                s.next = Some(next);
+                s.windows.iter_mut().for_each(|w| w.front = w.id == 2);
+            }
+            let began = Instant::now();
+            let r = call(&mut h, json!({"action": "set", "target": "Color", "value": value}));
+            let s = d.0.borrow();
+            assert_eq!((r.error, s.left), (value == "Green", false), "{}", r.text);
+            assert!(r.text.contains(if r.error { "It has: \"Blue\"" } else { "Chose \"Blue\"" }), "{}", r.text);
+            let opened = s.acts.iter().position(|a| a == "c Open(true) beside their keys").unwrap_or_else(|| panic!("{:?}: {}", s.acts, r.text));
+            assert!(s.acts[opened..].iter().all(|a| a.ends_with("beside their keys")) && s.steps.is_empty(), "{:?}", s.acts);
+            assert_eq!(s.acts.last().map(String::as_str), Some(if r.error { "c Open(false) beside their keys" } else { "e1 Press beside their keys" }), "{:?}", s.acts);
+            // For a pause of theirs nobody waits.
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        }
     }
 
     /// What is out of view may not be read yet when it is needed.

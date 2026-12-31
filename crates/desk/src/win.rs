@@ -902,6 +902,13 @@ impl Drop for Board {
     }
 }
 
+/// Whatever ends the work here: nothing stays held.
+impl Drop for Windows {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl Desk for Windows {
     fn kind(&self) -> &'static str {
         "Windows"

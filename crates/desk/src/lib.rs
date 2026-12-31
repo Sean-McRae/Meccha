@@ -459,6 +459,13 @@ pub trait Desk {
         let _ = id;
         Ok(false)
     }
+    /// From now on what the person types goes to the window they are in, also
+    /// while a list is open in the window `opens`; none: no longer. False: that
+    /// cannot be done here.
+    fn leave_keys(&mut self, opens: Option<u64>) -> Result<bool> {
+        let _ = opens;
+        Ok(false)
+    }
     /// Whether this window takes such a step when it is handed to it alone.
     /// `node`: the control the keys are for.
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
