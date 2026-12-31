@@ -40,7 +40,7 @@ pub enum Step {
     Text(LiveText),
     Notice(Option<Notice>),
     /// From now on the computer plays something, or nothing any more.
-    Plays(bool),
+    Plays(Beside),
     /// A halt after what was said since the last [`Step::Said`].
     SoFar,
     /// One thing is said to its end, where listening goes on.
@@ -184,7 +184,7 @@ impl Backend for Script {
                     let began = stage.began.take().unwrap_or_else(std::time::Instant::now);
                     out.send(Event::Said(Transcript { beside: stage.beside, ..said.clone() }, began));
                 }
-                Step::Plays(sounds) => stage.beside = if *sounds { Beside::Sounds } else { Beside::Silent },
+                Step::Plays(sounds) => stage.beside = *sounds,
                 Step::Notice(notice) => out.send(Event::Notice(notice.clone())),
                 Step::Fail(error) => return out.fail(error.clone(), stage.live.text()),
             }

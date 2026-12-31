@@ -359,6 +359,14 @@ fn hears_what_is_played() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>
     }))
 }
 
+/// What a Mac gives that was not told to let Meccha hear.
+fn hears_only_silence() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String> {
+    Ok(Box::new(|| {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(vec![0.0; 160])
+    }))
+}
+
 /// A room: what is played comes back to the microphone after `late`.
 #[derive(Clone)]
 struct Room {
@@ -417,6 +425,9 @@ impl Parts for Room {
 enum Plays {
     /// Meccha's own answer, where it is not known what else is played.
     Own,
+    /// The same where that is heard, and where the system gives only silence.
+    OwnHeard,
+    OwnNotHeard,
     Film,
     /// A film that begins while the person speaks.
     FilmOverThem,
@@ -430,7 +441,11 @@ async fn beside(what: Plays, late: u64) -> Vec<Event> {
     let own = Arc::<talk::own_voice::OwnVoice>::default();
     let (tell, _told) = tokio::sync::mpsc::unbounded_channel();
     let says = talk::says::Says::new(Box::new(Second), Box::new(|_| Ok(Box::new(Loud(Instant::now())))), tell, own.clone());
-    let played: Option<capture::echo::Played> = (what != Plays::Own).then_some(hears_what_is_played);
+    let played: Option<capture::echo::Played> = match what {
+        Plays::Own => None,
+        Plays::OwnNotHeard => Some(hears_only_silence),
+        _ => Some(hears_what_is_played),
+    };
     let mut session = Voice { backend: Arc::new(Engine(room.clone())) }.start(Listen { goes_on: Some(|_| Duration::from_millis(300)), played, own: Some(own), ..Listen::default() });
     let speaks = |millis| room.person.lock().unwrap().push((Instant::now(), Instant::now() + Duration::from_millis(millis)));
     let wait = |millis| tokio::time::sleep(Duration::from_millis(millis));
@@ -440,7 +455,7 @@ async fn beside(what: Plays, late: u64) -> Vec<Event> {
         wait(400).await;
     }
     match what {
-        Plays::Own => says.say(1, "It is done.", "en"),
+        Plays::Own | Plays::OwnHeard | Plays::OwnNotHeard => says.say(1, "It is done.", "en"),
         _ => PLAYED.lock().unwrap().push((Instant::now(), Instant::now() + Duration::from_secs(1))),
     }
     wait(if what == Plays::FilmOverThem { 3000 } else { 2500 }).await;
@@ -454,7 +469,7 @@ async fn beside(what: Plays, late: u64) -> Vec<Event> {
 /// never does anything come of it, and then the person is heard.
 #[tokio::test]
 async fn what_this_computer_plays_is_never_taken_for_the_person() {
-    for (what, all) in [(Plays::Own, &[18, 93, 200][..]), (Plays::Film, &[18, 93, 200][..]), (Plays::FilmOverThem, &[93][..])] {
+    for (what, all) in [(Plays::Own, &[18, 93, 200][..]), (Plays::OwnHeard, &[93][..]), (Plays::OwnNotHeard, &[93][..]), (Plays::Film, &[18, 93, 200][..]), (Plays::FilmOverThem, &[93][..])] {
         for &late in all {
             let events = beside(what, late).await;
             let of = |said: bool| events.iter().filter_map(move |event| match event {
@@ -466,9 +481,22 @@ async fn what_this_computer_plays_is_never_taken_for_the_person() {
             let words: Vec<String> = of(true).filter(|text| !text.is_empty()).collect();
             // What they said while the film began is lost, not half heard.
             assert_eq!(words, ["5"], "{what:?} after {late} ms: {events:?}");
+            let is_own = matches!(what, Plays::Own | Plays::OwnHeard | Plays::OwnNotHeard);
             // Its own voice is known before it sounds, a film a moment later.
-            assert!(what != Plays::Own || !of(false).any(|text| text.contains('3')), "{what:?} after {late} ms: {events:?}");
-            let why = if what == Plays::Own { talk::own_voice::Covered::OwnVoice } else { talk::own_voice::Covered::Loudspeaker };
+            assert!(!is_own || !of(false).any(|text| text.contains('3')), "{what:?} after {late} ms: {events:?}");
+            let why = if is_own { talk::own_voice::Covered::OwnVoice } else { talk::own_voice::Covered::Loudspeaker };
+            // A yes counts only where it is known that nothing was played.
+            let beside = events.iter().find_map(|event| match event {
+                Event::Said(words, _) | Event::Final(words) if words.text == "5" => Some(words.beside),
+                _ => None,
+            });
+            let known = match what {
+                Plays::OwnHeard => Beside::Silent,
+                _ => Beside::Unknown,
+            };
+            assert_eq!(beside, Some(known), "{what:?} after {late} ms");
+            let told = events.iter().filter(|event| matches!(event, Event::Notice(Some(n)) if n.kind == NoticeKind::LoudspeakerUnknown)).count();
+            assert_eq!(told, usize::from(what == Plays::OwnNotHeard), "{what:?}");
             let deaf: Vec<_> = events.iter().filter_map(|event| if let Event::Deaf(deaf) = event { Some(*deaf) } else { None }).collect();
             assert_eq!(deaf, [Some(Deafened { why, cut: what == Plays::FilmOverThem }), None], "{what:?} after {late} ms");
         }

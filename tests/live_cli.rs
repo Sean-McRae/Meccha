@@ -1741,6 +1741,9 @@ fn what_is_no_yes_of_the_person_allows_nothing() {
     // The computer plays something while it is said.
     let (_, means, ran) = asked_aloud("mkdir given", "[plays] yes [said] [silent] [pause:2] that was all [said]");
     assert_eq!((means, ran), (Vec::new(), false));
+    // It is not known what the computer plays: a film could say it.
+    let (_, means, ran) = asked_aloud("mkdir given", "[unknown] yes [said] [pause:8] that was all [said]");
+    assert_eq!((means, ran), (vec!["unclear".to_string()], false));
     // A listener's sound.
     let (_, means, ran) = asked_aloud("mkdir given", "okay [said] [pause:5] that was all [said]");
     assert_eq!((means, ran), (vec!["unclear".to_string()], false));

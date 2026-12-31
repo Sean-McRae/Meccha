@@ -40,7 +40,7 @@ pub(super) fn downloaded() -> Option<Voice> {
 #[cfg(any(debug_assertions, test))]
 pub(super) fn script(text: &str) -> crate::voice::script::Script {
     use crate::voice::script::{Script, Step};
-    use crate::voice::{ErrorKind, LiveText, Notice, NoticeKind, Transcript, VoiceError, Word};
+    use crate::voice::{Beside, ErrorKind, LiveText, Notice, NoticeKind, Transcript, VoiceError, Word};
     use std::time::Duration;
 
     let mut script = Script::saying("");
@@ -84,8 +84,9 @@ pub(super) fn script(text: &str) -> crate::voice::script::Script {
                 "quiet" => steps.push(notice(NoticeKind::TooQuiet, "You are hard to hear · move closer to the microphone")),
                 "clipping" => steps.push(notice(NoticeKind::Clipping, "Too loud, the sound is cut off · move back or lower the input level")),
                 "ok" => steps.push(Step::Notice(None)),
-                "plays" => steps.push(Step::Plays(true)),
-                "silent" => steps.push(Step::Plays(false)),
+                "plays" => steps.push(Step::Plays(Beside::Sounds)),
+                "silent" => steps.push(Step::Plays(Beside::Silent)),
+                "unknown" => steps.push(Step::Plays(Beside::Unknown)),
                 "unplugged" => {
                     steps.push(Step::Fail(VoiceError::new(ErrorKind::MicrophoneGone, "The microphone was unplugged", "Plug it in and start again")))
                 }
