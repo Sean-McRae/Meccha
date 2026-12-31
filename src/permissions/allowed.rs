@@ -80,3 +80,25 @@ fn a_call_is_judged_by_the_file_its_tool_goes_by() {
         assert!(!allowed(&e, tool, call), "{tool} by an answer on this folder's files");
     }
 }
+
+#[test]
+fn a_lasting_answer_on_a_change_here_covers_none_elsewhere() {
+    let (_dir, cwd) = project();
+    let patch = |path: &str| json!({"patch": format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch")});
+    let symbol = |path: &str| json!({"file_path": path, "symbol": "main", "new_source": "fn main() {}"});
+    let picture = |path: &str| json!({"action": "run", "name": "picture", "input": {"prompt": "a fox"}, "to": path});
+    for (tool, here, there) in [("ApplyPatch", patch("src/a.rs"), patch("../beside/a.rs")), ("SymbolEdit", symbol("src/a.rs"), symbol("../beside/a.rs")), ("Generate", picture("src/a.png"), picture("../beside/a.png"))] {
+        let e = engine(&cwd, PermissionMode::Default, &[]);
+        assert!(!allowed(&e, tool, &here) && !allowed(&e, tool, &there), "{tool} asks first");
+        e.remember_session(tool, &here);
+        assert!(allowed(&e, tool, &here), "{tool} is asked about again");
+        assert!(!allowed(&e, tool, &there), "{tool} goes elsewhere");
+        // One elsewhere is allowed as it was shown, and no other.
+        e.remember_session(tool, &there);
+        assert!(allowed(&e, tool, &there), "{tool}");
+    }
+    let e = engine(&cwd, PermissionMode::Default, &[]);
+    let install = |name: &str| json!({"action": "install", "name": name});
+    e.remember_session("Plugins", &install("one"));
+    assert!(allowed(&e, "Plugins", &install("one")) && !allowed(&e, "Plugins", &install("two")));
+}

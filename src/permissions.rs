@@ -2166,7 +2166,22 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             tool: tool.to_string(),
             target: str_field("skill"),
         },
-        _ => SessionGrant::Tool(tool.to_string()),
+        // What it brings runs here: each one is asked about.
+        "Plugins" => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+        _ => {
+            let edits = crate::code::edit_targets(tool, input, cwd).unwrap_or_default();
+            let made = input.get("to").and_then(Value::as_str).filter(|to| tool == "Generate" && !to.trim().is_empty()).map(|to| resolve_user_path(to, cwd));
+            let inside = |path: &PathBuf| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
+            // Files are changed under the same answer whichever tool does
+            // it, and one outside the project only as it was shown.
+            if !edits.iter().chain(&made).all(inside) {
+                SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() }
+            } else if edits.is_empty() {
+                SessionGrant::Tool(tool.to_string())
+            } else {
+                SessionGrant::WorkspaceEdits
+            }
+        }
     }
 }
 
