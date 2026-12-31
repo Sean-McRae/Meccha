@@ -22,10 +22,14 @@ All notable changes to Meccha, newest first.
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
 - **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
 - **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
+- **In your home folder a command starts at once.** Before a command Meccha copies what it may change, so that you can undo it. In a home folder that meant thousands of files that had nothing to do with it. Now it keeps what the command names, and says that the rest is not covered. Nothing Meccha looks up by itself goes through your home folder any more.
+- **No folder holds a command up for longer than about a second**, however large it is or slow the disk. What could not be copied in time is named when you undo.
 
 ### Security
 - **What you add while Meccha works is held to the same rule as your request.** If the new words ask to get into a system, its owner's word is needed for that one too; what you agreed to before stands and does not cover it.
 - **A "yes" to an offer is held to it too.** If Meccha only answered such a request and offered to begin, your "yes" is judged together with that request and the offer, also some messages later or after a restart. What it then asks you names that request.
+- **Keys, passwords and browser profiles are never copied for undoing.** If a command deletes one, Meccha tells you that it cannot bring it back.
+- **Undoing a command in your home folder no longer touches what other programs changed meanwhile.**
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
