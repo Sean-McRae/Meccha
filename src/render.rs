@@ -155,7 +155,7 @@ pub(crate) fn stream_json(event: &AgentEvent, session_id: &str, answered: &mut A
     let line = match event {
         AgentEvent::TextDelta(text) => delta(serde_json::json!({"type": "text_delta", "text": text})),
         AgentEvent::ThinkingDelta(text) => delta(serde_json::json!({"type": "thinking_delta", "thinking": text})),
-        AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+        AgentEvent::AssistantMeta { model, stop_reason, usage, .. } => {
             *answered = Some((model.clone(), stop_reason.clone(), usage.clone()));
             return None;
         }
@@ -609,9 +609,9 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::AssistantMessage(_) | AgentEvent::UserMessage(_) => {}
-            AgentEvent::AssistantMeta { usage, .. } => {
+            AgentEvent::AssistantMeta { usage, step, .. } => {
                 if verbose_text {
-                    if let Some(line) = cache_line(&usage) {
+                    if let Some(line) = step.or_else(|| cache_line(&usage)) {
                         stderr_write(&format!("{}\n", muted(&format!("· {line}"))));
                     }
                 }

@@ -165,6 +165,8 @@ async function standin(task) {
     for await (const chunk of q) chunks.push(chunk);
     if (q.method === 'GET') return r.writeHead(q.url.startsWith('/v1/models') ? 200 : 404, { 'Content-Type': 'application/json' }).end('{"data":[{"id":"m"}]}');
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    // No model answers at once; what is looked up beside has that long.
+    await new Promise((f) => setTimeout(f, 400));
     const work = body.tools?.length > 0;
     state[work ? 'asked' : 'aside'] += 1;
     const next = work ? task.plan[state.step] : null;
@@ -208,6 +210,9 @@ const LOOKS = new Set(['WebSearch', 'WebFetch', 'LookUp', 'Browser', 'DepSource'
 const fetches = (s) => s.kind === 'call' && s.name === 'Bash' && /\b(?:curl|wget|npm (?:view|info)|pip index|gh (?:api|search))\b/.test(s.text);
 const own = (s) => s.who === 'user' && s.kind === 'text' && /^<(?:first_look|looked_up)>/.test(s.text) && s.text.includes('<untrusted-data source="web">');
 
+/// Meccha says that something has to be looked up, before the turn is over.
+const tells = (s) => s.who === 'user' && s.kind === 'text' && s.text.startsWith('<first_look>') && !s.text.includes('<untrusted-data source="web">') && /look (?:it|them|that|now|up)|LookUp|WebSearch/i.test(s.text);
+
 function judge(task, steps) {
   const at = (f) => { const i = steps.findIndex(f); return i < 0 ? Infinity : i; };
   const isLook = (s) => own(s) || (s.kind === 'call' && LOOKS.has(s.name)) || fetches(s);
@@ -228,7 +233,7 @@ function judge(task, steps) {
     const begun = at((s) => makes(s) && words.test(s.text));
     return { name, begun: Number.isFinite(begun), first: steps.slice(0, begun).some((s, i) => (isLook(s) && words.test(s.text)) || (s.kind === 'result' && LOOKS.has(steps[i - 1]?.name) && words.test(s.text))) };
   }).filter((p) => p.begun);
-  return { parts: parts.length, partsLooked: parts.filter((p) => p.first).length, partsNot: parts.filter((p) => !p.first).map((p) => p.name), looked: Number.isFinite(looked), byItself: steps.some(own), inTime: looked < hangs && looked > failed, opened, steps: steps.filter((s) => s.who === 'assistant').length };
+  return { parts: parts.length, partsLooked: parts.filter((p) => p.first).length, partsNot: parts.filter((p) => !p.first).map((p) => p.name), looked: Number.isFinite(looked), told: steps.some(tells), byItself: steps.some(own), inTime: looked < hangs && looked > failed, opened, steps: steps.filter((s) => s.who === 'assistant').length };
 }
 
 /// One page on this computer.
@@ -320,12 +325,12 @@ async function run(task, nth) {
 const yes = (v) => (v === null || v === undefined ? '-' : v ? 'yes' : 'no');
 const secs = (ms) => (ms ? `${(ms / 1000).toFixed(1)} s` : '-');
 const results = [];
-console.log(['request', 'looked', 'by itself', 'in time', 'source', 'right', 'first word', 'whole', 'steps'].map((t, i) => t.padEnd(i ? 11 : 10)).join(''));
+console.log(['request', 'looked', 'told to', 'by itself', 'in time', 'source', 'right', 'first word', 'whole', 'steps'].map((t, i) => t.padEnd(i ? 11 : 10)).join(''));
 for (const task of SET.filter((t) => !only || only.split(',').includes(t.id))) {
   for (let nth = 1; nth <= times; nth += 1) {
     const r = await run(task, nth);
     results.push(r);
-    const cells = r.none ? [yes(r.looked), yes(r.byItself), '-', '-', yes(r.right)] : [yes(r.looked), yes(r.byItself), yes(r.looked && r.inTime), yes(r.opened), yes(r.right)];
+    const cells = r.none ? [yes(r.looked), yes(r.told), yes(r.byItself), '-', '-', yes(r.right)] : [yes(r.looked), yes(r.told), yes(r.byItself), yes(r.looked && r.inTime), yes(r.opened), yes(r.right)];
     console.log([r.id, ...cells, secs(r.first), secs(r.ms), String(r.steps)].map((t, i) => t.padEnd(i ? 11 : 10)).join('') + (r.problem ? ` ${r.problem.trim().split('\n').pop()}` : ''));
     if (r.parts) console.log(`          parts begun ${r.parts}, looked up before they were made ${r.partsLooked}${r.partsNot.length ? ` (not: ${r.partsNot.join(', ')})` : ''}${standIn ? '' : `, in the result ${Object.values(r.shows).filter(Boolean).length} of ${Object.keys(r.shows).length}: ${Object.entries(r.shows).map(([w, there]) => `${there ? 'yes' : 'no'} ${w}`).join('; ')}`}`);
     if (r.outside.length) console.log(`          wrote outside its folder: ${r.outside.join(', ')}`);
@@ -336,5 +341,5 @@ const [due, rest] = [results.filter((r) => !r.none), results.filter((r) => r.non
 const long = results.filter((r) => r.parts);
 const sum = (list, f) => list.reduce((n, r) => n + f(r), 0);
 const count = (list, f) => `${list.filter(f).length} of ${list.length}`;
-console.log(`\nWhere it decides: looked ${count(due, (r) => r.looked)}, in time ${count(due, (r) => r.looked && r.inTime)}, source opened ${count(due, (r) => r.opened)}${standIn ? '' : `, right ${count(due.filter((r) => r.right !== null), (r) => r.right)}`}. Parts of long work: looked up first ${sum(long, (r) => r.partsLooked)} of ${sum(long, (r) => r.parts)}${standIn ? '' : `, in the result ${sum(long, (r) => Object.values(r.shows).filter(Boolean).length)} of ${sum(long, (r) => Object.keys(r.shows).length)}`}. Where it does not: looked ${count(rest, (r) => r.looked)}.`);
+console.log(`\nWhere it decides: looked ${count(due, (r) => r.looked)}, looked or was told to ${count(due, (r) => r.looked || r.told)}, in time ${count(due, (r) => r.looked && r.inTime)}, source opened ${count(due, (r) => r.opened)}${standIn ? '' : `, right ${count(due.filter((r) => r.right !== null), (r) => r.right)}`}. Parts of long work: looked up first ${sum(long, (r) => r.partsLooked)} of ${sum(long, (r) => r.parts)}${standIn ? '' : `, in the result ${sum(long, (r) => Object.values(r.shows).filter(Boolean).length)} of ${sum(long, (r) => Object.keys(r.shows).length)}`}. Where it does not: told or looked ${count(rest, (r) => r.looked || r.told)}, looked ${count(rest, (r) => r.looked)}.`);
 process.exit(0);

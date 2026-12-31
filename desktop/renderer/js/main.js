@@ -21,6 +21,7 @@ import { installLook } from './look.js';
 import { installLookView } from './look-view.js';
 import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
+import { installMemory } from './memory.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
@@ -74,6 +75,7 @@ async function init() {
   installLookView();
   installForms();
   installSettings();
+  installMemory();
   installPalette();
   installOnboarding();
   installShortcuts();

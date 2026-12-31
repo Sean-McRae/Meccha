@@ -32,7 +32,7 @@ pub mod keys;
 pub mod lines;
 #[cfg(target_os = "macos")]
 pub mod mac;
-mod moves;
+pub mod moves;
 #[cfg(unix)]
 mod nix;
 pub mod order;

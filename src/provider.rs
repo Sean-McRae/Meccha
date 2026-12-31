@@ -1330,6 +1330,11 @@ impl ProviderClient {
             let inline = std::sync::Mutex::new(if inline_on { Some(think::InlineThink::new(inline_tags)) } else { None });
             // A call was handed over: it may have run already.
             let called = AtomicBool::new(false);
+            let parts = std::sync::Mutex::new(crate::models::calls::Parts::default());
+            let tell = |delta: Delta| {
+                parts.lock().unwrap().hears(&delta);
+                on_delta(delta);
+            };
             let wrapped = |delta: Delta| {
                 let delta = match delta {
                     Delta::Reading(..) => return on_delta(delta),
@@ -1346,16 +1351,16 @@ impl ProviderClient {
                 emitted.store(true, Ordering::SeqCst);
                 first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
                 if !inline_on {
-                    on_delta(delta);
+                    tell(delta);
                     return;
                 }
                 match delta {
                     Delta::Text(text) => {
                         for part in inline.lock().unwrap().as_mut().expect("inline reasoning").push(&text) {
-                            on_delta(part);
+                            tell(part);
                         }
                     }
-                    other => on_delta(other),
+                    other => tell(other),
                 }
             };
             let attempt = Attempt { gone, ..Attempt::default() };
@@ -1366,7 +1371,7 @@ impl ProviderClient {
             };
             if inline_on {
                 for part in inline.lock().unwrap().as_mut().expect("inline reasoning").finish() {
-                    on_delta(part);
+                    tell(part);
                 }
             }
             let err = match result {
@@ -1379,8 +1384,8 @@ impl ProviderClient {
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
                     crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
-                    let first = *first_token.lock().unwrap();
-                    return Ok(self.finish_response(req, opts, &resolved, response, started, first));
+                    let (first, parts) = (*first_token.lock().unwrap(), *parts.lock().unwrap());
+                    return Ok(self.finish_response(req, opts, &resolved, response, started, first, parts));
                 }
                 Err(err) => err,
             };
@@ -1574,6 +1579,7 @@ impl ProviderClient {
         mut response: LlmResponse,
         started: std::time::Instant,
         first_token: Option<std::time::Instant>,
+        parts: crate::models::calls::Parts,
     ) -> LlmResponse {
         let tags = &resolved.profile.reasoning.inline_tags;
         if !tags.is_empty() {
@@ -1581,7 +1587,8 @@ impl ProviderClient {
         }
         let total = started.elapsed();
         let wait = first_token.map_or(total, |first| first.duration_since(started));
-        self.models.record_call(crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage));
+        let call = crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage);
+        self.models.record_call(call.with(parts, first_token, self.sent_pictures(req, resolved).len(), self.sent_bytes(req, resolved)));
         if opts.lane == Lane::Main {
             let usage = &response.usage;
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;

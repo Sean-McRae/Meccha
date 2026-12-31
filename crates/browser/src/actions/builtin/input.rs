@@ -410,9 +410,15 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
             None => Ok(()),
         }
     };
+    let one_line = !text.is_empty() && !text.contains('\n');
     // The page has interrupted it before.
-    let mut at_once = ctx.state.ext::<AtOnce>().0.swap(false, std::sync::atomic::Ordering::Relaxed) && !text.is_empty() && !text.contains('\n');
-    if let (true, true, false, "input" | "textarea", Some(h)) = (at_once, clear, requires_direct_value_assignment(node), node.tag.as_str(), &heard) {
+    let mut at_once = ctx.state.ext::<AtOnce>().0.swap(false, std::sync::atomic::Ordering::Relaxed) && one_line;
+    let plain = clear && one_line && !requires_direct_value_assignment(node) && matches!(node.tag.as_str(), "input" | "textarea");
+    if let Some(h) = heard.as_ref().filter(|_| plain) {
+        // Or would, as it draws the field anew right now.
+        at_once = at_once || h.redrawn().await;
+    }
+    if let Some(h) = heard.as_ref().filter(|_| plain && at_once) {
         match h.put(text).await.map_err(moved)? {
             Put::Has(actual) => return Ok(Some([("actual_value".to_string(), json!(actual))].into_iter().collect())),
             Put::ByLetters => at_once = false,

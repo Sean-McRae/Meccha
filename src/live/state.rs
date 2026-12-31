@@ -231,6 +231,11 @@ fn autonomy(on: bool, how: &'static str) {
     }
 }
 
+/// Whether full autonomy would do nothing in the mode this is.
+pub(super) fn holds_autonomy_back() -> bool {
+    lock(&SEEN).as_ref().is_some_and(|seen| seen.ctx.permissions.holds_autonomy_back())
+}
+
 /// Whether the person chose that nothing waits for them.
 pub(super) fn nothing_waits() -> bool {
     lock(&SEEN).as_ref().is_some_and(|seen| seen.ctx.permissions.nothing_waits())

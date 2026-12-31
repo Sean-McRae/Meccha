@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub mod due;
 pub mod facts;
 pub mod look;
 #[cfg(test)]

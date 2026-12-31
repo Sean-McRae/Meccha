@@ -34,7 +34,12 @@ impl PermissionEngine {
     /// Whether it counts now: not while a plan is made, nor where what is not
     /// allowed is refused.
     pub fn full_autonomy(&self) -> bool {
-        self.chose_full_autonomy() && !matches!(self.chosen_mode(), PermissionMode::Plan | PermissionMode::DontAsk)
+        self.chose_full_autonomy() && !self.holds_autonomy_back()
+    }
+
+    /// Whether it would do nothing now, switched on or not.
+    pub fn holds_autonomy_back(&self) -> bool {
+        matches!(self.chosen_mode(), PermissionMode::Plan | PermissionMode::DontAsk)
     }
 
     /// Whether the person chose that nothing waits for an answer of theirs:
@@ -51,6 +56,16 @@ impl PermissionEngine {
         free.free = Arc::new(AtomicBool::new(true));
         free.interactive = self.interactive;
         free
+    }
+
+    /// Whether a call goes ahead once full autonomy counts. What holds it back
+    /// now, a plan, is over by then.
+    pub fn runs_if_free(&self, tool: &str, input: &Value) -> bool {
+        let free = self.as_if_free();
+        if free.holds_autonomy_back() {
+            free.set_mode(PermissionMode::Default);
+        }
+        free.check(tool, input) == Decision::Allow
     }
 
     /// Why this file stays the person's in full autonomy too: it says what
@@ -135,6 +150,13 @@ mod tests {
             assert_eq!(e.chose_full_autonomy(), !ends, "{mode}");
             assert_eq!(e.current_mode(), mode);
         }
+        // What becomes of a call is told for the time after the plan.
+        let e = engine(PermissionMode::Plan, json!({"ask": ["Bash(npm publish*)"]}));
+        for (command, runs) in [("npm install x", true), ("npm publish", false)] {
+            let call = json!({"command": command});
+            assert!(e.runs_if_free("Bash", &call) == runs && e.as_if_free().check("Bash", &call) != Decision::Allow, "{command}");
+        }
+        assert!(e.runs_if_free("ExitPlanMode", &json!({"plan": "x"})) && e.holds_autonomy_back() && !e.chose_full_autonomy());
         // An approved plan goes on in it.
         let e = engine(PermissionMode::Default, json!({}));
         e.put_full_autonomy(true, "test");

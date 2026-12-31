@@ -480,4 +480,6 @@ contextBridge.exposeInMainWorld('meccha', {
 contextBridge.exposeInMainWorld('mock', {
   fire: (name, payload) => fire(name, payload),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
+  /** Answers too large to travel with the scene. */
+  commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });
