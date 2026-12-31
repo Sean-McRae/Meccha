@@ -27,7 +27,7 @@ mod same;
 pub use play::{events, Event};
 pub use press::{judged_by, Press};
 use press::At;
-use same::ONE_MOMENT;
+use same::{For, ONE_MOMENT};
 
 /// Characters of a whole window, of a new one, of what changed.
 const WHOLE: usize = 16_000;
@@ -343,6 +343,13 @@ pub struct Hands {
     lively: HashSet<u64>,
     /// The window went on while it was last read.
     went: bool,
+    /// Which windows go on by themselves, and how.
+    paces: HashMap<u64, same::Pace>,
+    /// When Meccha last did something: what comes then may come of it.
+    did: Option<Instant>,
+    /// How long the last presses took from the last look on: those handed to
+    /// the control itself, and those with the mouse.
+    needed: [VecDeque<Duration>; 2],
     /// The order that runs, or the last one until it is told what came of it.
     playing: Option<play::Playing>,
 }
@@ -606,7 +613,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), went: false, playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), went: false, paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -765,6 +772,7 @@ impl Hands {
         }
         s.window = Some(w.id);
         s.view = Some(view.clone());
+        self.went_on(w, &view);
         Ok(view)
     }
 
@@ -997,6 +1005,9 @@ impl Hands {
             let done = f(self, run);
             self.desk.release();
             run.dragging = false;
+            if !matches!(&done, Err(e) if e == MOVED || e == AGAIN) {
+                self.did = Some(Instant::now());
+            }
             match done {
                 Err(e) if e == AGAIN && tries < 4 => {}
                 Err(e) if e == MOVED && tries < 8 => self.pause(run, 15)?,
@@ -1023,6 +1034,7 @@ impl Hands {
         }
         let done = done.map_err(|e| if e == MOVED { RESTLESS.into() } else { e });
         self.desk.release();
+        self.did = Some(Instant::now());
         run.dragging = false;
         run.shared = begun;
         if !begun {
@@ -1549,6 +1561,7 @@ impl Hands {
         self.allowed(run, w, step)?;
         for list in lists {
             if self.desk.act(&list.node, &Act::Bring(name.into()))? {
+                self.did = Some(Instant::now());
                 return Ok(true);
             }
         }
@@ -1625,6 +1638,7 @@ impl Hands {
             wheel?;
         }
         self.pause(run, 60)?;
+        self.did = Some(Instant::now());
         Ok(true)
     }
 
@@ -1793,6 +1807,7 @@ impl Hands {
             if line.away || line.rect.empty() {
                 self.desk.act(&line.node, &Act::Show)?;
                 self.pause(run, 120)?;
+                self.did = Some(Instant::now());
                 let mut now = self.desk.node(&line.node)?;
                 if let Some((n, pane)) = now.clone().and_then(|n| Some((n.clone(), n.within.filter(|_| n.away)?))) {
                     self.front(run, &place.window.clone())?;
@@ -1932,7 +1947,7 @@ impl Hands {
             (_, 3) => "Triple-clicked",
             _ => "Clicked",
         };
-        let Some(line) = place.line.clone() else {
+        let Some(mut line) = place.line.clone() else {
             let (x, y) = self.reach(run, &mut place)?;
             let (what, known) = self.lies_now(run, &place.window, x, y)?;
             if button == Button::Left {
@@ -1953,7 +1968,7 @@ impl Hands {
                 None => format!("{how} in {}, where no control has a name", place.window.program),
             });
         };
-        let what = format!("{how} {}", self.brief(&line));
+        let mut what = format!("{how} {}", self.brief(&line));
         if line.disabled {
             return Err(format!("{} is disabled: nothing was clicked", self.brief(&line)));
         }
@@ -2004,8 +2019,11 @@ impl Hands {
                 if act == Act::Press && !run.shared && !self.desk.sure() {
                     self.before(run, "press", true);
                 }
-                self.yet(run, &place.window, &line)?;
+                self.aim(run, &place.window, &mut line, if act == Act::Press { For::Press } else { For::Change })?;
+                (what, place.line) = (format!("{how} {}", self.brief(&line)), Some(line.clone()));
+                let looked = Instant::now();
                 let done = self.desk.act(&line.node, &act)?;
+                self.needed(&line, For::Press, looked.elapsed());
                 if !done {
                     (run.unsure, run.was) = (None, None);
                 } else {
@@ -2200,8 +2218,7 @@ impl Hands {
         self.allowed(run, &window, &step_said)?;
         let clear = yes(step, "clear") || yes(step, "replace");
         let (mut into, mut over) = (String::new(), false);
-        let meant = place.as_ref().and_then(|p| p.line.clone());
-        let named = meant.as_ref().map(|l| l.node.clone());
+        let mut meant = place.as_ref().and_then(|p| p.line.clone());
         if let Some(mut p) = place {
             self.enter(run, &mut p)?;
             into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
@@ -2218,9 +2235,19 @@ impl Hands {
         if run.shared {
             self.keyboard()?;
         }
-        if let Some(l) = &meant {
-            self.yet(run, &window, l)?;
+        if let Some(l) = &mut meant {
+            let was = l.node.clone();
+            self.aim(run, &window, l, For::Change)?;
+            if l.node != was {
+                // The field of that row is another one now.
+                if run.shared || run.field.as_ref() != Some(&was) {
+                    return Err(MOVED.into());
+                }
+                (run.field, self.wrote) = (Some(l.node.clone()), Some((window.id, l.node.clone())));
+                into = format!(" into {}", self.brief(l));
+            }
         }
+        let named = meant.as_ref().map(|l| l.node.clone());
         if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
             if clear {
@@ -2458,8 +2485,8 @@ impl Hands {
         let value = get(step, &["value", "text", "option", "checked", "to"]).cloned().ok_or("set needs a value")?;
         let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Field)?.ok_or("set needs a target: an [index] or a description")?;
         self.allowed(run, &place.window.clone(), step)?;
-        let line = place.line.clone().ok_or("set needs a control: use its [index] or a description, or click the place and type")?;
-        let brief = self.brief(&line);
+        let mut line = place.line.clone().ok_or("set needs a control: use its [index] or a description, or click the place and type")?;
+        let mut brief = self.brief(&line);
         let node = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
         if node.disabled {
             return Err(format!("{brief} is disabled: nothing was changed"));
@@ -2475,7 +2502,11 @@ impl Hands {
         if line.role != "combo box" {
             self.pressing(run, &place.window, step, At::Line(&line), true)?;
         }
-        self.yet(run, &place.window, &line)?;
+        let was = line.node.clone();
+        self.aim(run, &place.window, &mut line, For::Change)?;
+        if line.node != was {
+            (brief, place.line) = (self.brief(&line), Some(line.clone()));
+        }
         // On or off.
         if node.checked.is_some() || node.can(Can::Toggle) {
             let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
@@ -3106,13 +3137,16 @@ impl Hands {
         let (text, gone, window) = (word(step, "text"), word(step, "gone"), word(step, "window"));
         if text.is_some() || gone.is_some() {
             let said = text.clone().or(gone.clone()).unwrap_or_default();
+            // What was there before is waited for in its own window only.
+            let had: HashSet<u64> = self.session(&session).met.clone();
             loop {
                 let w = match &window {
                     Some(w) => self.named(&session, &json!(w)),
                     None => self.current(&session),
                 };
-                let there = match w.and_then(|w| Ok((self.look(&session, &w)?.says(&said), w.title))) {
-                    Ok((says, title)) => says || title.to_lowercase().contains(&said.to_lowercase()),
+                let there = match w.and_then(|w| Ok((self.look(&session, &w)?.says(&said), w))) {
+                    // A question of that program comes in a window of its own.
+                    Ok((says, w)) => says || w.title.to_lowercase().contains(&said.to_lowercase()) || self.asked_in(&w, &had, &said),
                     Err(e) if e == STOPPED => return Err(e),
                     Err(_) => false,
                 };
@@ -3166,6 +3200,14 @@ impl Hands {
         }
         nap(run, (seconds.unwrap_or(1.0).max(0.0) * 1_000.0) as u64)?;
         Ok(format!("Waited {} s", seconds.unwrap_or(1.0)))
+    }
+
+    /// Whether another window of that program, which the model has not been
+    /// told of yet, has these words.
+    fn asked_in(&mut self, w: &Window, had: &HashSet<u64>, said: &str) -> bool {
+        let all = self.desk.windows().unwrap_or_default();
+        let new: Vec<Window> = all.into_iter().filter(|o| o.pid == w.pid && o.id != w.id && !o.popup && !had.contains(&o.id)).collect();
+        new.iter().any(|o| o.title.to_lowercase().contains(&said.to_lowercase()) || self.read(o).is_ok_and(|t| View::of(o.id, &t, &mut |_| 0).says(said)))
     }
 
     /// A picture of a window with its open menus, as it lies on the screen.
@@ -3998,6 +4040,11 @@ mod tests {
         next: Option<Vec<Node>>,
         /// An open list takes the person's keyboard.
         greedy: bool,
+        /// A list that gets a new row every so many milliseconds, whose rows
+        /// hand their controls on; since when, and how many so far.
+        beat: Option<(Instant, u64, i32)>,
+        /// The rows whose button was pressed.
+        rows: Vec<String>,
     }
 
     #[derive(Clone, Default)]
@@ -4021,6 +4068,7 @@ mod tests {
             Ok(s.windows.clone())
         }
         fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
+            self.goes_on();
             if let Some(nodes) = self.0.borrow().torn.clone().filter(|_| window == 1) {
                 std::thread::sleep(ONE_MOMENT * 2);
                 return Ok(Tree { nodes, cut: false });
@@ -4028,6 +4076,7 @@ mod tests {
             Ok(Tree { nodes: if window == 1 { self.0.borrow().nodes.clone() } else { vec![] }, cut: false })
         }
         fn node(&mut self, id: &str) -> Result<Option<Node>> {
+            self.goes_on();
             Ok(self.0.borrow().nodes.iter().find(|n| n.id == id).cloned())
         }
         fn focus(&mut self) -> Result<Focus> {
@@ -4037,8 +4086,14 @@ mod tests {
             Ok(self.0.borrow().greedy && matches!(id, "m" | "c"))
         }
         fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+            self.goes_on();
             let mut s = self.0.borrow_mut();
             s.acts.push(format!("{id} {act:?}"));
+            if let (Act::Press, Some(at), true) = (act, id.strip_prefix('b'), s.beat.is_some()) {
+                let row = s.nodes.iter().find(|n| n.id == format!("t{at}")).map(|n| n.name.clone()).unwrap_or_default();
+                s.rows.push(row);
+                return Ok(true);
+            }
             match act {
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
@@ -4329,6 +4384,49 @@ mod tests {
             assert!(r.error && r.text.contains("(Request 39) is gone") && r.text.contains("Request 41"), "{}", r.text);
             assert_eq!(d.0.borrow().acts.len(), before);
         }
+    }
+
+    impl Fake {
+        fn goes_on(&self) {
+            let Some((since, ms, had)) = self.0.borrow().beat else { return };
+            let now = (since.elapsed().as_millis() as u64 / ms) as i32;
+            if now != had {
+                requests(self, &(0..8).map(|i| 40 + now - i).collect::<Vec<_>>(), false);
+                self.0.borrow_mut().beat = Some((since, ms, now));
+            }
+        }
+    }
+
+    #[test]
+    fn in_a_list_that_goes_on_by_itself_the_moment_is_chosen() {
+        let began = |ms: u64| {
+            let (h, d) = desk();
+            requests(&d, &[40, 39, 38, 37, 36, 35, 34, 33], false);
+            d.0.borrow_mut().beat = Some((Instant::now(), ms, 0));
+            (h, d)
+        };
+        let accept = |h: &mut Hands, row: i32| {
+            call(h, json!({"action": "state"}));
+            std::thread::sleep(Duration::from_millis(450));
+            call(h, json!({"action": "click", "target": format!("Accept Request {row}")}))
+        };
+        // Time enough: right after a new row, and the one that was meant.
+        let (mut h, d) = began(400);
+        for i in 0..3 {
+            let row = 40 + d.0.borrow().beat.unwrap().2;
+            let r = accept(&mut h, row);
+            assert!(!r.error && r.text.contains(&format!("(Request {row})")) && r.text.contains("both times"), "{}", r.text);
+            let s = d.0.borrow();
+            assert_eq!((s.rows.len(), s.rows.last()), (i + 1, Some(&format!("Request {row}"))), "{}", r.text);
+        }
+        // Too quick for anybody to be sure of the row.
+        let (mut h, d) = began(70);
+        call(&mut h, json!({"action": "state"}));
+        std::thread::sleep(Duration::from_millis(100));
+        let row = 40 + d.0.borrow().beat.unwrap().2;
+        let r = call(&mut h, json!({"action": "click", "target": format!("Accept Request {row}")}));
+        assert!(r.error && r.text.contains("nothing was pressed") && r.text.contains("filter"), "{}", r.text);
+        assert!(d.0.borrow().rows.is_empty());
     }
 
     #[test]

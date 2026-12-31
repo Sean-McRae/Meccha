@@ -158,8 +158,7 @@ pub fn hands() -> Session {
 impl Session {
     pub fn call(&mut self, input: Value) -> Reply {
         let began = Instant::now();
-        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
-        let r = self.0.run(&ask, &mut All);
+        let r = self.0.run(&ask(input.clone()), &mut All);
         println!("\n>>> {input}\n    {} ms{} ({})\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, laps(), r.text);
         r
     }
@@ -183,6 +182,10 @@ impl Drop for App {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+pub fn ask(input: Value) -> Ask<'static> {
+    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None }
 }
 
 /// The test window, or its twin with a name and a place of its own.

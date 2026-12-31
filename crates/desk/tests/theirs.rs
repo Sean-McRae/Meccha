@@ -77,7 +77,7 @@ impl Theirs {
 
     fn field(&self, desk: &mut dyn Desk) -> Option<meccha_desk::Node> {
         let id = self.window(desk).id;
-        desk.tree(id, 8_000).ok()?.nodes.into_iter().find(|n| n.name.trim_end_matches(':') == "Name" && n.role != "text" && !n.rect.empty())
+        desk.tree(id, 8_000).ok()?.nodes.into_iter().find(|n| n.name.trim_end_matches(':') == "Name" && !matches!(n.role.as_str(), "text" | "label") && !n.rect.empty())
     }
 
     fn says(&self, desk: &mut dyn Desk) -> String {

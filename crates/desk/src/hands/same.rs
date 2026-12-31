@@ -43,6 +43,60 @@ pub(super) fn resolve(l: &Line, view: &View) -> Option<Line> {
     (!row && others.is_empty() && !l.alike || mine).then(|| (*own).clone())
 }
 
+/// How a window goes on by itself, as far as it was seen: rows that come in
+/// move the others along, or get their controls.
+#[derive(Default)]
+pub(super) struct Pace {
+    /// The controls that others are called like, at the last look, where the
+    /// window was then, and when that was.
+    rows: Vec<Line>,
+    from: (i32, i32),
+    read: Option<Instant>,
+    /// When it last went on. None: it is at rest.
+    last: Option<Instant>,
+    /// That was seen as it happened, not found out later.
+    live: bool,
+    /// From one change to the next, as far as both were seen.
+    gaps: VecDeque<Duration>,
+}
+
+/// What a control is looked at for, the last time before it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum For {
+    /// What can be put right: a value, a tick.
+    Change,
+    /// A press handed to the control itself.
+    Press,
+    /// One with the mouse, at a place.
+    Mouse,
+}
+
+/// Where a control is, and the words it stands with.
+struct Stood {
+    rect: Rect,
+    words: String,
+}
+
+/// A window that has not gone on for so long is at rest: before a press, and
+/// before what can be put right.
+const CALM: [Duration; 2] = [Duration::from_millis(2_500), Duration::from_millis(1_000)];
+/// So long the right moment is waited for at most.
+const WATCHED: Duration = Duration::from_secs(5);
+/// A program needs a while to put a whole row in its place.
+const WHOLE: Duration = Duration::from_millis(15);
+/// A press gets so many times the room it needed at worst.
+const ROOM: u32 = 10;
+
+/// Whether it can be read anew which of several alike this is.
+fn row_known(l: &Line) -> bool {
+    l.alike && !tells(l).is_empty() && (!l.head.is_empty() || ROWS.contains(&l.role.as_str()))
+}
+
+fn other(was: &Line, from: (i32, i32), now: &Line, at: (i32, i32)) -> bool {
+    let off = |r: &Rect, o: (i32, i32)| (r.x - o.0, r.y - o.1);
+    tells(was) != tells(now) || !was.rect.empty() && !now.rect.empty() && off(&was.rect, from) != off(&now.rect, at)
+}
+
 /// What takes longer to read may be of several moments.
 pub(super) const ONE_MOMENT: Duration = Duration::from_millis(50);
 
@@ -112,14 +166,189 @@ impl Hands {
         Ok(Some(n))
     }
 
+    /// A window was read: whether it went on by itself since the last time.
+    pub(super) fn went_on(&mut self, w: &Window, view: &View) {
+        let rows: Vec<Line> = view.lines.iter().filter(|l| l.alike && l.index.is_some()).cloned().collect();
+        if self.paces.len() > 40 {
+            self.paces.clear();
+        }
+        let (did, at) = (self.did, (w.rect.x, w.rect.y));
+        let p = self.paces.entry(w.id).or_default();
+        // What came after an act of Meccha's own may have come of it.
+        if p.read.is_some_and(|r| did.is_none_or(|d| d < r)) {
+            let was: HashMap<&str, &Line> = p.rows.iter().map(|l| (l.node.as_str(), l)).collect();
+            if rows.iter().any(|l| was.get(l.node.as_str()).is_some_and(|o| other(o, p.from, l, at))) {
+                (p.last, p.live) = (Some(Instant::now()), false);
+            }
+        }
+        (p.rows, p.from, p.read) = (rows, at, Some(Instant::now()));
+    }
+
+    /// One control was seen to be elsewhere, or to be another's, than when
+    /// its window was read.
+    fn found_moved(&mut self, w: &Window) {
+        let did = self.did;
+        if let Some(p) = self.paces.get_mut(&w.id) {
+            if p.last.is_none() && p.from == (w.rect.x, w.rect.y) && p.read.is_some_and(|r| did.is_none_or(|d| d < r)) {
+                (p.last, p.live) = (Some(Instant::now()), false);
+            }
+        }
+    }
+
+    fn stood(&mut self, l: &Line) -> Result<Option<Stood>> {
+        let Some(n) = self.desk.node(&l.node)? else { return Ok(None) };
+        let words = if ROWS.contains(&l.role.as_str()) {
+            squash(&n.name)
+        } else if l.head.is_empty() {
+            String::new()
+        } else {
+            self.desk.node(&l.head)?.map(|h| says(&h)).unwrap_or_default()
+        };
+        Ok(Some(Stood { rect: n.rect, words }))
+    }
+
+    /// The control that stands with the words of `l` now, among those that
+    /// were there at the last look, the nearest first. It is quicker than to
+    /// read the window again, and in a list that goes on that counts.
+    fn handed_on(&mut self, w: &Window, l: &Line) -> Result<Option<Line>> {
+        let rows: Vec<Line> = self.paces.get(&w.id).map(|p| p.rows.iter().filter(|o| o.same(l)).cloned().collect()).unwrap_or_default();
+        let Some(at) = rows.iter().position(|o| o.node == l.node).filter(|_| l.alike && !tells(l).is_empty()) else { return Ok(None) };
+        if rows.iter().filter(|o| tells(o) == tells(l)).count() > 1 {
+            return Ok(None);
+        }
+        let mut near: Vec<(usize, &Line)> = rows.iter().enumerate().collect();
+        near.sort_by_key(|(i, _)| i.abs_diff(at));
+        for (_, o) in near {
+            if let Some(s) = self.stood(o)?.filter(|s| s.words == tells(l)) {
+                return Ok(Some(Line { node: o.node.clone(), head: o.head.clone(), index: o.index, rect: s.rect, ..l.clone() }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The last look before something is done to a control, which is put into
+    /// `l` as it is now. In a window that goes on by itself the moment is
+    /// chosen: right after it went on, when the next time is furthest away.
+    /// A press cannot be taken back, so without enough room for it nothing is
+    /// done.
+    pub(super) fn aim(&mut self, run: &mut Run, w: &Window, l: &mut Line, what: For) -> Result<Node> {
+        let press = what != For::Change;
+        if !row_known(l) {
+            return self.yet_there(run, w, l);
+        }
+        let mut was = self.stood(l)?;
+        if was.as_ref().is_none_or(|s| s.words != tells(l)) {
+            self.found_moved(w);
+        }
+        let Some((last, live)) = self.paces.get(&w.id).and_then(|p| Some((p.last?, p.live))) else { return self.yet_there(run, w, l) };
+        let shortest = |h: &Self| h.paces.get(&w.id).and_then(|p| p.gaps.iter().min().copied());
+        // One that was seen a moment ago is as good as the next.
+        let fresh = shortest(self).map_or(Duration::from_millis(100), |g| g / 2);
+        let mut seen = Some(last).filter(|t| live && t.elapsed() < fresh);
+        let (began, mut whole, mut checked) = (Instant::now(), Instant::now(), Instant::now());
+        let mut lost: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(3));
+            if checked.elapsed() > Duration::from_millis(40) {
+                self.check(run)?;
+                checked = Instant::now();
+            }
+            let now = self.stood(l)?;
+            let same = matches!((&was, &now), (Some(a), Some(b)) if a.rect == b.rect && a.words == b.words) || was.is_none() && now.is_none();
+            if !same {
+                let at = Instant::now();
+                if let Some(p) = self.paces.get_mut(&w.id) {
+                    // What follows at once is still the same change.
+                    if let Some(before) = seen.filter(|b| at - *b > WHOLE * 2) {
+                        p.gaps.push_back(at - before);
+                        if p.gaps.len() > 8 {
+                            p.gaps.pop_front();
+                        }
+                    }
+                    (p.last, p.live) = (Some(at), true);
+                }
+                (seen, whole, was) = (Some(at), at, now);
+            }
+            if was.as_ref().is_none_or(|s| s.words != tells(l)) {
+                // Its row has another control by now, or will in a moment.
+                if let Some(o) = self.handed_on(w, l)? {
+                    was = self.stood(&o)?;
+                    (*l, lost) = (o, None);
+                } else if lost.get_or_insert_with(Instant::now).elapsed() > WHOLE * 2 {
+                    return Err(MOVED.into());
+                }
+                whole = Instant::now();
+                continue;
+            }
+            lost = None;
+            if whole.elapsed() < WHOLE {
+                continue;
+            }
+            if seen.unwrap_or(began).elapsed() >= CALM[usize::from(!press)] {
+                if let Some(p) = self.paces.get_mut(&w.id) {
+                    p.last = None;
+                }
+                return self.yet_there(run, w, l);
+            }
+            if let Some(at) = seen {
+                // The first time nobody knows yet how long it rests.
+                let room = shortest(self).map(|g| g.saturating_sub(at.elapsed()));
+                let mouse = what == For::Mouse;
+                let needs = self.needed[usize::from(mouse)].iter().max().copied().unwrap_or(Duration::from_millis(if mouse { 25 } else { 8 })) * ROOM;
+                if !press || room.is_some_and(|r| r >= needs) {
+                    if let Some(n) = self.stands(l)? {
+                        return Ok(n);
+                    }
+                    continue;
+                }
+                let gap = shortest(self).unwrap_or_default();
+                if room.is_some() && gap < needs + WHOLE * 3 {
+                    let first = if mouse { "Click it without \"by\":\"mouse\", which is quicker, pause" } else { "Pause" };
+                    return Err(format!(
+                        "nothing was pressed: this list goes on by itself, at times after only {} ms, and {} may be another row's before a press arrives. {first} the list, narrow it by a search or a filter, or open that row by itself, and press then",
+                        gap.as_millis(),
+                        self.brief(l)
+                    ));
+                }
+            }
+            if began.elapsed() > WATCHED {
+                return Err(RESTLESS.into());
+            }
+        }
+    }
+
+    /// How long a press took from the last look until it was handed over.
+    /// What takes much longer is the program's answer, not the way to it.
+    pub(super) fn needed(&mut self, l: &Line, what: For, took: Duration) {
+        if l.alike {
+            let mouse = what == For::Mouse;
+            let all = &mut self.needed[usize::from(mouse)];
+            all.push_back(took.min(Duration::from_millis(if mouse { 50 } else { 20 })));
+            if all.len() > 20 {
+                all.pop_front();
+            }
+        }
+    }
+
     /// The control that was seen as `l`, wherever it is now.
     pub(super) fn as_now(&mut self, run: &mut Run, w: &Window, l: &Line) -> Result<Line> {
         if let Some(n) = self.stands(l)? {
+            if l.alike && !n.rect.empty() && self.paces.get(&w.id).is_some_and(|p| p.rows.iter().any(|o| o.node == l.node && !o.rect.empty() && o.rect != n.rect)) {
+                self.found_moved(w);
+            }
             return Ok(Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l.clone() });
+        }
+        let was = l.index.unwrap_or(0);
+        if let Some(now) = self.handed_on(w, l)? {
+            self.found_moved(w);
+            let note = format!("[{was}] is now [{}]", now.index.unwrap_or(0));
+            if now.index != l.index && !run.notes.contains(&note) {
+                run.notes.push(note);
+            }
+            return Ok(now);
         }
         let session = run.ask.session.clone();
         let view = self.look(&session, w)?;
-        let was = l.index.unwrap_or(0);
         let Some(now) = resolve(l, &view) else {
             let there = view.lines.iter().find(|o| o.node == l.node && !tells(o).is_empty()).map(|o| format!(", and \"{}\" stands there now", cap(tells(o), 60))).unwrap_or_default();
             return Err(format!("{} is gone{there}: nothing was done. The window now:\n{}", self.brief(&Line { alike: true, ..l.clone() }), view.show(0, CHANGED)));
@@ -140,6 +369,12 @@ impl Hands {
     /// The last look before something is done to a control: how it is now.
     /// [`MOVED`]: it is another by now, and has to be found again.
     pub(super) fn yet(&mut self, run: &mut Run, w: &Window, l: &Line) -> Result<Node> {
+        let mut now = l.clone();
+        let n = self.aim(run, w, &mut now, For::Change)?;
+        if now.node == l.node { Ok(n) } else { Err(MOVED.into()) }
+    }
+
+    fn yet_there(&mut self, run: &mut Run, w: &Window, l: &Line) -> Result<Node> {
         if let Some(n) = self.stands(l)? {
             return Ok(n);
         }
@@ -159,14 +394,25 @@ impl Hands {
         if !run.shared {
             self.weigh(run, &[Step::Down { button, count: 1 }])?;
         }
+        let mut line = line.clone();
+        let now = self.aim(run, &place.window.clone(), &mut line, For::Mouse)?;
+        if line.alike {
+            let there = Line { away: now.away, ..line.clone() };
+            place.line = Some(if now.rect.empty() { there } else { Line { rect: now.rect, ..there } });
+            (x, y) = self.reach(run, place)?;
+            self.glide(run, x, y, 3, 1)?;
+        }
+        let line = &line;
         for _ in 0..5 {
-            let now = self.yet(run, &place.window.clone(), line)?;
+            let now = self.yet_there(run, &place.window.clone(), line)?;
             let Some(l) = place.line.as_mut().filter(|l| now.rect != l.rect && !now.rect.empty()) else { break };
             (l.rect, l.away) = (now.rect, now.away);
             (x, y) = self.reach(run, place)?;
             self.glide(run, x, y, 3, 1)?;
         }
+        let looked = Instant::now();
         self.click_at(run, x, y, button, times, with)?;
+        self.needed(line, For::Mouse, looked.elapsed());
         self.took(run, line, Some((x, y)))
     }
 
@@ -184,16 +430,46 @@ impl Hands {
             if self.desk.node(&line.node)?.is_none() {
                 return Ok(());
             }
-            let there = match self.stands(line)? {
-                Some(n) if at.is_none_or(|(x, y)| n.lies(x, y)) => continue,
-                Some(_) => String::new(),
-                None if line.head.is_empty() => String::new(),
-                None => self.desk.node(&line.head)?.map(|h| says(&h)).filter(|h| !h.is_empty()).map(|h| format!(", and beside it stands \"{}\" now", cap(&h, 60))).unwrap_or_default(),
+            let now = self.stood(line)?.unwrap_or(Stood { rect: Rect::default(), words: String::new() });
+            if (now.words == tells(line) || !row_known(line)) && at.is_none_or(|(x, y)| now.rect.empty() || now.rect.holds(x, y)) {
+                continue;
+            }
+            let there = if now.words.is_empty() || now.words == tells(line) { String::new() } else { format!(", and beside it stands \"{}\" now", cap(&now.words, 60)) };
+            let note = match self.which_took(run, line, &now.words)? {
+                Some(true) => format!("the window went on in the moment of this act, but {} got it: its row is gone, and the others are there", self.brief(line)),
+                Some(false) => format!("the WRONG row got this, since the window went on in just that moment: \"{}\" is gone, and \"{}\" is still there. Tell the person, and put it right if that can be done", cap(&now.words, 60), cap(tells(line), 60)),
+                None => format!("the window went on in the moment of this act{there}: another row may have got it. Check that it was {}", self.brief(line)),
             };
-            run.notes.push(format!("the window went on in the moment of this act{there}: another row may have got it. Check that it was {}", self.brief(line)));
-            break;
+            run.notes.push(note);
+            return Ok(());
+        }
+        // Seen, not supposed: the same row before and after.
+        if self.paces.values().any(|p| p.last.is_some() && p.rows.iter().any(|o| o.node == line.node)) {
+            run.notes.push("this list goes on by itself; its row was looked at right before and right after, and was this one both times".into());
         }
         Ok(())
+    }
+
+    /// Which of two rows an act went to, where one of them is gone after it
+    /// and the other is not. A row that is gone because it was the last to be
+    /// seen tells nothing: one that came after it has to be there still.
+    fn which_took(&mut self, run: &mut Run, line: &Line, there: &str) -> Result<Option<bool>> {
+        let meant = tells(line).to_string();
+        let Some((w, rows)) = self.paces.iter().find(|(_, p)| p.rows.iter().any(|o| o.node == line.node)).map(|(w, p)| (*w, p.rows.clone())) else { return Ok(None) };
+        if meant.is_empty() || there.is_empty() {
+            return Ok(None);
+        }
+        self.pause(run, 200)?;
+        let Some(w) = self.desk.windows()?.into_iter().find(|o| o.id == w) else { return Ok(None) };
+        let session = run.ask.session.clone();
+        let view = self.look(&session, &w)?;
+        let is = |words: &str| view.lines.iter().any(|l| tells(l) == words);
+        let gone = |words: &str| !is(words) && rows.iter().rposition(|l| tells(l) == words).is_some_and(|i| rows[i + 1..].iter().any(|l| tells(l) != words && !tells(l).is_empty() && is(tells(l))));
+        Ok(match (gone(&meant), gone(there)) {
+            (true, false) if is(there) => Some(true),
+            (false, true) if is(&meant) => Some(false),
+            _ => None,
+        })
     }
 
     /// Whether what stands beside a control at a place of a picture has

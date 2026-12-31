@@ -4820,6 +4820,18 @@ command to run; never ask for secrets in chat.
   (Chrome, Electron) heeds only the keyboard made last, so the person could
   no longer write there; and once it is taken away, GTK ends its programs.
   The question to the person says so (`computer::why_the_mouse`).
+  Beside the person there, as measured: read, pictures of covered windows,
+  press buttons, tick, choose from lists and menus (while they stay shut: an
+  open one takes every key), dialogs, rows, also those out of view, and
+  writing into fields of GTK and Qt programs. With the person's mouse and
+  keyboard, after asking: writing in Chrome and Electron, key combinations,
+  scrolling, aiming at a place, drawing; in Qt also rows and lists.
+- Which of several alike: a press goes to the control itself where that can
+  be, and its row is read right before and right after. A list that goes on
+  by itself (`hands/same.rs`, `aim`) is watched, and pressed in right after it
+  went on, when the next time is furthest away; with less than ten times the
+  room a press has needed, nothing is pressed and the model hears what else
+  there is.
 - Open: an X display of Meccha's own for the programs it opens itself. It
   would work there without asking. It needs an X server and a window manager
   that few desktops have installed, more memory, and a view of it for the

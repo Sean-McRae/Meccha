@@ -2,7 +2,8 @@
 # button called like all the others. "kept": every row has controls of its
 # own that move down. "reused": the controls stay where they are, and the
 # next request gets them. What was really done is written to a file.
-param([string]$kind, [string]$out)
+# "wild": not in a beat, but after 200 to 1500 ms, and no more than 14 rows.
+param([string]$kind, [string]$out, [string]$beat)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $win = New-Object Windows.Forms.Form -Property @{ Text = 'Desk requests'; ClientSize = '460,600'; StartPosition = 'Manual'; Location = '160,60' }
 $script:next = 40
@@ -29,10 +30,12 @@ foreach ($request in $script:all) {
   $win.Controls.Add($row.Pane)
   $y += 30
 }
+$chance = New-Object Random 7
 $timer = New-Object Windows.Forms.Timer -Property @{ Interval = 700 }
 $timer.Add_Tick({
   $request = @{ N = $script:next; Note = '' }
   $script:next += 1
+  if ($beat -eq 'wild') { $timer.Interval = $chance.Next(200, 1500) }
   $win.SuspendLayout()
   if ($kind -eq 'kept') {
     foreach ($row in $rows) { $row.Pane.Top += 30 }
@@ -40,6 +43,12 @@ $timer.Add_Tick({
     [void]$rows.Insert(0, $row)
     $win.Controls.Add($row.Pane)
     $win.Controls.SetChildIndex($row.Pane, 0)
+    if ($beat -eq 'wild' -and $rows.Count -gt 14) {
+      $last = $rows[$rows.Count - 1]
+      $rows.RemoveAt($rows.Count - 1)
+      $win.Controls.Remove($last.Pane)
+      $last.Pane.Dispose()
+    }
   } else {
     $script:all.Insert(0, $request)
     $script:own = $true

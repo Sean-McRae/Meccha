@@ -30,16 +30,105 @@ fn rows(text: &str) -> Vec<(u32, u32, u32)> {
     out
 }
 
-fn work(kind: &str) {
-    let out = std::env::temp_dir().join(format!("desk-requests-{kind}-{}.txt", std::process::id()));
+/// The list, and the file it writes to what was really done.
+fn list(kind: &str, beat: &str) -> (App, std::path::PathBuf) {
+    let out = std::env::temp_dir().join(format!("desk-requests-{kind}-{beat}-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let file_of = out.to_string_lossy().into_owned();
-    let _app = if cfg!(windows) {
-        run("powershell", &["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("requests.ps1"), kind, &file_of].map(String::from))
+    let app = if cfg!(windows) {
+        run("powershell", &["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("requests.ps1"), kind, &file_of, beat].map(String::from))
     } else {
-        run("python3", &[file("requests.py"), kind.into(), file_of])
+        run("python3", &[file("requests.py"), kind.into(), file_of, beat.into()])
+    };
+    (app.unwrap(), out)
+}
+
+/// Two hundred presses while new rows come at any time, and how many of them
+/// another row got.
+fn presses(kind: &str) {
+    let (_app, out) = list(kind, "wild");
+    let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("accept ")?.parse().ok()).collect() };
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
+    s.ok(json!({"action": "wait", "window": LIST, "text": "Request 40", "seconds": 30}));
+    gaps();
+    // Some chance, the same each time.
+    let mut seed = 11u64;
+    let mut chance = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let (mut right, mut wrong, mut silent, mut none, mut held, mut took) = (0, 0, 0, 0, Vec::new(), Vec::new());
+    for i in 0..200 {
+        let text = s.0.run(&ask(json!({"action": "state", "window": LIST})), &mut All).text;
+        let all = rows(&text);
+        assert!(all.len() > 5, "{text}");
+        let (n, _, yes) = all[1 + chance(4) as usize];
+        std::thread::sleep(Duration::from_millis(chance(400)));
+        let had = did().len();
+        let input = match i % 4 {
+            0 | 2 => json!({"action": "click", "target": yes}),
+            1 => json!({"action": "click", "target": format!("Accept Request {n}"), "window": LIST}),
+            _ => json!({"action": "click", "target": yes, "by": "mouse"}),
+        };
+        let began = Instant::now();
+        let r = s.0.run(&ask(input.clone()), &mut All);
+        took.push(began.elapsed().as_millis());
+        let end = Instant::now() + Duration::from_millis(if r.error { 200 } else { 3_000 });
+        while did().len() == had && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = did()[had..].to_vec();
+        let said = r.text.contains("another row may have got it") || r.text.contains("the WRONG row");
+        match now.as_slice() {
+            [d] if *d == n && !r.error => right += 1,
+            [] if r.error => held.push(r.text.lines().next().unwrap_or("").to_string()),
+            [] => {
+                none += 1;
+                println!("NOTHING came of press {i}, {input}: {}", r.text);
+            }
+            _ => {
+                wrong += 1;
+                silent += usize::from(!said);
+                println!("WRONG ROW at press {i}, {input}: {n} was meant, done was {now:?}: {}", r.text);
+            }
+        }
     }
-    .unwrap();
+    took.sort_unstable();
+    let mut gaps = gaps();
+    gaps.sort_by(f64::total_cmp);
+    println!(
+        "\nPRESSES {kind}, {}: 200 in a list that goes on after 200 to 1500 ms: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back; a call takes {} ms, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
+        std::env::consts::OS,
+        held.len(),
+        took[took.len() / 2],
+        took[took.len() - 1],
+        gaps[gaps.len() / 2],
+        gaps[gaps.len() - 1]
+    );
+    held.sort();
+    held.dedup();
+    held.iter().take(6).for_each(|h| println!("HELD BACK: {h}"));
+    assert_eq!((wrong, none), (0, 0));
+    assert!(right > 100, "too many were held back");
+}
+
+#[test]
+fn two_hundred_presses_where_rows_keep_their_controls() {
+    if asked() && !cfg!(target_os = "macos") {
+        presses("kept");
+    }
+}
+
+#[test]
+fn two_hundred_presses_where_they_hand_them_on() {
+    if asked() && !cfg!(target_os = "macos") {
+        presses("reused");
+    }
+}
+
+fn work(kind: &str) {
+    let (_app, out) = list(kind, "steady");
     // The numbers it was really done to.
     let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect() };
     let mut s = hands();

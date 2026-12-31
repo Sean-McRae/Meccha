@@ -1,7 +1,9 @@
 """Requests that come in on top, one every 700 ms, each with a field and a
 button called like all the others. "kept": every row has controls of its own
 that move down. "reused": the controls stay where they are, and the next
-request gets them. What was really done is written to a file."""
+request gets them. What was really done is written to a file. "wild": not in a
+beat, but after 200 to 1500 ms, and no more than 14 rows."""
+import random
 import sys
 
 import gi
@@ -9,7 +11,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
-kind, out = sys.argv[1], sys.argv[2]
+kind, out, wild = sys.argv[1], sys.argv[2], "wild" in sys.argv[3:]
+chance = random.Random(7)
 GLib.set_prgname("desk-requests")
 win = Gtk.Window(title="Desk requests")
 win.set_default_size(460, 600)
@@ -68,13 +71,17 @@ def tick():
         whole.pack_start(row.box, False, False, 0)
         whole.reorder_child(row.box, 0)
         row.box.show_all()
+        rows.insert(0, row)
+        if wild and len(rows) > 14:
+            whole.remove(rows.pop().box)
     else:
         requests.insert(0, request)
         own = True
         for row, r in zip(rows, requests):
             row.show(r)
         own = False
-    return True
+    GLib.timeout_add(chance.randint(200, 1500) if wild else 700, tick)
+    return False
 
 
 GLib.timeout_add(700, tick)
