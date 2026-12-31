@@ -46,6 +46,11 @@ pub fn tool_def() -> ToolDef {
     }))
 }
 
+/// Whether a call wants to see the person.
+pub(crate) fn is_camera(input: &Value) -> bool {
+    along::is(input) && input["live"].as_str().is_some_and(|live| along::source(live) == along::Source::Camera)
+}
+
 /// What the permission engine makes of a call.
 pub fn access(input: &Value) -> super::registry::Access {
     if along::is(input) { along::access(input) } else { super::registry::Access::Reads(reads(input)) }

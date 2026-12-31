@@ -20,6 +20,7 @@ pub(crate) mod job;
 pub(crate) mod page;
 pub(crate) mod prompter;
 pub(crate) mod state;
+mod talk;
 pub(crate) mod view;
 pub(crate) mod waiting;
 pub(crate) mod web;
@@ -203,7 +204,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "typing" | "set" | "stop" | "tell" | "show_window" | "camera") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "tell" | "show_window" | "camera") {
         crate::presence::note_key();
     }
     // What was being written is here now.
@@ -236,6 +237,7 @@ fn heard(line: &str) {
             }
             dictation::heard(id, &said)
         }
+        "talk" => talk::heard(id, &said),
         "typing" => crate::presence::types(true),
         // Only their own click sends it: it is their yes for the session.
         "camera" => match said["on"].as_bool() {
@@ -279,6 +281,7 @@ fn with_files(text: &str, files: &[&str]) -> String {
 
 /// Esc: stop what runs. The session stays.
 pub(crate) fn interrupt() {
+    crate::voice_mode::hush();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();
@@ -294,6 +297,7 @@ pub(crate) fn close() {
     }
     // First of all the microphone.
     dictation::cancel();
+    crate::voice_mode::stop();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();

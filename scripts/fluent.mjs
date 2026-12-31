@@ -372,7 +372,7 @@ async function session(dir, cfg, extra = []) {
 function settle(cfg, url, two) {
   fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: url, model: 'm', auth: 'none', context_window: windowSize }, polish: 'off' }));
   fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { allow: ['WebSearch', 'WebFetch', 'Bash(node:*)', 'AstGrep', 'Paint', 'Monitor', 'Browser', ...Object.keys(SERVERS).map((n) => `mcp__${n}__*`), 'mcp__*'] } }));
-  if (two) fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v2|${url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
+  if (two) fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v3|${url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
 }
 
 async function run(task, nth) {

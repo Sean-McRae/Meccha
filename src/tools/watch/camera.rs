@@ -10,6 +10,7 @@ use super::along::{self, lock, By, Plain};
 use super::voice;
 use crate::config::PermissionMode;
 use crate::provider::Block;
+use crate::swarm::order::Need;
 use crate::tools::{AppState, ToolContext};
 use crate::ui::PermissionChoice;
 use meccha_watch::stream::Views;
@@ -95,13 +96,17 @@ pub(super) async fn yes(ctx: &ToolContext, input: &Value) -> Result<(), String> 
         *lock(&state.wish) = Some(input.clone());
         state.asked.store(true, Ordering::SeqCst);
         voice::say(voice::Remark {
-            text: "Click the camera, then I see you.".into(),
+            text: if crate::live::on() { "Click the camera, then I see you.".into() } else { "Write to me that I may open the camera, then I see you.".into() },
             about: "watching your camera:events".into(),
             answers: true,
             until: std::time::Instant::now() + Duration::from_secs(30),
             still: Box::new(|| true),
         });
-        return Err("They asked for the camera by voice, and for that they click its button once: they were just told so. It opens with that click, for what you asked here; do not ask again and do not wait. Go on with the rest.".into());
+        return Err(if crate::live::on() {
+            "They asked for the camera by voice, and for that they click its button once: they were just told so. It opens with that click, for what you asked here; do not ask again and do not wait. Go on with the rest."
+        } else {
+            "They asked for the camera by voice, and what is heard may come from a loudspeaker: they were just told to write it once. When they have, call this again. Go on with the rest."
+        }.into());
     }
     asks(ctx, input).await
 }
@@ -122,9 +127,9 @@ fn line(message: &str) -> String {
 
 async fn judged(ctx: &ToolContext, rules: &str, lines: &[String], question: &str) -> bool {
     let content = vec![Block::Text { text: format!("Their messages, one a line:\n{}\n\n{question}", lines.join("\n")) }];
-    match By::of(ctx).ask(rules, content, 20, Duration::from_secs(20), &|_| {}).await {
-        Some((answer, _)) => along::read_one(&answer).0 == Some(Plain::Yes),
-        None => false,
+    match By::of(ctx).ask(Need::Answer, rules, content, 20, Duration::from_secs(20), &|_| {}).await {
+        Ok((answer, _)) => along::read_one(&answer).0 == Some(Plain::Yes),
+        Err(_) => false,
     }
 }
 

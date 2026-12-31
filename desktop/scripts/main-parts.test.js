@@ -49,6 +49,15 @@ test('only the app page may call', () => {
   for (const url of ['', 'about:blank', 'https://example.com/index.html', `${page}.evil`, page.replace('index', 'other')]) assert.ok(!isPage(url), url);
 });
 
+test('the sign of voice mode is there when the window is not in front, and takes only what it knows', () => {
+  const { wanted, needed } = require('../main/sign.js');
+  assert.strictEqual(wanted({ on: false, words: 'x' }), null);
+  const shows = wanted({ on: true, state: 'hear', words: 'a'.repeat(999), levels: [0.5, 'x', NaN], more: 1 });
+  assert.deepStrictEqual([shows.words.length, shows.levels, shows.voice, 'more' in shows], [300, [0.5], 0, false]);
+  const win = (focused, minimized = false) => ({ isFocused: () => focused, isMinimized: () => minimized, isVisible: () => true });
+  assert.deepStrictEqual([needed(shows, win(true)), needed(shows, win(false)), needed(shows, win(true, true)), needed(null, win(false)), needed(shows, null)], [false, true, true, false, false]);
+});
+
 test('a prompt is never an argument, and no value can become an option', () => {
   const args = onceArgs({ cwd: '--evil', sessionId: 'abc-1', mode: 'plan', model: '--dangerous', effort: 'high', prompt: '-x' });
   assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--cwd=--evil', '--resume=abc-1']);

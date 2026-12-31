@@ -265,7 +265,7 @@ async function run(task, nth) {
     fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
     fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { allow: ['WebSearch', 'WebFetch', 'Bash(node -e:*)', 'Bash(mkdir:*)'] } }));
     // As if it had been measured that two answers come as fast as one.
-    if (standIn === 'many') fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
+    if (standIn === 'many') fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v3|${model.url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
   } else fs.copyFileSync(config, path.join(cfg, 'config.json'));
   // Of this shell only what a program needs to run, and keys where a real model wants one.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k))));

@@ -1,0 +1,194 @@
+# Voice mode with real sound, on a made-up loudspeaker and microphone: from
+# the last word of a question to the first sound of the answer.
+name: Talk
+
+on:
+  push:
+    branches: ["try/**"]
+    paths:
+      - "crates/voice/**"
+      - "src/voice_mode/**"
+      - "desktop/main/playtest-voice.js"
+      - ".github/workflows/talk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: talk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # The speech model keeps up only with a program built as it is shipped.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+  CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  MECCHA_EARS_TEST: "1"
+  MECCHA_EARS_TEXT: "Good morning and welcome to the second lesson. Today we look at how rivers shape the land. Water carries sand and stones down to the sea. Please write down three questions for tomorrow. Thank you for listening."
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: A sound server and voices
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pulseaudio pulseaudio-utils dbus-x11 flite espeak-ng
+          mkdir "$RUNNER_TEMP/speech"
+          flite -voice slt -t "$MECCHA_EARS_TEXT" -o "$RUNNER_TEMP/whole.wav"
+          n=0
+          while read -r line; do n=$((n+1)); flite -voice slt -t "$line" -o "$RUNNER_TEMP/speech/$n.wav"; done < tests/spoken/questions.txt
+          # Somebody who stops to think: each part is a file, the test puts the silence between.
+          mkdir "$RUNNER_TEMP/halts"; n=0
+          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; done < tests/spoken/halts.txt
+          flite -voice slt -t "Stop." -o "$RUNNER_TEMP/stop.wav"
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Electron no longer fetches its program by itself.
+      - run: npm ci && node node_modules/electron/install.js
+        working-directory: desktop
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: talk
+          cache-directories: ~/.local/share/meccha/voice
+          cache-on-failure: true
+      - run: cargo test --locked -p meccha --test live_cli --no-run
+      - run: cargo test --locked -p meccha-voice --test whole_way --no-run
+      - name: Question and answer
+        env:
+          MECCHA_VOICE_TEST: speaker_booth
+          MECCHA_TALK_SPEECH: ${{ runner.temp }}/speech
+          MECCHA_TALK_HALTS: ${{ runner.temp }}/halts
+          MECCHA_EARS_SPEECH: ${{ runner.temp }}/whole.wav
+          MECCHA_TALK_STOP: ${{ runner.temp }}/stop.wav
+        run: |
+          cat > "$RUNNER_TEMP/sound.sh" <<'EOS'
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          pulseaudio --start --exit-idle-time=-1
+          # The loudspeaker, and the room that the microphone hears: the
+          # person's voice, and whatever the loudspeaker plays into it. The
+          # person must not come out of the loudspeaker, or Meccha takes them
+          # out of what it hears, as it should.
+          pactl load-module module-null-sink sink_name=booth
+          pactl load-module module-null-sink sink_name=room
+          pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20
+          pactl set-default-sink booth
+          pactl load-module module-remap-source master=room.monitor source_name=speaker_booth
+          export MECCHA_TALK_MOUTH=room
+          pactl set-default-source speaker_booth
+          cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
+          cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
+          cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
+          export MECCHA_BIN="$PWD/target/debug/meccha"
+          cd desktop
+          xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
+          exit ${failed:-0}
+          EOS
+          dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: talk-linux
+          path: desktop/playtest-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      MECCHA_VOICE_TEST: CABLE Output
+      # One cable is loudspeaker and microphone at once. The person comes out
+      # of the loudspeaker here, so what is played is not taken out.
+      MECCHA_VOICE_ALONE: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # GitHub's machines have no loudspeaker: a made-up one.
+      - uses: LABSN/sound-ci-helpers@55846af113d30a2e6aa99be178b41a59ea92c759
+      - name: Voices
+        shell: pwsh
+        run: |
+          mkdir "$env:RUNNER_TEMP\speech" | Out-Null
+          powershell -NoProfile -Command {
+            Add-Type -AssemblyName System.Speech
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $s.SetOutputToWaveFile("$env:RUNNER_TEMP\whole.wav")
+            $s.Speak($env:MECCHA_EARS_TEXT)
+            $n = 0
+            foreach ($line in Get-Content tests\spoken\questions.txt) {
+              $n++
+              $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech\$n.wav")
+              $s.Speak($line)
+            }
+            mkdir "$env:RUNNER_TEMP\halts" | Out-Null
+            $n = 0
+            foreach ($line in Get-Content tests\spoken\halts.txt) {
+              $n++; $k = 0
+              foreach ($part in $line.Split('|')) { $k++; $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-$k.wav"); $s.Speak($part) }
+            }
+            $s.SetOutputToWaveFile("$env:RUNNER_TEMP\stop.wav")
+            $s.Speak("Stop.")
+            $s.Dispose()
+          }
+          "MECCHA_EARS_SPEECH=$env:RUNNER_TEMP\whole.wav" >> $env:GITHUB_ENV
+          "MECCHA_TALK_SPEECH=$env:RUNNER_TEMP\speech" >> $env:GITHUB_ENV
+          "MECCHA_TALK_HALTS=$env:RUNNER_TEMP\halts" >> $env:GITHUB_ENV
+          "MECCHA_TALK_STOP=$env:RUNNER_TEMP\stop.wav" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Electron no longer fetches its program by itself.
+      - run: npm ci && node node_modules/electron/install.js
+        working-directory: desktop
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: talk
+          cache-directories: ~/AppData/Local/meccha/voice
+          cache-on-failure: true
+      - run: cargo test --locked -p meccha --test live_cli --no-run
+      - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
+      - name: The whole app
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: desktop
+        run: |
+          export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
+          node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
+          exit ${PIPESTATUS[0]}
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: talk-windows
+          path: desktop/playtest-out
+          if-no-files-found: ignore
+          retention-days: 7

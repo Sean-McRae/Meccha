@@ -415,6 +415,11 @@ impl Pace {
         self.again = true;
     }
 
+    /// Whether [`Pace::due`] would give a look now.
+    pub fn is_due(&self, now: f64, eye: &Eye) -> bool {
+        self.turn(now, eye).is_some()
+    }
+
     /// Whether to look now. Ask only when a look can be taken: with an
     /// answer it counts as taken.
     pub fn due(&mut self, now: f64, eye: &Eye) -> Option<Turn> {

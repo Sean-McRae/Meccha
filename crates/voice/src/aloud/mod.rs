@@ -8,6 +8,7 @@
 //! matter: the same sentences go to Meccha's own and to the system's.
 
 mod language;
+pub mod markdown;
 mod words;
 
 use serde::{Deserialize, Serialize};

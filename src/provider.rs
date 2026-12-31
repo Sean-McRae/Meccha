@@ -676,6 +676,17 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// Whether the server would be asked exactly the same.
+    pub fn same_as(&self, other: &ChatRequest) -> bool {
+        self.model == other.model
+            && self.system == other.system
+            && (self.max_tokens, self.temperature) == (other.max_tokens, other.temperature)
+            && (self.messages.len(), self.tools.len()) == (other.messages.len(), other.tools.len())
+            && self.tools.iter().zip(&other.tools).all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+            // The newest first: that is where two differ.
+            && self.messages.iter().zip(&other.messages).rev().all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+    }
+
     pub fn new(model: &str, system: &str, messages: Vec<Message>, tools: Vec<ToolDef>, max_tokens: u32) -> Self {
         Self {
             model: model.to_string(),
@@ -1293,7 +1304,32 @@ impl ProviderClient {
         on_delta: DeltaCallback<'a>,
         on_retry: RetryCallback<'a>,
     ) -> BoxFuture<'a, Result<LlmResponse>> {
-        Box::pin(self.stream_with_options_unboxed(req, opts, on_delta, on_retry))
+        use crate::swarm::order::{self, Need};
+        Box::pin(async move {
+            // Many at once: nobody stands in anybody's way.
+            let room = || crate::swarm::room(&self.config, &req.model);
+            if room().is_none() {
+                return self.stream_with_options_unboxed(req, opts, on_delta, on_retry).await;
+            }
+            let (order, need) = (order::at(&self.config.base_url), opts.need());
+            loop {
+                let ticket = if opts.ticket == 0 { order::ticket() } else { opts.ticket };
+                let place = order.enter(ticket, need, opts.firm, || room().unwrap_or(order::Room::MANY)).await;
+                tokio::select! {
+                    biased;
+                    reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => {
+                        place.is_over();
+                        return reply;
+                    }
+                    _ = order.given_up(ticket), if opts.ticket == 0 || need == Need::Ahead => {}
+                }
+                // The connection is closed: the server has the place again.
+                drop(place);
+                if matches!(need, Need::Look | Need::Ahead) {
+                    return Err(anyhow::Error::new(order::MadeWay));
+                }
+            }
+        })
     }
 
     async fn stream_with_options_unboxed(
@@ -1345,12 +1381,19 @@ impl ProviderClient {
                     delta => delta,
                 };
                 if matches!(delta, Delta::Call(_) | Delta::Writing(_)) {
-                    called.store(true, Ordering::SeqCst);
+                    if !called.swap(true, Ordering::SeqCst) && opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).holds(opts.ticket);
+                    }
                     on_delta(delta);
                     return;
                 }
                 emitted.store(true, Ordering::SeqCst);
-                first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                first_token.lock().unwrap().get_or_insert_with(|| {
+                    if opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).speaks(opts.ticket);
+                    }
+                    std::time::Instant::now()
+                });
                 if !inline_on {
                     tell(delta);
                     return;

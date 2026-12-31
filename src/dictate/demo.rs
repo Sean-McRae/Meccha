@@ -8,7 +8,7 @@
 //!
 //! `~word` is a word the engine is unsure of; `heard>meant` is shown as
 //! `heard` until it settles. Directions: `[pause:SECONDS]`, `[muted]`,
-//! `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
+//! `[halt]` (a silence that may be the end) and `[said]` (the end of one thing said), both in voice mode, `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
 //! `[none]` (no microphone), `[download:MB]`, `[download-fails]`,
 //! `[opening:SECONDS]`, `[finishing:SECONDS]`.
 
@@ -40,7 +40,7 @@ pub(super) fn downloaded() -> Option<Voice> {
 #[cfg(any(debug_assertions, test))]
 pub(super) fn script(text: &str) -> crate::voice::script::Script {
     use crate::voice::script::{Script, Step};
-    use crate::voice::{ErrorKind, LiveText, Notice, NoticeKind, VoiceError, Word};
+    use crate::voice::{ErrorKind, LiveText, Notice, NoticeKind, Transcript, VoiceError, Word};
     use std::time::Duration;
 
     let mut script = Script::saying("");
@@ -69,10 +69,23 @@ pub(super) fn script(text: &str) -> crate::voice::script::Script {
                     steps.push(Step::Text(live(&words, settled)));
                     steps.push(Step::Pause(time));
                 }
+                "halt" => {
+                    settled = words.len();
+                    steps.push(Step::Text(live(&words, settled)));
+                    steps.push(Step::SoFar);
+                }
+                "said" => {
+                    let text = words.iter().map(|w| w.1.as_str()).collect::<Vec<_>>().join(" ");
+                    steps.push(Step::Said(Transcript { text, ..Transcript::default() }));
+                    words.clear();
+                    settled = 0;
+                }
                 "muted" => steps.push(notice(NoticeKind::Silent, "Your microphone is muted · unmute it in the sound settings")),
                 "quiet" => steps.push(notice(NoticeKind::TooQuiet, "You are hard to hear · move closer to the microphone")),
                 "clipping" => steps.push(notice(NoticeKind::Clipping, "Too loud, the sound is cut off · move back or lower the input level")),
                 "ok" => steps.push(Step::Notice(None)),
+                "plays" => steps.push(Step::Plays(true)),
+                "silent" => steps.push(Step::Plays(false)),
                 "unplugged" => {
                     steps.push(Step::Fail(VoiceError::new(ErrorKind::MicrophoneGone, "The microphone was unplugged", "Plug it in and start again")))
                 }

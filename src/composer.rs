@@ -39,6 +39,8 @@ const REFUSED_FOR: Duration = Duration::from_millis(600);
 pub(crate) enum Asked {
     /// Send this draft (trimmed, its pastes still marks).
     Send(String),
+    /// Send what was said in voice mode: words, never a command.
+    Said(String),
     /// Stop the turn.
     Stop,
     /// Leave Meccha.
@@ -150,6 +152,11 @@ impl Composer {
         Self { editor: LineEditor::multiline(), ..Self::default() }
     }
 
+    /// Asks for something as a key would.
+    pub(crate) fn asks_for(&mut self, what: Asked) {
+        self.asked.push_back(what);
+    }
+
     /// What the last keys asked for, oldest first.
     pub(crate) fn take_asked(&mut self) -> Vec<Asked> {
         self.asked.drain(..).collect()
@@ -188,6 +195,10 @@ impl Composer {
     // ── Keys ──
 
     pub(crate) fn key(&mut self, key: &Key) {
+        // The microphone is that of the talk while one is on.
+        if self.voice.is_none() && crate::interactive::talk_ui::key(key) {
+            return;
+        }
         let fed = dictate::feed(&mut self.voice, key, &mut self.editor);
         self.fed(fed, Some(key));
     }
@@ -215,6 +226,7 @@ impl Composer {
                 }
                 dictate::note_follows(&before, &self.editor.text);
                 if ended.send {
+                    crate::voice_mode::spoke(&paste::expand(&self.editor.text));
                     self.press(&Key::Enter);
                 }
             }
@@ -348,6 +360,9 @@ impl Composer {
         dictate::clear_note();
         self.history.add(&text);
         // Speaking is for now, not for after the turn.
+        if crate::interactive::talk_ui::at_once(&text) {
+            return;
+        }
         if crate::interactive::voice_ui::starts_at_once(&text) {
             return self.talk();
         }
@@ -529,6 +544,8 @@ impl Composer {
             lines.push(Line::Still(String::new()));
         }
         lines.extend(waiting.into_iter().map(Line::Still));
+        // The microphone is open: that is always to be seen.
+        lines.extend(crate::interactive::talk_ui::row(width, color).map(Line::Still));
         let anchor = lines.len();
         // A voice rises from the line, in the row above it; at rest that row
         // stays free, so the line keeps its place.
@@ -913,8 +930,10 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
         if let Some(asked) = lock(composer).asked.pop_front() {
             return Some(asked);
         }
-        let speaking = lock(composer).voice.is_some();
-        crate::presence::types(speaking || !lock(composer).editor.text.is_empty());
+        let dictates = lock(composer).voice.is_some();
+        crate::presence::types(dictates || !lock(composer).editor.text.is_empty());
+        // What is said in a talk comes without a key.
+        let speaking = dictates || crate::voice_mode::on();
         let returns = crate::presence::returns();
         let key = reader.read(if speaking { dictate::FRAME } else { FOREVER }).ok()?;
         if crate::presence::returns() != returns && crate::catchup::due_now() {

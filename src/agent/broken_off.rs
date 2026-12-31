@@ -140,12 +140,16 @@ impl Agent {
         }
     }
 
-    /// The reply ends here because the person wrote. `ahead` has come to rest.
+    /// The reply ends here because the person wrote, to this agent (`theirs`)
+    /// or to the main one, which needed the model. `ahead` has come to rest.
     /// Whether anything had come of it, and whether anything of it was done.
-    pub(super) fn break_off(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, ahead: Option<ahead::Ahead>, unsaid: Unsaid, held: &str) -> (bool, bool) {
+    pub(super) fn break_off(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, ahead: Option<ahead::Ahead>, unsaid: Unsaid, held: &str, theirs: bool) -> (bool, bool) {
         let begun: Vec<String> = self.begun.lock().unwrap().iter().filter_map(|b| if let Block::ToolUse { id, .. } = b { Some(id.clone()) } else { None }).collect();
         let before: usize = self.begun.lock().unwrap().iter().map(|b| if let Block::Text { text } = b { text.len() } else { 0 }).sum();
         let streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
+        if !theirs {
+            swarm::order::note_broken_off(streamed.len() + unsaid.thought.len() + unsaid.args.len().max(held.len()));
+        }
         let ran = self.keep_begun(tx, ahead, "Not finished: the person wrote to you while this call ran.");
         // Behind the calls that ran there is seldom more than a word.
         let text = if ran { streamed.get(before..).unwrap_or("") } else { streamed.as_str() };
@@ -160,7 +164,7 @@ impl Agent {
         let known = unsaid.calls.iter().filter(|(call, _)| is_begun(call)).map(|(_, at)| *at).max().unwrap_or(0);
         let mut said = String::new();
         if shown {
-            said.push_str("The person has your text up to its last word above.\n");
+            said.push_str(if theirs { "The person has your text up to its last word above.\n" } else { "Your text stands above up to its last word.\n" });
         }
         let thought = unsaid.thought.get(known..).unwrap_or("").trim();
         if !thought.is_empty() {
@@ -182,6 +186,13 @@ impl Agent {
         }
         if said.is_empty() && !ran {
             return (false, false);
+        }
+        if !theirs {
+            self.push_harness_message(
+                tx,
+                format!("{BROKEN_OFF_OPEN}\nThe model was needed for a moment for something the person said to the main agent, so your reply ends here. Your task is the same.\n{said}Go on from here: take over what is written above, and do nothing a second time.\n</reply_broken_off>"),
+            );
+            return (true, ran);
         }
         self.push_harness_message(
             tx,

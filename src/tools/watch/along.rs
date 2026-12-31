@@ -16,6 +16,7 @@ use super::{camera, shown, voice};
 use crate::models::{CallOptions, Effort};
 use crate::provider::{unkept, Block, ChatRequest, Delta, Message};
 use crate::runtime::Runtime;
+use crate::swarm::order::{self, Need};
 use base64::Engine as _;
 use meccha_ears::{Listening, Options, Target};
 use meccha_watch::along::{clock, leaf, Eye, Leaf, Mark, Pace, Reel, Turn, Why};
@@ -346,12 +347,12 @@ impl By {
     }
 
     /// Asks without thought; `on` gets the answer as far as it is written.
-    /// Gives it with the tokens it took. `None`: no answer in time.
-    pub(super) async fn ask(&self, system: &str, content: Vec<Block>, room: u32, limit: Duration, on: &(dyn Fn(&str) + Send + Sync)) -> Option<(String, u64)> {
+    /// Gives it with the tokens it took.
+    pub(super) async fn ask(&self, need: Need, system: &str, content: Vec<Block>, room: u32, limit: Duration, on: &(dyn Fn(&str) + Send + Sync)) -> Result<(String, u64), Lost> {
         let (provider, model) = (&self.runtime.provider, self.runtime.model.as_str());
         let request = ChatRequest::new(model, system, vec![Message::user_blocks(content)], Vec::new(), room);
         let off = provider.profile(model).profile.effort.patch(Effort::Off).is_some();
-        let options = CallOptions { lane: crate::models::Lane::Side, effort: Some(if off { Effort::Off } else { Effort::Low }), no_thought: true, ..CallOptions::default() };
+        let options = CallOptions { lane: crate::models::Lane::Side, effort: Some(if off { Effort::Off } else { Effort::Low }), no_thought: true, need: Some(need), ..CallOptions::default() };
         let written = Mutex::new(String::new());
         let on_delta = |delta: Delta| {
             if let Delta::Text(more) = delta {
@@ -368,11 +369,31 @@ impl By {
             }
             provider.stream_with_options(&request, options, &on_delta, &on_retry).await
         };
-        let reply = tokio::time::timeout(limit, work).await.ok()?.ok()?;
+        let reply = match tokio::time::timeout(limit, work).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) if e.is::<order::MadeWay>() => return Err(Lost::MadeWay),
+            _ => return Err(Lost::Silent),
+        };
         self.state.add_usage(&reply.usage);
         let u = &reply.usage;
-        Some((reply.text(), u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens))
+        Ok((reply.text(), u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens))
     }
+
+    /// Whether the server has a place that nothing would have to leave.
+    fn has_place(&self) -> bool {
+        let config = &self.runtime.provider.config;
+        crate::swarm::room(config, &self.runtime.model).is_none_or(|room| order::at(&config.base_url).has_place(room))
+    }
+}
+
+/// Why there is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lost {
+    /// None in time.
+    Silent,
+    /// Something more important needed the model. What it was to look at is
+    /// over: it is not asked again.
+    MadeWay,
 }
 
 fn picture(leaf: &Leaf) -> Block {
@@ -459,6 +480,8 @@ pub(super) struct Along {
     spent: Mutex<VecDeque<(Instant, u64)>>,
     ears: Mutex<Option<Arc<Listening>>>,
     heard: Mutex<VecDeque<(Instant, String)>>,
+    /// Keeps a place at the server for looks.
+    spare: Mutex<Option<order::Spare>>,
 }
 
 static GOING: Mutex<Vec<Arc<Along>>> = Mutex::new(Vec::new());
@@ -483,6 +506,7 @@ impl Along {
             ears.end();
         }
         self.forget();
+        lock(&self.spare).take();
         lock(&GOING).retain(|one| !std::ptr::eq(one.as_ref(), self));
         self.changed.notify_one();
         registry::bump();
@@ -589,7 +613,8 @@ impl Along {
         let mut all: Vec<String> = lock(&self.heard).iter().map(|(_, text)| text.clone()).collect();
         all.extend(match lock(&self.ears).as_ref() {
             Some(ears) => ears.latest().filter(|l| !all.contains(l)),
-            None => listen::latest(&self.session),
+            // There Meccha's own voice is among what sounds.
+            None => listen::latest(&self.session).and_then(voice::not_own),
         });
         let all = all.join(" ").replace(['"', '\n'], " ");
         let much = all.chars().count().saturating_sub(300);
@@ -602,7 +627,7 @@ impl Along {
 }
 
 /// The thread that sees every picture. It judges nothing.
-fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Job>, most: usize) {
+fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Job>, most: usize, has_place: &dyn Fn() -> bool) {
     let mut paces = [Pace::new(true), Pace::new(false)];
     let mut firsts = [true, true];
     let mut version = 0;
@@ -666,12 +691,20 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
         if it.unsure.swap(false, Ordering::SeqCst) {
             paces[0].unsure();
         }
+        let mut sent = false;
         for (i, lane) in [Lane::Events, Lane::Company].into_iter().enumerate() {
             let wanted = match lane {
                 Lane::Events => wish.events.iter().any(|e| e.still.is_none()),
                 Lane::Company => !wish.company.is_empty() && voice::wants(),
             };
             if !wanted || it.out[i].load(Ordering::SeqCst) >= if lane == Lane::Events { most } else { 1 } {
+                continue;
+            }
+            // At a full server a look takes the place of the one before it:
+            // the one that is out for what they wait for ends first, or none
+            // would ever come to its end.
+            let first = lane == Lane::Events && it.out[i].load(Ordering::SeqCst) == 0;
+            if !first && (sent || !paces[i].is_due(now, &lock(&it.sees).eye) || !has_place()) {
                 continue;
             }
             let sees = lock(&it.sees);
@@ -691,6 +724,7 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             if jobs.send(job).is_err() {
                 return;
             }
+            sent = true;
         }
     }
 }
@@ -701,14 +735,19 @@ async fn looks(it: Arc<Along>, by: By, mut jobs: UnboundedReceiver<Job>) {
         let (it, by) = (it.clone(), by.clone());
         tokio::spawn(async move {
             let lane = job.lane as usize;
-            let answered = !it.is_on() || match job.lane {
+            let looked = match job.lane {
+                _ if !it.is_on() => Ok(()),
                 Lane::Events => looks_for(&it, &by, &job).await,
                 Lane::Company => keeps_company(&it, &by, &job).await,
             };
             it.out[lane].fetch_sub(1, Ordering::SeqCst);
             let failed = {
                 let mut notes = lock(&it.notes);
-                notes.failed = if answered { 0 } else { notes.failed + 1 };
+                match looked {
+                    Ok(()) => notes.failed = 0,
+                    Err(Lost::Silent) => notes.failed += 1,
+                    Err(Lost::MadeWay) => return,
+                }
                 notes.failed
             };
             // Once: that nothing comes is worth knowing, each time is not.
@@ -780,18 +819,18 @@ fn requests(asked: Vec<&Awaited>) -> Vec<Vec<&Awaited>> {
     after.into_iter().map(|e| vec![e]).chain(std::iter::once(rest)).filter(|r| !r.is_empty()).collect()
 }
 
-/// Whether something that is waited for has happened. False: no answer.
-async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> bool {
+/// Whether something that is waited for has happened.
+async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
     let asked: Vec<Awaited> = lock(&it.notes).standing.asked(&job.wish).into_iter().cloned().collect();
     for together in requests(asked.iter().collect()) {
-        if it.is_on() && !asks_about(it, by, job, &together).await {
-            return false;
+        if it.is_on() {
+            asks_about(it, by, job, &together).await?;
         }
     }
-    true
+    Ok(())
 }
 
-async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> bool {
+async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> Result<(), Lost> {
     let beginning = if asked.iter().any(|e| e.after.is_some()) { lock(&it.notes).before.clone() } else { None };
     let read = |answer: &str, e: &Awaited| if asked.len() == 1 { read_one(answer) } else { read_named(answer, &e.name) };
     let news: Mutex<HashSet<String>> = Mutex::default();
@@ -814,7 +853,7 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
         }
     };
     let content = context(it, job, beginning.as_ref(), question(asked));
-    let Some((answer, tokens)) = by.ask(RULES, content, 60 + 40 * asked.len() as u32, LONGEST, &on).await else { return false };
+    let (answer, tokens) = by.ask(Need::Look, RULES, content, 60 + 40 * asked.len() as u32, LONGEST, &on).await?;
     it.spends(tokens);
     // The end of the answer ends its last word.
     on(&format!("{answer}\n"));
@@ -842,17 +881,17 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
     if unsure {
         it.unsure.store(true, Ordering::SeqCst);
     }
-    true
+    Ok(())
 }
 
-/// Whether there is a word to say about it. False: no answer.
-async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> bool {
+/// Whether there is a word to say about it.
+async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
     let question = format!(
         "You watch this together with a person who wants: {}.\n{FIRST_LINE}Line 2: what you say to them about what is there now, not what is over: one short sentence as to a friend beside you on the sofa, in everyday words, no poetry, no mere description, in the language of their wish. Or only the word nothing.",
         job.wish.company
     );
     let content = context(it, job, None, question);
-    let Some((answer, tokens)) = by.ask(RULES, content, 120, LONGEST, &|_| {}).await else { return false };
+    let (answer, tokens) = by.ask(Need::Look, RULES, content, 120, LONGEST, &|_| {}).await?;
     it.spends(tokens);
     notes_seen(it, job.turn.to, &answer);
     let all = lines(&answer);
@@ -860,7 +899,7 @@ async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> bool {
     if !say.is_empty() && !say.to_lowercase().starts_with("nothing") {
         says(it, job, say, false);
     }
-    true
+    Ok(())
 }
 
 /// Says it to the person, if it is still about what is there.
@@ -1183,15 +1222,20 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         spent: Mutex::default(),
         ears: Mutex::default(),
         heard: Mutex::default(),
+        spare: Mutex::new(Some(order::spare())),
     });
     lock(&GOING).push(one.clone());
     let (give, jobs) = unbounded_channel();
     let by = By::of(ctx);
     let most = if by.runtime.provider.at_once(&by.runtime.model) { 2 } else { 1 };
+    let has_place = {
+        let by = by.clone();
+        move || by.has_place()
+    };
     tokio::spawn(looks(one.clone(), by, jobs));
     let it = one.clone();
     let thread = std::thread::Builder::new().name("watching".into()).spawn(move || match opens() {
-        Ok(views) => watches(&it, views, &give, most),
+        Ok(views) => watches(&it, views, &give, most, &has_place),
         Err(why) => it.gone(why),
     });
     if let Err(e) = thread {
@@ -1397,6 +1441,25 @@ pub(super) mod tests {
         assert!(registry::take_notices("along-wave").join("").contains("The person ended the watching."));
     }
 
+    /// Where all places are taken a new look ends the one before it: looks
+    /// that follow each other quicker than they are answered would all end so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wave_is_answered_at_a_server_that_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _server) = at(dir.path(), "along-full", |_| answer(Duration::from_millis(1_400), "Line 1: A person waves.\nLine 2: Yes. Hello in the crowd!")).await;
+        let order = order::at(&ctx.runtime.provider.config.base_url);
+        let mut busy = Vec::new();
+        for _ in 0..16 {
+            busy.push(order.enter(order::ticket(), Need::Step, false, || order::Room::MANY).await);
+        }
+        let wish = wish(&json!({"for": [{"when": "a person waves", "say": "a short greeting"}], "company": "short remarks"})).unwrap();
+        let one = over(&ctx, "camera", "the crowd".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
+        assert!(until(9.0, || said("Hello in the crowd!") > 0).await, "{:?}", lock(&voice::SAID));
+        // A look that has made way is no fault of the model.
+        assert_eq!(said("Watching the crowd: the model does not answer"), 0);
+        one.end();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_quiet_scene_brings_no_chatter_and_no_cost() {
         let dir = tempfile::tempdir().unwrap();
@@ -1494,6 +1557,21 @@ pub(super) mod tests {
         assert_eq!(camera::state(&ctx.state, "along-click"), json!({"on": true, "allowed": true, "asked": false}));
         camera::click(&ctx, false);
         assert!(!camera_is_on("along-click"));
+        // A voice may come from a loudspeaker: it asks, and their hand opens
+        // it for what was asked.
+        let (ctx, server) = at(dir.path(), "along-by-voice", |_| answer(Duration::ZERO, "yes")).await;
+        let words = "Could you open my webcam and wave back at me?";
+        crate::voice_mode::spoke(words);
+        ctx.state.rules.hear(words);
+        let out = run(&ctx, &call).await;
+        assert!(out.is_error && out.output.contains("by voice") && !camera_is_on("along-by-voice"), "{}", out.output);
+        assert_eq!(server.bodies.lock().unwrap().len(), 1);
+        assert_eq!(camera::state(&ctx.state, "along-by-voice"), json!({"on": false, "allowed": false, "asked": true}));
+        camera::click(&ctx, true);
+        assert!(until(10.0, || camera_is_on("along-by-voice")).await);
+        let when = lock(&here("along-by-voice")[0].wish).1.events[0].when.clone();
+        assert_eq!(when, "a wave");
+        camera::click(&ctx, false);
     }
 
     #[tokio::test(flavor = "multi_thread")]

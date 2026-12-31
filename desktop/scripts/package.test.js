@@ -7,10 +7,11 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 
-test('macOS says plainly what the microphone and the sound of programs are for', () => {
+test('macOS says plainly what the microphone, the sound of programs and the camera are for', () => {
   const said = require('../package.json').build.mac.extendInfo;
-  assert.match(said.NSMicrophoneUsageDescription, /only after you press the microphone/);
+  assert.match(said.NSMicrophoneUsageDescription, /only after you press the microphone or start voice mode/);
   assert.match(said.NSAudioCaptureUsageDescription, /what a program plays.*never uses the microphone/);
+  assert.match(said.NSCameraUsageDescription, /only after you ask for it.*keeps none unless you ask/);
 });
 
 test('only vendored files that are still written are packed', () => {
@@ -33,8 +34,8 @@ test('an app without those words does not pass, in a trial or in a release', () 
   const { madeForMac } = require('../main/made-for-mac.js');
   const { extendInfo } = require('../package.json').build.mac;
   const passes = (said) => { const all = []; madeForMac('Meccha.app', (_name, ok) => all.push(ok), () => said); return all; };
-  assert.deepEqual(passes(extendInfo), [true, true]);
-  assert.deepEqual(passes({ NSMicrophoneUsageDescription: 'This app needs access to the microphone' }), [false, false]);
+  assert.deepEqual(passes(extendInfo), [true, true, true]);
+  assert.deepEqual(passes({ NSMicrophoneUsageDescription: 'This app needs access to the microphone' }), [false, false, false]);
   const flow = require('node:fs').readFileSync(require('node:path').join(__dirname, '../../.github/workflows/desktop.yml'), 'utf8');
   const step = flow.split('      - ').find((one) => one.includes('made-for-mac.js'));
   assert.ok(step && !/outputs\.tag/.test(step), 'the check must not depend on the tag');

@@ -41,14 +41,23 @@ else is waited for goes into one request, which is quicker than one each.
 while it was written, or after six seconds. The person has it in the chat. The
 agent reads what happened as a `<monitor-event>`: at once for what it wants to
 act on (`tell`), else along with whatever it reads next, so that hours of
-remarks begin no steps and fill nothing.
+remarks begin no steps and fill nothing. In voice mode it is spoken too, when
+nobody else has the word, and what Meccha said itself is taken out of what is
+heard.
+
+**Its place at the server.** A look goes before quiet work and before helpers'
+next steps, and while something is watched one place stays free for it. At a
+full server a new look ends the one before it, so only one is out there at a
+time, and a remark waits for a free place. A look that had to make way is not
+asked again: its moment is over.
 
 **Whose camera.** It opens on the person's own typed words in this session, on
 their click, or on their yes to a question. Their words are those the program
 was given as theirs; what a page, a file or a film says is not among them. A
 short question to the model reads whether they ask for it; no answer is no.
 Words that came by voice may have come out of a loudspeaker, so they light up
-the camera button instead, and its click opens it. The agent's own idea is
+the camera button instead, and its click opens it; in the terminal one written
+word does. A question about it is answered on the screen, not aloud. The agent's own idea is
 asked about where things are asked at all; in full autonomy, and where nobody
 is there, it stays shut. No rule can allow it for good.
 

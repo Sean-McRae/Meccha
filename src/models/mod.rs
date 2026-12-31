@@ -122,6 +122,8 @@ impl Lane {
     }
 }
 
+use crate::swarm::order::Need;
+
 /// Per-request options beyond the [`crate::provider::ChatRequest`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions {
@@ -134,11 +136,31 @@ pub struct CallOptions {
     /// The caller goes on from a reply that broke off (see
     /// [`crate::provider::LlmResponse::cut_off`]) instead of asking anew.
     pub goes_on: bool,
+    /// Who waits for it, where the lane does not say (see
+    /// [`crate::swarm::order`]).
+    pub need: Option<Need>,
+    /// The sender ends it himself when it has to make way
+    /// ([`crate::swarm::order::Order::given_up`]); 0 where he does not.
+    pub ticket: u64,
+    /// It does not make way.
+    pub firm: bool,
 }
 
 impl CallOptions {
     pub fn lane(lane: Lane) -> CallOptions {
         CallOptions { lane, ..CallOptions::default() }
+    }
+
+    /// Nobody waits for the answer.
+    pub fn quiet(self) -> CallOptions {
+        CallOptions { need: Some(Need::Quiet), ..self }
+    }
+
+    pub fn need(&self) -> Need {
+        self.need.unwrap_or(match self.lane {
+            Lane::Agent => Need::Helper,
+            _ => Need::Step,
+        })
     }
 }
 

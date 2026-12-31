@@ -1,6 +1,8 @@
 //! What watching along says to the person. It stands in the chat in any case;
 //! where voice mode is on, it is spoken as well.
 
+use crate::voice::talk::hears::{heard, Heard};
+use crate::voice_mode;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,21 +20,39 @@ pub(super) struct Remark {
 
 /// Whether remarks nobody asked for one by one are welcome now.
 pub(super) fn wants() -> bool {
-    true
+    !voice_mode::on() || voice_mode::wants_remarks()
 }
 
 /// Whether some of these words of the person's came by voice: a loudspeaker
 /// or somebody else in the room may have said them.
-pub(super) fn by_voice(_message: &str) -> bool {
-    false
+pub(super) fn by_voice(message: &str) -> bool {
+    voice_mode::by_voice(message)
+}
+
+/// What of these words from the loudspeaker Meccha did not say itself.
+pub(super) fn not_own(line: String) -> Option<String> {
+    let now = Instant::now();
+    let own = voice_mode::own_words(now.checked_sub(Duration::from_secs(12)).unwrap_or(now));
+    if own.is_empty() {
+        return Some(line);
+    }
+    let own: Vec<String> = own.into_iter().map(|own| own.text).collect();
+    match heard(&line, &own.join(" "), false) {
+        Heard::Nothing => None,
+        Heard::Words(words) => Some(words),
+        _ => Some(line),
+    }
 }
 
 pub(super) fn say(remark: Remark) {
     let Remark { text, about, answers, until, still } = remark;
-    // Only a voice needs to know these.
-    let _ = (about, answers);
-    if Instant::now() < until && still() {
-        chat(text);
+    if Instant::now() >= until || !still() {
+        return;
+    }
+    chat(text.clone());
+    if voice_mode::on() {
+        // Whether it was heard changes nothing here: the chat has it.
+        drop(voice_mode::remark(voice_mode::Remark { text, about, answers, until, still }));
     }
 }
 
