@@ -65,6 +65,40 @@ const ready = async (s) => {
 
 module.exports = [
   {
+    // For someone who does not see the screen, or does not use a mouse.
+    name: 'terminal-reader',
+    state: open,
+    sessions,
+    terminal: session,
+    answers: { info: { appVersion: '0.23.0', cliVersion: '0.23.0', platform: 'win32', binary: 'C:\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', pty: true, userName: 'Robin', accessibility: true } },
+    async run(s) {
+      const must = async (code, else_) => {
+        if (!(await s.js(code))) throw new Error(`${else_}; the focus is on ${await s.js('document.activeElement.outerHTML.slice(0, 160)')}`);
+      };
+      const rows = `[...document.querySelectorAll('.xterm-accessibility-tree > *')].map((r) => r.textContent).join('\\n')`;
+      await ready(s);
+      await s.waitFor(`${rows}.includes('Bookings land')`, 3000);
+      await must(`/goes back to Chat/.test(document.getElementById(document.activeElement.getAttribute('aria-describedby')).textContent)`, 'The input does not say how to leave it');
+      await s.shot();
+      await s.js(`window.__meccha.setPref('terminalScreenReader', 'off')`);
+      await must(`!document.querySelector('.xterm-accessibility-tree')`, 'Off did not take the rows away');
+      await s.js(`window.__meccha.setPref('terminalScreenReader', 'on')`);
+      await must(`!!document.querySelector('.xterm-accessibility-tree')`, 'On did not bring the rows');
+
+      // The arrow keys on the tabs leave the focus there; a click goes in.
+      await s.key('1', ['control']);
+      await must(`!!document.activeElement.closest('#composer')`, 'Ctrl+1 did not go to the message box');
+      await s.js(`document.querySelector('[role="tab"][aria-selected="true"]').focus()`);
+      await s.key('Right');
+      await s.wait(400);
+      await must(`window.__meccha.state.view === 'terminal' && document.activeElement.matches('[role="tab"]')`, 'The arrow key left the tabs');
+      await s.key('Left');
+      await s.click('[role="tab"]:last-child');
+      await s.wait(400);
+      await must(`!!document.activeElement.closest('.xterm')`, 'A click on Terminal did not go in');
+    },
+  },
+  {
     // The mock CLI echoes what reaches it.
     name: 'terminal-keys',
     state: open,

@@ -5,6 +5,7 @@ import { state, currentChat, prefs, setPref, DEFAULT_PREFS } from './state.js';
 import { on, emit } from './bus.js';
 import { action } from './actions.js';
 import { $, h, append, clear } from './ui/dom.js';
+import { keepFocus, focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
 import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
@@ -57,7 +58,8 @@ const copy = (text, said) => {
 
 // ── The kinds of rows ────────────────────────────────────────────────────
 // Each: look (changes when the row must be drawn again), main (what the row
-// says), body (what a click shows, or null), menu, and tool: a button of its own.
+// says), body (what a click shows, or null; opens: whether there is any), menu,
+// and tool: a button of its own.
 
 const STATUS = {
   running: ['circle-dot', 'Running'],
@@ -68,17 +70,19 @@ const STATUS = {
   denied: ['shield-alert', 'Not allowed'],
   stopped: ['square', 'Stopped'],
 };
+// What stands in words at the end of a row; its mark then need not say it too.
+const SAID = { queued: 'Waiting', background: 'In background', error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
+const named = (label) => (label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' });
 const mark = (status) => {
   const [name, label] = STATUS[status] || STATUS.ok;
-  return h('span.act-mark', { class: `is-${status}`, role: 'img', 'aria-label': label }, icon(name, 14));
+  return h('span.act-mark', { class: `is-${status}`, ...named(SAID[status] ? null : label) }, icon(name, 14));
 };
 const isLive = (item) => item.status === 'running' || item.status === 'queued' || item.running === true;
 
 function timeOf(item) {
   if (item.status === 'running' && item.startedAt) return h('span.act-time.tnum', { dataset: { since: item.startedAt } }, duration(Date.now() - item.startedAt));
-  const said = { queued: 'Waiting', background: 'In background', denied: 'Not allowed', stopped: 'Stopped' }[item.status];
-  if (said) return h('span.act-time', { class: item.status === 'denied' ? 'warn' : '' }, said);
-  if (item.status === 'error') return h('span.act-time.bad', 'Failed');
+  const said = SAID[item.status];
+  if (said) return h('span.act-time', { class: { denied: 'warn', error: 'bad' }[item.status] || '' }, said);
   return item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null;
 }
 
@@ -88,7 +92,7 @@ const KINDS = {
   file: {
     look: (f) => [f.version, f.kind, f.running, f.add, f.del].join(),
     main: (f) => [
-      h('span.act-mark', { class: f.running ? 'is-running' : '', role: 'img', 'aria-label': f.running ? 'Being changed' : { created: 'New', deleted: 'Deleted' }[f.kind] || 'Changed' }, icon(f.running ? 'circle-dot' : { created: 'file-plus', deleted: 'trash-2' }[f.kind] || 'file-pen', 14)),
+      h('span.act-mark', { class: f.running ? 'is-running' : '', ...named(f.running ? f.changes.length && 'Being changed' : { created: 'New', deleted: null, changed: 'Changed' }[f.kind]) }, icon(f.running ? 'circle-dot' : { created: 'file-plus', deleted: 'trash-2' }[f.kind] || 'file-pen', 14)),
       h('span.act-title', { class: f.kind === 'deleted' ? 'gone' : '' }, f.name),
       f.dir ? h('span.act-side', h('bdi', f.dir)) : null,
       h('span.act-gap'),
@@ -144,6 +148,7 @@ const KINDS = {
       h('span.act-gap'),
       h('span.act-time', { class: s.status === 'error' ? 'bad' : '' }, s.status === 'running' ? 'Searching' : s.status === 'error' ? 'Failed' : s.status === 'denied' ? 'Not allowed' : s.results.length ? count(s.results.length, 'result') : s.status === 'ok' ? 'No results' : 'Stopped'),
     ],
+    opens: (s) => s.results.length > 0,
     body: (s) => (s.results.length ? h('div.act-results', s.results.map((r) => h('button.act-result', { type: 'button', title: r.url, onclick: () => openPage(r.url) }, h('span.truncate', r.title), h('span.truncate', r.host)))) : null),
     menu: (s) => [{ label: 'Copy search', icon: 'copy', run: () => copy(s.query, 'Search copied') }],
   },
@@ -196,7 +201,11 @@ function agentBody(agent) {
 function makeRow(kind, item) {
   const row = { kind: KINDS[kind], item, look: null, body: null };
   row.button = h('button.act-main', { type: 'button', onclick: () => press(row) });
-  row.tools = h('div.act-tools');
+  // Made once: a button that is drawn again drops the keyboard's focus. They
+  // act on row.item, which by the time of a click may be a newer one.
+  if (row.kind.tool) row.tool = toolButton(null, null, () => row.kind.tool(row.item)[2]());
+  row.more = toolButton('ellipsis', 'More', () => showMenu(row.more, row.kind.menu(row.item), { align: 'end' }));
+  row.tools = h('div.act-tools', row.tool, row.more);
   row.head = h('div.act-row', row.button, row.tools);
   row.el = h('div.act-item', { dataset: { id: item.id }, oncontextmenu: (ev) => rowMenu(row, ev) }, row.head);
   return row;
@@ -208,7 +217,7 @@ function rowMenu(row, ev) {
   showMenu({ x: ev.clientX, y: ev.clientY }, row.kind.menu(row.item));
 }
 
-const toolButton = (name, tip, run) => h('button.icon-btn.sm', { type: 'button', 'data-tip': tip, onclick: run }, icon(name, 14));
+const toolButton = (name, tip, run) => h('button.icon-btn.sm', { type: 'button', 'data-tip': tip, onclick: run }, name ? icon(name, 14) : null);
 
 function updateRow(row, item) {
   const { kind } = row;
@@ -219,17 +228,23 @@ function updateRow(row, item) {
     clear(row.button);
     append(row.button, kind.main(item));
     if (kind.tip) row.button.title = kind.tip(item);
-    const tool = kind.tool && kind.tool(item);
-    clear(row.tools);
-    // The buttons act on row.item: by the time of a click it may be a newer one.
-    append(row.tools, [
-      tool ? toolButton(tool[0], tool[1], () => kind.tool(row.item)[2]()) : null,
-      toolButton('ellipsis', 'More', (ev) => showMenu(ev.currentTarget, kind.menu(row.item), { align: 'end' })),
-    ]);
-    if (row.body) drawBody(row);
+    if (row.tool) drawTool(row, kind.tool(item));
+    if (row.body) keepFocus(row.el, () => drawBody(row), row.button);
+    if (canOpen(row)) row.button.setAttribute('aria-expanded', String(!!row.body));
+    else row.button.removeAttribute('aria-expanded');
   }
   const expanded = remembered().open.has(item.id);
   if (expanded !== !!row.body) toggleBody(row, expanded);
+}
+
+const canOpen = ({ kind, item }) => !!kind.body && (!kind.opens || kind.opens(item));
+
+function drawTool({ tool: button, button: main }, tool) {
+  if (!tool && button === document.activeElement) main.focus({ preventScroll: true });
+  button.classList.toggle('hidden', !tool);
+  if (!tool || button.dataset.tip === tool[1]) return;
+  button.dataset.tip = tool[1];
+  button.replaceChildren(icon(tool[0], 14));
 }
 
 function drawBody(row) {
@@ -249,7 +264,7 @@ function toggleBody(row, expanded) {
     row.body = null;
   }
   row.el.classList.toggle('open', !!row.body);
-  if (row.kind.body) row.button.setAttribute('aria-expanded', String(!!row.body));
+  if (canOpen(row)) row.button.setAttribute('aria-expanded', String(!!row.body));
 }
 
 function press(row) {
@@ -315,6 +330,7 @@ function fill(section, items, kindOf, noun) {
   const keep = new Set(visible.map((i) => i.id));
   for (const [id, row] of section.rows) {
     if (keep.has(id)) continue;
+    if (row.el.contains(document.activeElement)) section.head.focus({ preventScroll: true });
     row.el.remove();
     section.rows.delete(id);
   }
@@ -471,16 +487,34 @@ function apply({ open: want, focus } = {}) {
     open = next;
     if (open) returnFocus = document.activeElement;
     show();
-    if (open && isOverlay() && !focus) ui.close.focus();
-    if (!open && panel.contains(document.activeElement)) giveFocusBack();
+    if (open && isOverlay() && !focus) ui.close.focus({ preventScroll: true });
+    if (!open && (panel.contains(document.activeElement) || document.activeElement === document.body)) giveFocusBack();
   }
   if (open) showFocus(focus);
+  cover();
 }
 
 function giveFocusBack() {
-  if (returnFocus && returnFocus.isConnected && returnFocus !== document.body) returnFocus.focus();
-  else document.activeElement.blur();
+  const to = returnFocus;
   returnFocus = null;
+  if (to && to !== document.body) to.focus();
+  if (!to || document.activeElement !== to) focusHome();
+}
+
+/**
+ * Lying over the chat, the panel closes it to the keyboard too. The focus goes
+ * in without scrolling: the panel is still sliding in from outside the window.
+ */
+function cover() {
+  const chat = $('chat-view');
+  const over = shown() && isOverlay();
+  $('panel').classList.toggle('overlay', over);
+  if (chat.inert === over) return;
+  chat.inert = over;
+  const at = document.activeElement;
+  if (!over || !(chat.contains(at) || $('terminal-view').contains(at) || at === document.body)) return;
+  if (chat.contains(at)) returnFocus = at;
+  ui.close.focus({ preventScroll: true });
 }
 
 function show() {
@@ -491,12 +525,13 @@ function show() {
     remembered(drawnChat).scroll = ui.scroll.scrollTop;
     panel.classList.add('hidden');
     stopClock();
+    cover();
     return;
   }
   panel.classList.remove('hidden');
   // The room is made at once and only the panel moves: the conversation
   // finds its new width one time, not on every frame.
-  panel.classList.toggle('overlay', isOverlay());
+  cover();
   // Hidden, the list forgot its place; draw() is about to note it for the chat it showed.
   if (drawnChat && drawnChat !== currentChat()) ui.scroll.scrollTop = remembered(drawnChat).scroll;
   const place = remembered().scroll;
@@ -579,10 +614,13 @@ export function installPanel() {
     if (link.dataset.link) openPage(link.dataset.link);
     else copy(decodeURIComponent(link.dataset.code || ''), 'Code copied');
   });
-  $('panel').addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || menuIsOpen()) return;
+  // Beside the chat Esc closes the panel from inside it; over the chat, from
+  // the top bar and from nowhere too, but not from what lies above the panel.
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    const over = isOverlay() && !('sidebarOver' in document.documentElement.dataset);
+    if (!over && !$('panel').contains(ev.target)) return;
     ev.preventDefault();
-    ev.stopPropagation();
     close();
   });
   // Lying over the chat, it goes away when the chat is clicked, unless that click just asked for it.
@@ -590,7 +628,7 @@ export function installPanel() {
     if (!shown() || !isOverlay() || $('panel').contains(ev.target) || performance.now() - changedAt < 80) return;
     close();
   });
-  window.addEventListener('resize', () => shown() && $('panel').classList.toggle('overlay', isOverlay()));
+  window.addEventListener('resize', cover);
 
   on('panel', apply);
   on('view', show);
