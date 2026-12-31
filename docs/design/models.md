@@ -110,7 +110,7 @@ too; only when chosen), `standard` (the extension tools such as Terminal,
 Monitor, Script and Repl wait), `compact` (also rarely used named tools and
 any tool heavier than 2,000 tokens), `lean` (only the lean core up front:
 Read, Write, Edit, Bash, BashOutput, TaskStop, Glob, Grep, WebFetch,
-WebSearch, Agent, AgentWait, TodoWrite, GoalUpdate, AskUserQuestion, Skill,
+WebSearch, Agent, AgentWait, Tell, TodoWrite, GoalUpdate, AskUserQuestion, Skill,
 ToolSearch, plan mode, Wait, Board) and `minimal` (Read, Write, Edit, Bash,
 Glob, Grep, TodoWrite, ToolSearch). Every tier sends more than 12 connected
 MCP tools through ToolSearch too.

@@ -25,6 +25,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene, to study it or to change one of your own |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
 | `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
+| `Tell` | Write to another agent at work on the same request (`to`: its name, or `all`). It reads it before its next step; `now` interrupts what it is thinking, `answer` waits for the answer. See [Agents that talk to each other](agents.md#agents-that-talk-to-each-other) |
 | `Skill` | Load a skill's full instructions by name |
 | `Plugins` | Look for a [plugin](plugins-and-skills.md#plugins) that would make the result better, and ask before installing it |
 | `TodoWrite` | Replace the session todo list |
