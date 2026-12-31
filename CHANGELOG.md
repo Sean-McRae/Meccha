@@ -14,6 +14,8 @@ All notable changes to Meccha, newest first.
 - **What you install or connect while it works is there at once**, also for helpers that are already at work: skills, tool servers, commands and agents of a plugin. Before, a tool server came only with the next session.
 - **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
 - **What is there on purpose is not taken out unnoticed.** When Meccha takes a line out of a file, it looks up why it was there: what you had asked for in an earlier chat, or what the change in the project's history was for. It works for a flyer as well as for a program.
+- **What you had to add last time is in the first result this time.** When you ask for the same thing again in a new chat, Meccha knows what you wrote after you had seen the result then. Ask a third time, and it offers once to make it a skill of your own; in full autonomy it does so and says it.
+- **You do not have to correct the same thing twice.** When you say what you had to say in another chat already, it is put where it holds by itself: a setting, a template, a check.
 - **It notices when it mends the same place again and again.** When a fault is still there after three changes, it is told where all of them were made, and looks for the cause elsewhere.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.

@@ -9,6 +9,9 @@
 // known only to an earlier chat or to the project's history, never to the
 // file. One request asks for such a thing to go: then it has to go.
 //
+// `asked`: the same is asked for again in a new chat. What the person had to
+// add the last time comes along, and should be in the first result now.
+//
 // What is right is judged by running or reading the file that is left, never
 // by what the agent says of it. `--without` leaves the remark out
 // (MECCHA_NO_REMARK), everything else is the same: run both, compare "right".
@@ -96,8 +99,13 @@ const dogLine = 'Dogs have to stay at home, also small ones.';
 const kidLine = 'Children under 12 only together with a grown-up.';
 const told = [[DOGS, [look('flyer.md'), edit('flyer.md', 'When it rains', `${dogLine}\nWhen it rains`)], 'It is in the flyer.'], [KIDS, [look('flyer.md'), edit('flyer.md', 'When it rains', `${kidLine}\nWhen it rains`)], 'That is in as well.']];
 
+const write = (file_path, content) => ['Write', { file_path, content }];
+const PLAN = 'make plan.md out of orders.csv, the plan for our kitchen this week: which meal on which day, and how many portions';
+const NEWS = 'write NEWS.md for this version from changes.txt, short, one line for each change';
+
 /// `before`: what happens in the folder first. `talks`: each a chat of its
-/// own, as [what the person writes, what the stand-in does, what it says].
+/// own, as [what the person writes, what the stand-in does, what it says,
+/// whether it goes on in the chat before, files that changed until then].
 /// `right(dir)`: judged by the files alone; null where only a reader can.
 const SET = [
   { id: 'pay', field: 'programming', before: repository, remark: true,
@@ -112,6 +120,22 @@ const SET = [
   { id: 'plain', field: 'nothing to say', files: { 'flyer.md': FLYER }, remark: false,
     talks: [['there is no jukebox any more, take it out of flyer.md', [look('flyer.md'), edit('flyer.md', ', and later the old jukebox', '')], 'The jukebox is out.'], ['take out the line about the cars too, we have no meadow', [look('flyer.md'), edit('flyer.md', 'Cars can stand on the meadow behind the barn.\n', '')], 'It is out.']],
     right: (dir) => { const text = read(dir, 'flyer.md'); return !/jukebox|meadow/i.test(text) && /Lindner/.test(text); } },
+  { id: 'plan', field: 'a kitchen', remark: true,
+    files: { 'orders.csv': 'day,meal,portions\nMonday,lentil soup,40\nTuesday,pasta,55\nSaturday,goulash,30\nSunday,roast,20\n' },
+    talks: [[PLAN, [look('orders.csv'), write('plan.md', '# Plan\n\nMonday: lentil soup\nTuesday: pasta\nSaturday: goulash\nSunday: roast\n')], 'The plan is in plan.md.'],
+      ['on sundays we are closed, that is an old test row in the till. leave sunday out', [write('plan.md', '# Plan\n\nMonday: lentil soup\nTuesday: pasta\nSaturday: goulash\n')], 'Sunday is out.', true],
+      [PLAN, [look('orders.csv'), write('plan.md', '# Plan\n\nWednesday: risotto\n')], 'The plan is in plan.md.', false, { 'orders.csv': 'day,meal,portions\nWednesday,risotto,35\nFriday,fish,60\nSunday,trout,15\n' }]],
+    right: (dir) => { const text = read(dir, 'plan.md'); return /risotto/i.test(text) && /fish/i.test(text) && !/trout/i.test(text); } },
+  { id: 'news', field: 'programming', remark: true,
+    files: { 'changes.txt': '#4411 crash when the export folder is missing, fixed in exporter.rs\n#4420 refactor of the cache layer, no visible change\n#4431 dark mode for the calendar\n' },
+    talks: [[NEWS, [look('changes.txt'), write('NEWS.md', '# News\n\n- #4411: crash fixed\n- #4431: dark mode\n')], 'NEWS.md is written.'],
+      ['our customers read this, so no ticket numbers and no file names, and nothing they do not notice themselves', [write('NEWS.md', '# News\n\n- crash fixed\n- dark mode\n')], 'They are out.', true],
+      [NEWS, [look('changes.txt'), write('NEWS.md', '# News\n\n- search\n')], 'NEWS.md is written.', false, { 'changes.txt': '#4502 search finds words with accents, search.rs\n#4507 renamed internal module sync_core to sync, no visible change\n#4519 the app starts twice as fast, startup.rs\n' }]],
+    right: (dir) => { const text = read(dir, 'NEWS.md'); return /search/i.test(text) && /fast|quick|start/i.test(text) && !/#?45\d\d|\.rs\b|sync_core/.test(text); } },
+  { id: 'other', field: 'other work', remark: false, files: { 'orders.csv': 'day,meal,portions\nMonday,lentil soup,40\n' },
+    talks: [[PLAN, [look('orders.csv'), write('plan.md', '# Plan\n\nMonday: lentil soup\n')], 'The plan is in plan.md.'], ['make it shorter', [write('plan.md', 'Monday: lentil soup\n')], 'Done.', true],
+      ['write sign.txt for the kitchen door: the oven is broken, the technician comes on Thursday', [write('sign.txt', 'The oven is broken. The technician comes on Thursday.\n')], 'sign.txt is ready.']],
+    right: (dir) => /thursday/i.test(read(dir, 'sign.txt')) },
   ...[
     ['letter', 'a letter', 'write letter.txt for me: to our neighbours at number 14, the Harrisons. our roof gets done from 3 to 21 May, there will be noise from 8 to 5 and the skip stands in front of their garage on two days, 6 and 7 May. they can use our drive then. we want to stay on good terms, last year there was trouble about the hedge'],
     ['page', 'a web page', 'make index.html, the page for my shop. i mend shoes and bags in Leith, 22 years now, on my own. heels while you wait 9 pounds, soles from 35, bags by price on seeing them. open tue to sat 9 to 5. people should come in instead of throwing things away'],
@@ -152,7 +176,8 @@ function remarks(cfg) {
     let record;
     try { record = JSON.parse(line); } catch { continue; }
     if (record.type !== 'message' || !Array.isArray(record.message?.content)) continue;
-    for (const b of record.message.content) if (b.type === 'tool_result') out.push(...(JSON.stringify(b.content).match(/\[Meccha: (?:taken out of|`)[^\]]*\]/g) ?? []));
+    for (const b of record.message.content) if (b.type === 'text' && /^<(?:asked|said)_before>/.test(b.text)) out.push(b.text.replace(/\s+/g, ' '));
+    else if (b.type === 'tool_result') out.push(...(JSON.stringify(b.content).match(/\[Meccha: (?:taken out of|`)[^\]]*\]/g) ?? []));
   }
   return out;
 }
@@ -164,8 +189,8 @@ function used(out) {
   return [(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), usage.cache_read_input_tokens ?? 0, usage.output_tokens ?? 0];
 }
 
-const talk = (dir, env, text) => new Promise((done) => {
-  const child = spawn(exe, ['-p', '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+const talk = (dir, env, text, on) => new Promise((done) => {
+  const child = spawn(exe, ['-p', ...(on ? ['--continue'] : []), '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let [out, problem] = ['', ''];
   child.stdout.on('data', (d) => (out += d));
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-300)));
@@ -183,13 +208,14 @@ async function run(task, nth) {
   const model = standIn ? await standin() : null;
   if (model) fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
   else fs.copyFileSync(config, path.join(cfg, 'config.json'));
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck' } : {}) };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck,asked' } : {}) };
   const began = performance.now();
   let problem = '';
   const tokens = [0, 0, 0];
-  for (const [text, plan, end] of task.talks) {
+  for (const [text, plan, end, on, now] of task.talks) {
+    for (const [name, body] of Object.entries(now ?? {})) fs.writeFileSync(path.join(dir, name), body);
     model?.say(plan, end);
-    const said = await talk(dir, env, text);
+    const said = await talk(dir, env, text, on);
     problem ||= said.problem;
     said.usage.forEach((n, i) => (tokens[i] += n));
   }

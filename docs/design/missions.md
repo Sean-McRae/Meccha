@@ -494,6 +494,18 @@ before it, and the project's history, for the change it came with. What they
 say is told once, with the result or with the next one. Lines that came with
 the file itself, or with a change that names no reason, are passed over.
 
+**What the person said before** (`memory::asked`). A request is held against
+those of the project's earlier chats, by its words. For the same request
+comes along what they wrote after they had seen the result, and from the
+third chat on that it is a habit: a skill for it is offered once (event
+`offer`), or made where nobody is asked. When they correct what they
+corrected in another chat, the agent hears so, and puts it where it takes
+effect by itself. `memory.keepMethods: false` turns this off too.
+
+`scripts/remarks.mjs` runs the same requests with these remarks and without
+them, and judges the files that are left. A remark stays only if it brings
+what the model could not know, and results are better with it.
+
 **What goes wrong in days.** A request the server refuses (400, 413, 422)
 is not sent again: a live mission goes on from a summary of its work once,
 and after that with pauses. Where a call is held back unrun (a message of the

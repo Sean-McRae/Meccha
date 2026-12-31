@@ -4553,6 +4553,11 @@ impl Agent {
                     user_message.content.push(Block::Text { text: crate::memory::methods::block(&method) });
                     method_used = Some(method.id);
                 }
+                // What they said to the like in other chats.
+                let (root, session, state, text) = (crate::memory::project_root(&self.runtime.cwd), self.session_id.clone(), self.state.clone(), request.to_string());
+                let (reaction, alone) = (!self.messages.is_empty(), self.permissions.nothing_waits());
+                let before = tokio::task::spawn_blocking(move || crate::memory::asked::before(&root, &session, &state.memory, &text, reaction, alone)).await;
+                user_message.content.extend(before.ok().flatten().map(|text| Block::Text { text }));
             }
             crate::pace::mark("remembered");
             if crate::first_look::enabled(&self.runtime.app_config) {

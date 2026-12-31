@@ -34,7 +34,7 @@ struct Ran {
 }
 
 /// Whether a remark is left out, to measure what it is good for
-/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=reason,stuck`.
+/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=reason,asked`.
 pub fn left_out(remark: &str) -> bool {
     std::env::var("MECCHA_NO_REMARK").is_ok_and(|all| all.split(',').any(|one| one.trim() == remark))
 }

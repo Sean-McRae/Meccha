@@ -26,6 +26,7 @@
 //! checking doubtful notes against the log while the daemon is idle
 //! (`verify`).
 
+pub mod asked;
 pub mod codemap;
 pub mod consolidate;
 pub mod credit;
