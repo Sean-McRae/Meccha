@@ -9,6 +9,7 @@ on:
       - "crates/ears/**"
       - "crates/voice/**"
       - "crates/watch/**"
+      - "src/tools/listen.rs"
       - ".github/workflows/ears.yml"
 
 permissions:
@@ -66,6 +67,9 @@ jobs:
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - name: Real sound
+        env:
+          # The action itself, in the whole program, once.
+          WHOLE: ${{ matrix.server == 'PulseAudio' && '1' || '' }}
         run: |
           cat > "$RUNNER_TEMP/sound.sh" <<'EOS'
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
@@ -78,7 +82,11 @@ jobs:
           pactl load-module module-null-sink sink_name=loudspeaker
           pactl set-default-sink loudspeaker
           pactl info
-          cargo test --locked -p meccha-ears --test real_sound --no-fail-fast -- --nocapture --test-threads=1
+          cargo test --locked -p meccha-ears --test real_sound --no-fail-fast -- --nocapture --test-threads=1 || failed=1
+          if [ -n "$WHOLE" ]; then
+            CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
+          fi
+          exit ${failed:-0}
           EOS
           dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
 

@@ -725,4 +725,38 @@ mod tests {
         assert!(out.is_error && out.output.contains("has no page open"), "{}", out.output);
         assert!(now(&ctx.session_id).is_empty());
     }
+
+    /// A model presses play and hears the result; then the person stops it.
+    /// Only where a made-up loudspeaker is there (`ears.yml`).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_act_plays_is_heard_beside_it() {
+        if std::env::var_os("MECCHA_EARS_TEST").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        ctx.session_id = "listen-played".into();
+        ctx.permissions.set_mode(crate::config::PermissionMode::BypassPermissions);
+        let song = dir.path().join("song.wav");
+        let mut file = meccha_ears::keep::Wav::create(&song).unwrap();
+        file.add(&(0..48_000 * 3).flat_map(|i| [(i as f32 * 0.0576).sin() * 0.3; 2]).collect::<Vec<_>>()).unwrap();
+        drop(file);
+        let begin = run(&ctx, &json!({"action": "listen", "program": "EarsGamma", "on": true, "words": false, "keep": "heard.wav"}), Desktop::default()).await;
+        assert!(!begin.is_error && begin.output.contains("beside everything else") && begin.output.contains("heard.wav"), "{}", begin.output);
+        assert_eq!(now(&ctx.session_id), ["EarsGamma"]);
+        let mut player = std::process::Command::new("paplay").arg("--client-name=EarsGamma").arg(&song).spawn().unwrap();
+        let began = Instant::now();
+        let heard = run(&ctx, &json!({"action": "wait", "until": "quiet"}), Desktop::default()).await;
+        println!("{} after {:.1} s", heard.output, began.elapsed().as_secs_f64());
+        assert!(!heard.is_error && heard.output.contains("Heard EarsGamma") && heard.output.contains(" Hz A4"), "{}", heard.output);
+        assert!((3.0..9.0).contains(&began.elapsed().as_secs_f64()));
+        let _ = player.wait();
+        let silent = run(&ctx, &json!({"action": "listen", "seconds": 1}), Desktop::default()).await;
+        assert!(silent.output.contains("Nothing was heard") && silent.output.contains("no sound open"), "{}", silent.output);
+        stop(&ctx.session_id);
+        assert!(now(&ctx.session_id).is_empty());
+        assert!(run(&ctx, &json!({"action": "listen", "on": false}), Desktop::default()).await.is_error);
+        assert!(std::fs::metadata(dir.path().join("heard.wav")).unwrap().len() > 48_000 * 4 * 3);
+    }
 }
