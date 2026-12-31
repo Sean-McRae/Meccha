@@ -105,8 +105,12 @@ fn looks(c: &mut Conn) -> Result<(u32, u32)> {
     c.ask(render, 0, &[0, 11])?;
     let r = c.ask(render, 1, &[])?;
     let format = (0..le32(&r, 8) as usize).map(|i| 32 + i * 28).find(|at| r.len() >= at + 28 && r[at + 4] == 1 && r[at + 5] == 32 && le16(&r, at + 8) == 16 && le16(&r, at + 20) == 24 && le16(&r, at + 22) == 255).map(|at| le32(&r, at)).ok_or("no colors with cover")?;
-    let (size, bits) = sprite::draw(1.0);
-    Ok((picture(c, render, format, 8, size, &bits, sprite::TIP as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
+    // The desktop's own word for how fine the screen is.
+    let root = c.root;
+    let dots = c.text(root, "RESOURCE_MANAGER").lines().find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok()).unwrap_or(96.0);
+    let scale = (dots / 96.0).clamp(1.0, 4.0) * sprite::larger();
+    let (size, bits) = sprite::draw(scale);
+    Ok((picture(c, render, format, 8, size, &bits, (sprite::TIP * scale) as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
 }
 
 impl Second {
@@ -347,6 +351,7 @@ impl X11 {
                 }
                 Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 _ => {
+                    self.lend_own(w, false)?;
                     if let Some(s) = self.second.as_mut().filter(|s| s.held.is_empty()) {
                         // Its keyboard goes there; the person's stays.
                         s.c.words(s.xinput, 49, &[w, 0, s.keyboard as u32])?;
@@ -356,7 +361,13 @@ impl X11 {
                             std::thread::sleep(Duration::from_millis(15));
                         }
                     }
-                    self.as_second(step)?;
+                    // Qt goes by the person's Shift, whichever keyboard writes.
+                    if let (Step::Text { .. }, Some(bus)) = (step, self.frames.get(&window).map(|f| f.0.clone())) {
+                        self.flat = self.at.as_mut().is_some_and(|a| a.kit(&bus) == "Qt");
+                    }
+                    let done = self.as_second(step);
+                    self.flat = false;
+                    done?;
                 }
             }
         }
@@ -408,15 +419,16 @@ impl X11 {
         self.c.sync()
     }
 
-    /// From now on, and for a moment, the window manager and the program of
-    /// this window take the second pointer for the person's: whatever they
-    /// give the keyboard to does not get theirs.
-    pub(super) fn lend_own(&mut self, window: u32) -> Result<()> {
+    /// From now on, and for a moment, the program of this window, and the
+    /// window manager when something is clicked, take the second pointer and
+    /// keyboard for the person's: whatever they give the keyboard to does not
+    /// get theirs, and Shift is the second one's.
+    pub(super) fn lend_own(&mut self, window: u32, clicked: bool) -> Result<()> {
         self.second()?;
         let root = self.c.root;
         let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
         let Some(s) = &mut self.second else { return Ok(()) };
-        for w in [manager, Some(window)].into_iter().flatten().filter(|w| *w != 0) {
+        for w in [manager.filter(|_| clicked), Some(window)].into_iter().flatten().filter(|w| *w != 0) {
             if s.guests.iter().any(|g| g.0 == w) {
                 continue;
             }
@@ -463,7 +475,7 @@ impl X11 {
         }
         let root = self.c.root;
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        self.lend_own(w)?;
+        self.lend_own(w, true)?;
         self.as_second(step)?;
         // It hears of the click before the window does.
         std::thread::sleep(Duration::from_millis(12));

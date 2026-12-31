@@ -505,7 +505,7 @@ async fn pdf_page(page: &Page, n: usize, ask: &Ask, before: &mut Vec<u8>) -> Res
             continue;
         }
         let since = *there.get_or_insert_with(Instant::now);
-        page.send("Page.bringToFront", json!({})).await.map_err(|e| e.to_string())?;
+        page.bring_to_front().await.map_err(|e| e.to_string())?;
         // It is drawn coarse first, then sharp; plain until then.
         let clip = json!({"x": number("x"), "y": number("y"), "width": number("w"), "height": number("h"), "scale": 1});
         let now = picture(page, json!({"format": "png", "clip": clip})).await?;

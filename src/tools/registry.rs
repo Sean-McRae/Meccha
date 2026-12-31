@@ -869,6 +869,27 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             return ToolOutcome::err(text);
         }
     }
+    // What a call made directly would be asked about or held for.
+    let mut leaving = None;
+    if !matches!(decision, Decision::Deny(_)) {
+        let (live, alone) = {
+            let guard = ctx.state.mission.lock().unwrap();
+            let live = guard.as_ref().filter(|m| m.is_live());
+            (live.is_some(), live.is_some_and(|m| ctx.runtime.unattended || m.ext.unattended))
+        };
+        if let Some(ask) = crate::security::egress_gate(&ctx.permissions, &ctx.state, name, &input, alone).await {
+            crate::security::audit::record("egress-ask", name, &ask.host, &ask.reason);
+            decision = Decision::Ask(ask.reason.clone());
+            leaving = Some(ask);
+        }
+        let bypassed = matches!(decision, Decision::Allow) && ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
+        if live && (alone || bypassed) {
+            let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
+            if let Some(effect) = crate::permissions::external_effect(name, &placed, &ctx.cwd, &|p| ctx.permissions.within_workspace(p)) {
+                return ToolOutcome::err(format!("Not done from in here: it {effect}, and that waits for the person's word. Call {name} for it directly: it is held for them, and the work goes on around it."));
+            }
+        }
+    }
     match decision {
         Decision::Allow => {}
         Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
@@ -881,12 +902,20 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
             let shown = crate::tools::browser::shown(&ctx.session_id, name, &input).await;
+            if let Some(ask) = &leaving {
+                crate::security::prepare_grant(name, &shown, ask);
+            }
             let choice = ctx.prompter.ask_permission(name, &shown, &reason);
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
+            if let (Some(ask), PermissionChoice::Allow | PermissionChoice::AllowAlways) = (&leaving, &choice) {
+                crate::security::approved(&ctx.permissions, name, &input, ask, matches!(choice, PermissionChoice::AllowAlways));
+            }
             match choice {
                 PermissionChoice::Allow => {}
+                // The host alone was granted then.
+                PermissionChoice::AllowAlways if leaving.is_some() => {}
                 PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
                 PermissionChoice::DenyWithFeedback(feedback) => return ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback))),
                 _ => return ToolOutcome::err(crate::ui::denial_message(name, None)),

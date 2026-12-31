@@ -1,4 +1,4 @@
-//! The 24 custom registry entries, in registration order,
+//! The 25 custom registry entries, in registration order,
 //! with verbatim descriptions and param declarations: [`input_actions`].
 //! Two of them override browser-use built-ins of the same name
 //! (`screenshot`, `evaluate`); `batch` runs its steps through
@@ -8,6 +8,7 @@
 //! (defaults filled from the declaration, pydantic-style lax coercion) and
 //! calls the named function.
 
+use super::super::daemon_state::DaemonState;
 use super::super::pyfmt::{py_float, py_float_str, py_json, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
 use super::super::traits::{
@@ -16,6 +17,7 @@ use super::super::traits::{
 use super::super::capture::change::{change, mean, Lookout};
 use super::super::capture::shot::ScreenshotAction;
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
+use super::ground::Ground;
 use super::frames::synthetic_entry;
 use super::keys::{key_down, key_hold, key_press, key_up, type_paced};
 use super::mouse::{drag_native, mouse_click, mouse_down, mouse_drag, mouse_hold, mouse_move, mouse_up, mouse_wheel, TargetArgs};
@@ -432,16 +434,18 @@ pub const KEY_UP_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}. Switching modes does not retroactively affect a dialog already resolved.";
+pub const DIALOG_MODE_DESCRIPTION: &str = "Who answers this session's JS dialogs. \"auto\" (the default): one that asks something (confirm, prompt, leaving a page with unsaved work) stays open for you, surfaced as GET /state's pending_dialog {type,message}, and resolve_dialog answers it; an alert, which asks nothing, is closed and told. \"manual\" leaves alerts open too. \"accept\" answers everything OK from now on (prompts are dismissed), for steps you know will ask. A dialog already open is not affected.";
 pub const DIALOG_MODE_PARAMS: &[ParamSpec] = &[
     p("mode", ParamKind::Str, false, None),
 ];
 
-pub const RESOLVE_DIALOG_DESCRIPTION: &str = "Resolve the dialog GET /state currently reports under pending_dialog (only ever non-null in manual dialog_mode): accept (default True) clicks OK/Allow, False clicks Cancel; text supplies the value typed into a \"prompt\" dialog's input (ignored for alert/confirm -- they have no input to fill). Errors if no dialog is currently pending.";
+pub const RESOLVE_DIALOG_DESCRIPTION: &str = "Answer the dialog that is open on this tab (GET /state's pending_dialog): accept (default True) clicks OK/Allow, False clicks Cancel; text supplies the value typed into a \"prompt\" dialog's input (ignored for alert/confirm -- they have no input to fill). Errors if no dialog is open.";
 pub const RESOLVE_DIALOG_PARAMS: &[ParamSpec] = &[
     p("accept", ParamKind::Bool, false, Some("true")),
     p("text", ParamKind::Str, true, Some("null")),
 ];
+
+pub const SHOW_WINDOW_DESCRIPTION: &str = "Bring the browser's window in front of the person, on this tab. It works behind their windows otherwise; use this only when they want to see it or have to do something in it themselves.";
 
 pub const BATCH_DESCRIPTION: &str = "Run an ORDERED list of other /act actions in ONE HTTP + CDP round-trip -- steps=[{\"action\":\"...\", \"params\":{...}}, ...], same action names and params shapes a normal /act call uses. Cuts round-trip count for a multi-step gesture (a paint stroke, a short sequence of game inputs). Aborts on the FIRST step that errors; the response always reports a status array covering every step actually attempted (steps after an abort are never run). Stealth timing (the WindMouse human-motion curve + jitter already built into mouse_move/click/down/up/drag) is preserved between steps by default -- exactly as if each step had been issued as its own /act call; fast=true opts out of it for this call (forces an instant straight-line move) when evasion does not matter.";
 pub const BATCH_PARAMS: &[ParamSpec] = &[
@@ -805,11 +809,13 @@ pub async fn batch(ctx: &ActionCtx, steps: &[Value], fast: bool) -> Result<Actio
         return Err(ActionError::runtime("batch is unavailable: no step dispatcher was wired up"));
     };
     let _quiet = ctx.instance.cursor().filter(|_| fast).map(|c| c.quiet());
-    batch_with(dispatch.as_ref(), steps, fast).await
+    let ground = Ground::new(&ctx.page);
+    batch_with(dispatch.as_ref(), steps, fast, Some((&ctx.state, ground))).await
 }
 
-/// The body of [`batch`] against any dispatcher.
-pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool) -> Result<ActionResult, ActionError> {
+/// The body of [`batch`] against any dispatcher. It ends where the page did
+/// what the steps left cannot have reckoned with (see [`Ground`]).
+pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool, mut ground: Option<(&DaemonState, Ground)>) -> Result<ActionResult, ActionError> {
     let mut results: Vec<Value> = Vec::new();
     for step in steps {
         let Value::Object(step) = step else {
@@ -837,8 +843,15 @@ pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool)
         if fast && WINDMOUSE_ACTIONS.contains(&name_s.as_str()) {
             params.insert("straight".into(), json!(true));
         }
+        if let Some(why) = ground.as_mut().and_then(|(state, ground)| ground.unforeseen(state, &name_s, &params)) {
+            results.push(json!({"action": name, "ok": false, "error": why}));
+            break;
+        }
         let timeout = step.get("timeout").filter(|v| truthy(v)).and_then(py_float);
         let (_status, body) = dispatch.dispatch_single(&name_s, Value::Object(params), timeout).await;
+        if let Some((_, ground)) = &mut ground {
+            ground.after(&name_s);
+        }
         let mut entry = Map::new();
         entry.insert("action".into(), name);
         let ok = body.get("ok").is_some_and(truthy);
@@ -1014,6 +1027,10 @@ run_fn!(run_resolve_dialog, |ctx, a| {
     let accept = a.raw("accept").map(truthy).unwrap_or(true);
     resolve_dialog(ctx, accept, a.str("text")).await
 });
+run_fn!(run_show_window, |ctx, _a| {
+    ctx.page.show().await.map_err(|e| ActionError::runtime(e.to_string()))?;
+    Ok(ActionResult::content("The window is in front of the person now"))
+});
 run_fn!(run_batch, |ctx, a| {
     let steps: Vec<Value> = a.raw("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     batch(ctx, &steps, a.bool("fast")).await
@@ -1030,7 +1047,7 @@ fn entry(name: &'static str, description: &'static str, params: &'static [ParamS
 }
 
 /// the registry entries `make_tools` adds, in registration order
-/// (24). `evaluate` is the only one with `terminates_sequence`.
+/// (25). `evaluate` is the only one with `terminates_sequence`.
 pub fn input_actions() -> Vec<Arc<dyn Action>> {
     vec![
         entry("viewport_size", VIEWPORT_SIZE_DESCRIPTION, VIEWPORT_SIZE_PARAMS, run_viewport_size),
@@ -1070,6 +1087,7 @@ pub fn input_actions() -> Vec<Arc<dyn Action>> {
         entry("dialog_mode", DIALOG_MODE_DESCRIPTION, DIALOG_MODE_PARAMS, run_dialog_mode),
         entry("resolve_dialog", RESOLVE_DIALOG_DESCRIPTION, RESOLVE_DIALOG_PARAMS, run_resolve_dialog),
         entry("batch", BATCH_DESCRIPTION, BATCH_PARAMS, run_batch),
+        entry("show_window", SHOW_WINDOW_DESCRIPTION, &[], run_show_window),
     ]
 }
 
@@ -1099,6 +1117,7 @@ pub const BROWSER_ACTION_NAMES: &[&str] = &[
     "dialog_mode",
     "resolve_dialog",
     "batch",
+    "show_window",
 ];
 
 #[cfg(test)]
@@ -1111,7 +1130,7 @@ mod tests {
         let a = input_actions();
         let names: Vec<&str> = a.iter().map(|x| x.name()).collect();
         assert_eq!(names, BROWSER_ACTION_NAMES);
-        assert_eq!(a.len(), 24);
+        assert_eq!(a.len(), 25);
         let term: Vec<&str> = a.iter().filter(|x| x.terminates_sequence()).map(|x| x.name()).collect();
         assert_eq!(term, vec!["evaluate"]);
         assert!(VIEWPORT_SIZE_DESCRIPTION.contains("With width and height it sets it"));
@@ -1167,7 +1186,7 @@ mod tests {
             json!({"action": "mouse_move", "params": {"x": 1, "y": 2, "straight": false}}),
             json!({"action": "key_press", "params": {"key": "a"}, "timeout": 5}),
         ];
-        let r = batch_with(&d, &steps, true).await.unwrap();
+        let r = batch_with(&d, &steps, true, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": true, "steps": [{"action": "mouse_move", "ok": true}, {"action": "key_press", "ok": true}]}"#
@@ -1177,7 +1196,7 @@ mod tests {
         assert_eq!(calls[0].2, None);
         assert_eq!(calls[1].2, Some(5.0));
         let d = FakeDispatch::default();
-        let r = batch_with(&d, &[json!({"params": {}}), json!({"action": "x"})], false).await.unwrap();
+        let r = batch_with(&d, &[json!({"params": {}}), json!({"action": "x"})], false, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": false, "steps": [{"ok": false, "error": "batch step missing \"action\""}]}"#
@@ -1186,7 +1205,7 @@ mod tests {
             reply: Some((500, json!({"ok": false, "error": "RuntimeError: boom"}))),
             ..Default::default()
         };
-        let r = batch_with(&d, &[json!({"action": "a"}), json!({"action": "b"})], false).await.unwrap();
+        let r = batch_with(&d, &[json!({"action": "a"}), json!({"action": "b"})], false, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": false, "steps": [{"action": "a", "ok": false, "error": "RuntimeError: boom"}]}"#

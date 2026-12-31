@@ -382,7 +382,9 @@ pub struct Mac {
     deaf: HashSet<u32>,
     /// When what was handed to a window last began and ended: the system
     /// counts it among what the person did.
-    posted: std::cell::Cell<Option<(Instant, Instant)>>,
+    posted: std::cell::RefCell<Vec<(Instant, Instant)>>,
+    /// Programs that were told to name what their pages hold.
+    woken: HashSet<u32>,
     /// When they themselves last did something, and pressed a button.
     heard: [Option<Instant>; 2],
     /// The drawn pointer; the outer none: not tried yet.
@@ -557,7 +559,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -711,9 +713,26 @@ impl Mac {
         let w = self.there(id)?;
         let e = if self.deaf.contains(&w.pid) && !self.answers(w.pid) { None } else { self.element(&w) };
         match e {
-            Some(e) => Ok((w, e)),
+            Some(e) => {
+                self.wake(w.pid);
+                Ok((w, e))
+            }
             None if self.answers(w.pid) => Err("macOS does not say what this window is".into()),
             None => Err(format!("{} names no controls while it waits for an answer to its question: look with screenshot, and click or press keys there by x and y", w.program)),
+        }
+    }
+
+    /// Chrome, Electron and all that is made of them name what a page holds
+    /// only when they are told so.
+    fn wake(&mut self, pid: u32) {
+        if self.woken.contains(&pid) || *self.natives.entry(pid).or_insert_with(|| native(pid)) {
+            return;
+        }
+        self.woken.insert(pid);
+        let Some(app) = app(pid) else { return };
+        if put(&app, "AXManualAccessibility", &truth(true)) == 0 || put(&app, "AXEnhancedUserInterface", &truth(true)) == 0 {
+            // It does so in a moment.
+            std::thread::sleep(Duration::from_millis(400));
         }
     }
 
@@ -847,9 +866,16 @@ impl Mac {
                     // The window under the pointer, and the one that takes it.
                     CGEventSetIntegerValueField(e.0, 91, window as i64);
                     CGEventSetIntegerValueField(e.0, 92, window as i64);
-                    let began = self.posted.get().filter(|p| p.1.elapsed() < Duration::from_millis(50)).map_or_else(Instant::now, |p| p.0);
+                    let began = Instant::now();
                     CGEventPostToPid(pid as i32, e.0);
-                    self.posted.set(Some((began, Instant::now())));
+                    let mut all = self.posted.borrow_mut();
+                    match all.last_mut().filter(|p| p.1.elapsed() < Duration::from_millis(50)) {
+                        Some(p) => p.1 = Instant::now(),
+                        None => {
+                            all.retain(|p| p.1.elapsed() < Duration::from_secs(30));
+                            all.push((began, Instant::now()));
+                        }
+                    }
                 }
                 None => CGEventPost(0, e.0),
             }
@@ -981,6 +1007,7 @@ impl Desk for Mac {
         let (front_pid, front_window) = self.front();
         let mut out: Vec<Window> = Vec::new();
         let mut titles: HashMap<u32, HashMap<u64, String>> = HashMap::new();
+        let mut asks: Vec<(u32, u64)> = Vec::new();
         for d in all.list() {
             let n = |k: &str| d.at(k).and_then(|v| v.real()).unwrap_or(0.0);
             let layer = n("kCGWindowLayer") as i64;
@@ -1008,7 +1035,14 @@ impl Desk for Mac {
                 title = titles.entry(pid).or_insert_with(|| app(pid).and_then(|a| attribute(&a, "AXWindows")).map(|l| l.list().iter().filter_map(|w| Some((number_of(w)?, attribute(w, "AXTitle")?.text()?))).collect()).unwrap_or_default()).get(&id).cloned().unwrap_or_default();
             }
             let front = !popup && pid == front_pid && front_window.is_none_or(|w| w == id) && !out.iter().any(|w| w.front);
+            // A question that has to be answered first lies on a level of its own.
+            if layer == 8 {
+                asks.push((pid, id));
+            }
             out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, ..Window::default() });
+        }
+        for w in out.iter_mut().filter(|w| !w.popup) {
+            w.blocked = asks.iter().any(|a| a.0 == w.pid) && !asks.iter().any(|a| a.1 == w.id);
         }
         if !out.iter().any(|w| w.front) {
             if let Some(w) = out.iter_mut().find(|w| !w.popup && (front_pid == 0 || w.pid == front_pid)) {
@@ -1150,6 +1184,7 @@ impl Desk for Mac {
             }
             Act::Select => put(&e, "AXSelected", &truth(true)) == 0,
             Act::Show => perform(&e, "AXScrollToVisible") == 0 || self.bring(&e),
+            Act::Mark | Act::Write(_) => false,
             Act::Scroll { down, right } => self.scroll(&e, *down, *right),
             Act::Focus => put(&e, "AXFocused", &truth(true)) == 0,
             Act::Set(text) => {
@@ -1198,9 +1233,12 @@ impl Desk for Mac {
             let ago = kinds.iter().map(|k| unsafe { CGEventSourceSecondsSinceLastEventType(1, *k) }).fold(1e6, f64::min);
             Instant::now().checked_sub(Duration::from_secs_f64(ago.max(0.0)))
         };
-        let near = Duration::from_millis(30);
+        // It is counted when the program gets it, which may be a while later.
+        // Whoever goes on typing or pointing is heard right after that.
+        let (near, late) = (Duration::from_millis(30), Duration::from_millis(500));
         for (heard, at) in self.heard.iter_mut().zip([last(&[u32::MAX]), last(&[1, 3])]) {
-            let ours = at.zip(self.posted.get()).is_some_and(|(at, (began, ended))| at + near >= began && at <= ended + near);
+            // The last press may be of an earlier turn than the last key.
+            let ours = at.is_some_and(|at| self.posted.borrow().iter().any(|(began, ended)| at + near >= *began && at <= *ended + late));
             if !ours {
                 *heard = at;
             }

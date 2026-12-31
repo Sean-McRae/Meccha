@@ -48,6 +48,12 @@ macro_rules! timed {
             fn kind(&self) -> &'static str {
                 self.0.kind()
             }
+            fn act(&mut self, id: &str, act: &Act) -> Got<bool> {
+                let began = Instant::now();
+                let out = self.0.act(id, act);
+                println!("    . {act:?} on {id}: {out:?}, {} ms", began.elapsed().as_millis());
+                out
+            }
             $(fn $name(&mut self, $($arg: $t),*) -> $r {
                 let began = Instant::now();
                 let out = self.0.$name($($arg),*);
@@ -67,7 +73,6 @@ timed! {
     tree(window: u64, most: usize) -> Got<Tree>;
     node(id: &str) -> Got<Option<Node>>;
     focus() -> Got<Focus>;
-    act(id: &str, act: &Act) -> Got<bool>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
     glimpse(area: Rect) -> Got<Vec<u8>>;
@@ -162,6 +167,10 @@ pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static st
     if !ok && !r.error {
         // It may be told a moment later.
         ok = !s.call(json!({"action": "wait", "window": on, "text": text, "seconds": 2})).error;
+        // Waiting does not mind small letters: a field has to hold what was typed.
+        if ok && text.starts_with("= ") {
+            ok = s.call(json!({"action": "state", "window": on})).text.contains(text);
+        }
     }
     rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });
 }
@@ -182,6 +191,29 @@ pub fn window(desk: &mut dyn Desk, title: &str) -> Window {
         assert!(Instant::now() < end, "no window {title}");
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+pub fn file(name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name).to_string_lossy().replace('\\', "/")
+}
+
+/// This machine's browser, made like Chrome, and what makes it show one of
+/// the pages here in a window of its own.
+pub fn browser(page: &str) -> Option<(String, Vec<String>)> {
+    let web = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"];
+    let program = web.iter().find(|p| std::path::Path::new(p).exists())?;
+    let (page, place) = (file(page), std::env::temp_dir().join(format!("desk-web-{}", std::process::id())));
+    let mut args = vec![format!("--app=file://{}{page}", if page.starts_with('/') { "" } else { "/" }), format!("--user-data-dir={}", place.display())];
+    args.extend(["--no-first-run", "--no-default-browser-check", "--window-position=120,90", "--window-size=640,600"].map(String::from));
+    if cfg!(target_os = "macos") {
+        // Else it asks for the person's password there before anything else.
+        args.push("--use-mock-keychain".into());
+    }
+    if cfg!(target_os = "linux") {
+        // The machine lets no program make the browser's walls.
+        args.push("--no-sandbox".into());
+    }
+    Some((program.to_string(), args))
 }
 
 /// Any program.

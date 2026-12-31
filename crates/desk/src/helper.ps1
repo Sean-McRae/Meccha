@@ -17,6 +17,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using Json = System.Collections.Generic.Dictionary<string, object>;
 
 public class Refused : Exception { public Refused(string s) : base(s) { } }
@@ -386,6 +387,16 @@ public static class Desk {
                 case "open": if (!e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p)) return false; if ((bool)d["open"]) ((ExpandCollapsePattern)p).Expand(); else ((ExpandCollapsePattern)p).Collapse(); return true;
                 case "show": if (!e.TryGetCurrentPattern(ScrollItemPattern.Pattern, out p)) return false; ((ScrollItemPattern)p).ScrollIntoView(); return true;
                 case "focus": e.SetFocus(); return true;
+                case "mark": if (!e.TryGetCurrentPattern(TextPattern.Pattern, out p)) return false; ((TextPattern)p).DocumentRange.Select(); return true;
+                case "write":
+                    object into;
+                    if (!e.TryGetCurrentPattern(TextPattern.Pattern, out p) || !e.TryGetCurrentPattern(ValuePattern.Pattern, out into)) return false;
+                    var marked = ((TextPattern)p).GetSelection();
+                    if (marked.Length == 0 || marked[0].GetText(-1) == "") return false;
+                    var before = ((TextPattern)p).DocumentRange; var after = before.Clone();
+                    before.MoveEndpointByRange(TextPatternRangeEndpoint.End, marked[0], TextPatternRangeEndpoint.Start);
+                    after.MoveEndpointByRange(TextPatternRangeEndpoint.Start, marked[0], TextPatternRangeEndpoint.End);
+                    ((ValuePattern)into).SetValue(before.GetText(-1) + (string)d["write"] + after.GetText(-1)); return true;
                 case "set":
                     var text = (string)d["set"]; double v; if (Choose(e, text)) return true;
                     if (e.TryGetCurrentPattern(ValuePattern.Pattern, out p)) { try { ((ValuePattern)p).SetValue(text); return true; } catch { } }

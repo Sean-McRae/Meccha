@@ -10,41 +10,13 @@ use serde_json::{json, Value};
 
 const FORM: &str = "Desk form";
 
-fn file(name: &str) -> String {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name).to_string_lossy().replace('\\', "/")
-}
-
-/// The kinds that this machine has.
-fn kinds() -> Vec<(&'static str, App)> {
-    let mut out = Vec::new();
-    let page = file("form.html");
-    let place = std::env::temp_dir().join(format!("desk-form-{}", std::process::id()));
-    let mut args = vec![format!("--app=file://{}{page}", if page.starts_with('/') { "" } else { "/" }), format!("--user-data-dir={}", place.display())];
-    args.extend(["--no-first-run", "--no-default-browser-check", "--window-position=120,90", "--window-size=640,600"].map(String::from));
-    if cfg!(target_os = "linux") {
-        // The machine lets no program make the browser's walls.
-        args.push("--no-sandbox".into());
+/// Work through the form in a program of this kind, which `open` starts.
+fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
+    if !asked() {
+        return;
     }
-    let web = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"];
-    if let Some(app) = web.iter().filter(|p| std::path::Path::new(p).exists()).find_map(|p| run(p, &args)) {
-        out.push(("Chromium", app));
-    }
-    out
-}
-
-fn others() -> Vec<(&'static str, App)> {
-    let args = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    if cfg!(windows) {
-        run("powershell", &args(&["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("form.ps1")])).map(|a| ("WPF", a)).into_iter().collect()
-    } else if cfg!(target_os = "linux") {
-        run("python3", &args(&[&file("form_qt.py")])).map(|a| ("Qt", a)).into_iter().collect()
-    } else {
-        Vec::new()
-    }
-}
-
-fn work(kind: &str, _app: App) -> Vec<Row> {
     let mut s = hands();
+    let started = open(&mut s);
     s.ok(json!({"action": "wait", "window": FORM, "seconds": 60}));
     s.ok(json!({"action": "wait", "window": FORM, "text": "Greet", "seconds": 30}));
     let _theirs = app(&["Person", "430", "190"]);
@@ -70,7 +42,7 @@ fn work(kind: &str, _app: App) -> Vec<Row> {
     go(&mut s, "clear and type", json!({"action": "type", "target": "Name", "text": "Bob", "clear": true}), "Bob");
     go(&mut s, "aim at a button", json!({"action": "click", "target": "Greet", "by": "mouse"}), "Hello Bob");
     go(&mut s, "a key combination", json!({"action": "key", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}), "Pressed");
-    go(&mut s, "write over it", json!({"action": "type", "text": "Eve"}), "\"Eve\"");
+    go(&mut s, "write over it", json!({"action": "type", "text": "Eve"}), "= \"Eve\"");
     go(&mut s, "tick a box", json!({"action": "set", "target": "Loud", "value": true}), "Loud on");
     go(&mut s, "choose from a list", json!({"action": "set", "target": "Color", "value": "Blue"}), "Color Blue");
     go(&mut s, "take a row", json!({"action": "click", "target": "Fruit 2"}), "Took Fruit 2");
@@ -81,24 +53,73 @@ fn work(kind: &str, _app: App) -> Vec<Row> {
     let k = shot.w as f64 / w.rect.w as f64;
     let (x, y) = (300, w.rect.h - 110);
     go(&mut s, "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
+    // Then the person goes on there themselves, with their own keyboard.
+    attempt(&mut s, &mut rows, FORM, "real keys afterwards", json!({"action": "type", "window": FORM, "target": "Name", "text": "Zoe Q", "clear": true, "by": "shared"}), "= \"Zoe Q\"");
     println!("\nKIND {kind} on {}", std::env::consts::OS);
     table(&rows);
     println!("KEPT for the person: window in front and pointer{}", if lost.is_empty() { String::new() } else { format!(", but not after: {lost:?}") });
-    rows
+    // One that Meccha opened has nobody else to close it.
+    if started.is_none() {
+        let id = window(s.0.desk(), FORM).id;
+        let _ = s.0.desk().window(id, WindowDo::Close);
+    }
+    // What a person does most must work everywhere.
+    let most = ["read", "type into a field", "press a button", "clear and type", "tick a box"];
+    let failed: Vec<&str> = rows.iter().filter(|r| !r.ok && most.contains(&r.what)).map(|r| r.what).collect();
+    assert!(failed.is_empty(), "{kind}: {failed:?}");
 }
 
 #[test]
-fn one_form_in_programs_of_every_kind() {
-    if !asked() {
-        return;
-    }
-    let mut failed = Vec::new();
-    for all in [kinds, others] {
-        for (kind, app) in all() {
-            // What a person does most must work everywhere.
-            let most = ["read", "type into a field", "press a button", "clear and type", "tick a box"];
-            failed.extend(work(kind, app).iter().filter(|r| !r.ok && most.contains(&r.what)).map(|r| format!("{kind}: {}", r.what)));
+fn a_form_in_a_browser() {
+    let Some((program, args)) = browser("form.html").filter(|_| asked()) else { return };
+    work("Chromium", |s| {
+        if cfg!(target_os = "linux") {
+            // There it names its controls only when Meccha opens it.
+            s.0.desk().open(&program, &args).unwrap();
+            return None;
         }
+        run(&program, &args)
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_form_in_wpf() {
+    let args = ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("form.ps1")].map(String::from);
+    work("WPF", |_| run("powershell", &args));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_form_in_qt() {
+    work("Qt", |_| run("python3", &[file("form_qt.py")]));
+}
+
+/// The program that the workflow has put there for this.
+fn given(named: &str) -> Option<String> {
+    std::env::var(named).ok().filter(|_| asked())
+}
+
+#[test]
+fn a_form_in_electron() {
+    let Some(program) = given("MECCHA_DESK_ELECTRON") else { return };
+    let mut args = vec![file("electron")];
+    if cfg!(target_os = "macos") {
+        args.push("--use-mock-keychain".into());
     }
-    assert!(failed.is_empty(), "{failed:?}");
+    work("Electron", |s| {
+        if cfg!(target_os = "linux") {
+            args.push("--no-sandbox".into());
+            s.0.desk().open(&program, &args).unwrap();
+            return None;
+        }
+        run(&program, &args)
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_form_in_winui() {
+    let Some(program) = given("MECCHA_DESK_WINUI") else { return };
+    work("WinUI", |_| run(&program, &[]));
 }

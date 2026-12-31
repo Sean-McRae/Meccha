@@ -293,6 +293,10 @@ pub enum Act {
     Open(bool),
     Show,
     Focus,
+    /// Mark all the text in it.
+    Mark,
+    /// Put this in place of the text marked in it; `false` when none is.
+    Write(String),
     /// Scroll whatever holds it, in notches of the wheel.
     Scroll { down: i32, right: i32 },
 }

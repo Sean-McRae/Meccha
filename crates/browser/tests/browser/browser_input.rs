@@ -1157,38 +1157,47 @@ async fn dialogs_auto_and_manual() {
         async move { p.evaluate("window.__meccha.result").await.unwrap() }
     };
     let ix = rig.index_ids(&["btn-alert", "btn-confirm", "btn-prompt"]).await;
-    for (i, want) in [(0, "alert:done"), (1, "confirm:true"), (2, "prompt:null")] {
-        rig.js("window.__meccha.result = 'none'").await;
-        rig.act("mouse_click", json!({"index": ix[i]})).await.unwrap();
-        assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == want }).await, "{want}");
-    }
+    rig.act("mouse_click", json!({"index": ix[0]})).await.unwrap();
+    assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == "alert:done" }).await);
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
-    assert_eq!(
-        input::last_dialog(&rig.state, &rig.inst),
-        Some(json!({"type": "prompt", "message": "name?", "resolved": "dismiss"}))
-    );
-    assert_eq!(
-        input::closed_popup_messages(&rig.state, &rig.inst),
-        vec!["[alert] hello".to_string(), "[confirm] ok?".into(), "[prompt] name?".into()]
-    );
-
-    step("dialogs: manual confirm");
-    assert_eq!(rig.act("dialog_mode", json!({"mode": "MANUAL"})).await.unwrap(), "dialog_mode set to manual");
-    let e = rig.act("dialog_mode", json!({"mode": "Never"})).await.unwrap_err();
-    assert_eq!(e.message, "mode must be \"auto\" or \"manual\", got 'never'");
-    let e = rig.act("resolve_dialog", json!({})).await.unwrap_err();
-    assert!(e.message.starts_with("no dialog is currently pending"), "{e}");
+    assert_eq!(input::last_dialog(&rig.state, &rig.inst).unwrap()["message"], "hello");
     let click = |idx: i64| {
         let ctx = rig.ctx();
         let a = rig.action("mouse_click");
         tokio::spawn(async move { a.run(&ctx, json!({"index": idx}).as_object().cloned().unwrap()).await })
     };
+    let asks = |kind: &'static str| {
+        let (state, inst) = (rig.state.clone(), rig.inst.clone());
+        wait_until(Duration::from_secs(10), move || {
+            let open = input::pending_dialog(&state, &inst).is_some_and(|p| p["type"] == kind);
+            async move { open }
+        })
+    };
+    // What asks something is not answered by itself.
+    let pending_click = click(ix[1]);
+    assert!(asks("confirm").await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(asks("confirm").await, "it was answered by itself");
+    rig.act("resolve_dialog", json!({"accept": true})).await.unwrap();
+    assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == "confirm:true" }).await);
+    let _ = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+
+    step("dialogs: answered in advance");
+    rig.act("dialog_mode", json!({"mode": "accept"})).await.unwrap();
+    rig.js("window.__meccha.result = 'none'").await;
+    rig.act("mouse_click", json!({"index": ix[1]})).await.unwrap();
+    assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == "confirm:true" }).await);
+    assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
+
+    step("dialogs: manual confirm");
+    assert_eq!(rig.act("dialog_mode", json!({"mode": "MANUAL"})).await.unwrap(), "dialog_mode set to manual");
+    let e = rig.act("dialog_mode", json!({"mode": "Never"})).await.unwrap_err();
+    assert_eq!(e.message, "mode must be \"auto\", \"manual\" or \"accept\", got 'never'");
+    let e = rig.act("resolve_dialog", json!({})).await.unwrap_err();
+    assert!(e.message.starts_with("no dialog is open on this tab"), "{e}");
     rig.js("window.__meccha.result = 'none'").await;
     let pending_click = click(ix[1]);
-    assert!(wait_until(Duration::from_secs(10), || async {
-        input::pending_dialog(&rig.state, &rig.inst).is_some_and(|p| p["type"] == "confirm")
-    })
-    .await);
+    assert!(asks("confirm").await);
     let p = input::pending_dialog(&rig.state, &rig.inst).unwrap();
     assert_eq!(p["message"], "ok?");
     assert_eq!(p["session_id"], json!(rig.page.session_id()));
@@ -1203,10 +1212,7 @@ async fn dialogs_auto_and_manual() {
     step("dialogs: manual prompt");
     rig.js("window.__meccha.result = 'none'").await;
     let pending_click = click(ix[2]);
-    assert!(wait_until(Duration::from_secs(10), || async {
-        input::pending_dialog(&rig.state, &rig.inst).is_some_and(|p| p["type"] == "prompt")
-    })
-    .await);
+    assert!(asks("prompt").await);
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst).unwrap()["message"], "name?");
     let out = rig.act("resolve_dialog", json!({"accept": true, "text": "Ada"})).await.unwrap();
     assert_eq!(out, r#"{"type": "prompt", "message": "name?", "resolved": "accept", "text": "Ada"}"#);

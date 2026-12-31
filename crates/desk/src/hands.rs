@@ -65,6 +65,10 @@ pub enum Shared {
 
 const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
+/// How long a list that has no end is turned through for a row.
+const LOOK: Duration = Duration::from_secs(20);
+/// What a program can do there, said with the first look.
+const WAYLAND: &str = "This desktop (Wayland) lets Meccha do less, and none of it is proven yet: what works beside the person is naming controls, pressing them and filling them in by their [index]. By point, by key or by scrolling it takes their real mouse and keyboard (needs ydotool). It shows no covered windows, no pointer of its own, and nobody tells where a window lies.\n";
 
 /// How long the person must have been still before the shared mouse is used,
 /// how long Meccha waits for that, and when they have left a window.
@@ -226,6 +230,8 @@ struct Run<'a> {
     /// Esc is held by Meccha itself.
     own_esc: bool,
     notes: Vec<String>,
+    /// No control matched what a step named.
+    missed: bool,
     /// Something is there that the model has not seen: this ends the call.
     surprised: bool,
     /// Where the last step acted.
@@ -254,6 +260,9 @@ pub struct Hands {
     /// The person pressed [`STOP`] while nothing was being done.
     halted: bool,
     last: Option<Instant>,
+    /// The field last worked in beside the person, and its window: letters
+    /// without a named field go there.
+    wrote: Option<(u64, String)>,
     /// The windows in which something always moves.
     lively: HashSet<u64>,
     /// The order that runs, or the last one until it is told what came of it.
@@ -493,7 +502,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, lively: HashSet::new(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -839,6 +848,8 @@ impl Hands {
     fn ways(&mut self, run: &mut Run, step: &Value, f: &mut dyn FnMut(&mut Self, &mut Run) -> Result<String>) -> Result<String> {
         let begun = run.shared;
         let mut only = begun || word(step, "by").as_deref() == Some("shared");
+        // Why it was the shared ones.
+        let mut why = "";
         let mut tries = 0;
         while !only {
             (run.unsure, run.was, run.field) = (None, None, None);
@@ -849,9 +860,9 @@ impl Hands {
             match done {
                 Err(e) if e == AGAIN && tries < 4 => {}
                 Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
-                Err(e) if e == SHARED => only = true,
+                Err(e) if e == SHARED => (only, why) = (true, ": this window takes that from no other"),
                 Ok(text) if self.heeded(run)? => return Ok(text),
-                Ok(_) => only = true,
+                Ok(_) => (only, why) = (true, ": handed to this window alone, it did nothing"),
                 Err(e) => return Err(e),
             }
         }
@@ -866,7 +877,7 @@ impl Hands {
         run.shared = begun;
         if !begun {
             if done.is_ok() {
-                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s", began.elapsed().as_secs_f64()));
+                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s{why}", began.elapsed().as_secs_f64()));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
                 if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
@@ -1329,11 +1340,85 @@ impl Hands {
                 Picked::None if Instant::now() > end => {
                     let close: Vec<String> = view.find(q.split(' ').max_by_key(|x| x.len()).unwrap_or(&q)).into_iter().take(6).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
                     let near = if close.is_empty() { format!("The window has:\n{}", view.show(0, CHANGED)) } else { format!("Close to it:\n{}", close.join("\n")) };
+                    run.missed = true;
                     return Err(format!("nothing in {} matches \"{q}\". {near}", self.label(&session, &w)));
                 }
                 Picked::None => self.pause(run, 200)?,
             }
         }
+    }
+
+    /// A long list often holds only the rows in view: turn through each and
+    /// look again. One without it is put back as it was, and what was looked
+    /// through is told.
+    fn turned_up(&mut self, run: &mut Run, step: &Value, v: &Value, want: Want) -> Result<std::result::Result<(Window, Line), String>> {
+        let session = run.ask.session.clone();
+        let q = v.as_str().map(squash).unwrap_or_default();
+        let w = match get(step, &["window"]) {
+            Some(name) => self.named(&session, name)?,
+            None => self.current(&session)?,
+        };
+        let view = self.look(&session, &w)?;
+        let lists: Vec<Line> = view.lines.iter().filter(|l| matches!(l.role.as_str(), "list" | "table" | "tree") && !l.rect.meet(&w.rect).empty()).cloned().collect();
+        let mut looked = String::new();
+        if lists.is_empty() {
+            return Ok(Err(looked));
+        }
+        self.allowed(run, &w, step)?;
+        self.front(run, &w)?;
+        for list in lists {
+            let (name, began) = (self.brief(&list), Instant::now());
+            let mut own = true;
+            // Down to its end, then up to its beginning.
+            for way in [1, -1] {
+                let mut turns = 0;
+                let mut was = self.glance(&w);
+                while own && began.elapsed() < LOOK && self.turn(run, &w, &list, way)? {
+                    turns += 1;
+                    let now = self.glance(&w);
+                    if differing(&was, &now) == 0 {
+                        turns -= 1;
+                        break;
+                    }
+                    was = now;
+                    // Not the list went on, but the page it stands on.
+                    own = self.desk.node(&list.node)?.is_some_and(|n| n.rect == list.rect);
+                    if !own {
+                        break;
+                    }
+                    if let Picked::One(l) = self.look(&session, &w)?.pick(&q, want) {
+                        return Ok(Ok((w, l.clone())));
+                    }
+                }
+                if own && turns > 0 && !looked.contains(&name) {
+                    looked.push_str(&format!("\nLooked through {name} too{}.", if began.elapsed() < LOOK { "" } else { ", though not to its end" }));
+                }
+                for _ in 0..turns {
+                    self.turn(run, &w, &list, -way)?;
+                }
+            }
+        }
+        Ok(Err(looked))
+    }
+
+    /// Scroll a list by a part of what it shows. Whether it could be done
+    /// beside the person, or with theirs when it is their turn.
+    fn turn(&mut self, run: &mut Run, w: &Window, list: &Line, way: i32) -> Result<bool> {
+        self.check(run)?;
+        let pane = list.rect.meet(&w.rect);
+        let ((x, y), some) = (pane.center(), (pane.h / 90).max(1));
+        if !run.shared && self.desk.act(&list.node, &Act::Scroll { down: way * some, right: 0 })? {
+            self.point(run, x, y);
+        } else {
+            let wheel = self.glide(run, x, y, 1, 0).and_then(|()| self.send(run, &[Step::Wheel { down: way * (pane.h / 180).max(1), right: 0 }]));
+            // Only to look, nobody's mouse is asked for.
+            if wheel.as_ref().is_err_and(|e| e == SHARED) {
+                return Ok(false);
+            }
+            wheel?;
+        }
+        self.pause(run, 60)?;
+        Ok(true)
     }
 
     fn on_screen(&mut self, session: &str, x: f64, y: f64) -> Result<(i32, i32)> {
@@ -1364,7 +1449,14 @@ impl Hands {
         let session = run.ask.session.clone();
         let named = get(step, slot.0).filter(|v| !v.is_array() && !v.is_object());
         if let Some(v) = named {
-            let (window, line) = self.meant(run, step, v, want)?;
+            run.missed = false;
+            let (window, line) = match self.meant(run, step, v, want) {
+                Err(e) if std::mem::take(&mut run.missed) => match self.turned_up(run, step, v, want)? {
+                    Ok(found) => found,
+                    Err(looked) => return Err(format!("{e}{looked}")),
+                },
+                found => found?,
+            };
             return Ok(Some(Place { window, line: Some(line), point: None }));
         }
         // {"to":[10,20]}, {"to":{"x":10,"y":20}}, {"coordinate":[10,20]}.
@@ -1542,6 +1634,8 @@ impl Hands {
             Some(k) => keys::sequence(&k)?.concat(),
             None => Vec::new(),
         };
+        // Letters go to what was clicked, as far as that is a field.
+        self.wrote = place.line.as_ref().filter(|l| matches!(l.role.as_str(), "text box" | "document" | "combo box")).map(|l| (place.window.id, l.node.clone()));
         let how = match (button, times) {
             (Button::Right, _) => "Right-clicked",
             (Button::Middle, _) => "Middle-clicked",
@@ -1719,6 +1813,7 @@ impl Hands {
             self.point(run, x, y);
         }
         if !run.shared {
+            self.wrote = Some((place.window.id, line.node.clone()));
             run.field = Some(line.node);
             return Ok(());
         }
@@ -1745,17 +1840,24 @@ impl Hands {
         let step_said = json!({"action": "type", "text": text});
         self.allowed(run, &window, &step_said)?;
         let clear = yes(step, "clear") || yes(step, "replace");
-        let mut into = String::new();
+        let (mut into, mut over) = (String::new(), false);
         if let Some(mut p) = place {
             self.enter(run, &mut p)?;
             into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
         } else if !self.front(run, &window)? {
             return Err(format!("{} could not be brought to the front: nothing was typed", self.label(&session, &window)));
+        } else if let Some(id) = self.left_off(run, &window)? {
+            // Only over what is marked: where else the letters belong, the
+            // field alone knows.
+            over = !clear && self.desk.act(&id, &Act::Write(text.clone()))?;
+            if over || clear {
+                run.field = Some(id);
+            }
         }
         if run.shared {
             self.keyboard()?;
         }
-        if !self.filled(run, &text, clear)? {
+        if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
             if clear {
                 let field = if run.shared { self.desk.focus()?.node.map(|n| n.id) } else { run.field.clone() };
@@ -1808,6 +1910,30 @@ impl Hands {
         Ok(format!("Typed \"{}\"{}", cap(&squash(&text), 60), if into.is_empty() { format!(" in {}", window.program) } else { into }))
     }
 
+    /// The field that was last worked in there, where letters without a name go
+    /// when the window itself takes none.
+    fn left_off(&mut self, run: &mut Run, w: &Window) -> Result<Option<String>> {
+        let Some((_, id)) = self.wrote.clone().filter(|(at, _)| *at == w.id && !run.shared) else { return Ok(None) };
+        if self.desk.takes(w.id, Some(&id), &Step::Text { text: String::new() })? != Sent::No {
+            return Ok(None);
+        }
+        // Unless the window itself says that something else has its keyboard.
+        if self.desk.tree(w.id, MOST)?.nodes.iter().any(|n| n.focused && n.id != id && n.role != "window") {
+            return Ok(None);
+        }
+        Ok(self.desk.node(&id)?.filter(|n| !n.secret && !n.disabled).map(|_| id))
+    }
+
+    /// "Select all" for a field that keys do not reach: it does it itself.
+    fn marked(&mut self, run: &mut Run, all: &[Vec<String>]) -> Result<bool> {
+        let Some(id) = run.field.clone().filter(|_| !run.shared) else { return Ok(false) };
+        let key = if self.desk.kind() == "macOS" { "win" } else { "ctrl" };
+        if !matches!(all, [combo] if combo.len() == 2 && combo[0] == key && combo[1] == "a") {
+            return Ok(false);
+        }
+        Ok(self.desk.takes(run.window, Some(&id), &Step::Press { key: "a".into() })? == Sent::No && self.desk.act(&id, &Act::Mark)?)
+    }
+
     /// A field that is only drawn takes keys once a click put the program's own
     /// keyboard there.
     fn aimed(&mut self, run: &mut Run) -> Result<()> {
@@ -1829,6 +1955,15 @@ impl Hands {
             return Ok(false);
         }
         let Some(node) = self.desk.node(&id)?.filter(|n| n.can(Can::Set) && !n.fixed && !n.disabled) else { return Ok(false) };
+        if !clear && self.desk.act(&id, &Act::Write(text.into()))? {
+            for _ in 0..10 {
+                if self.desk.node(&id)?.and_then(|n| n.value).is_some_and(|v| squash(&v).contains(&squash(text))) {
+                    return Ok(true);
+                }
+                self.pause(run, 30)?;
+            }
+            return Ok(false);
+        }
         let whole = if clear { text.to_string() } else { node.value.unwrap_or_default() + text };
         if !self.desk.act(&id, &Act::Set(whole.clone()))? {
             return Ok(false);
@@ -1852,14 +1987,20 @@ impl Hands {
             return Err("clear needs a text field, and none that can be read has the keyboard: nothing was deleted. Name the field with target, or look first and mark the text yourself (key ctrl+a)".into());
         };
         let had = squash(had.value.as_deref().unwrap_or(""));
-        let left = |hands: &mut Self| -> Result<bool> {
-            Ok(match node {
-                Some(id) => hands.desk.node(id)?.and_then(|n| n.value).is_some_and(|v| !v.trim().is_empty()),
-                None => false,
-            })
+        // Some programs say what is in it now a moment later.
+        let left = |hands: &mut Self, run: &mut Run, wait: u64| -> Result<bool> {
+            let Some(id) = node else { return Ok(false) };
+            let end = Instant::now() + Duration::from_millis(wait);
+            while hands.desk.node(id)?.and_then(|n| n.value).is_some_and(|v| !v.trim().is_empty()) {
+                if Instant::now() >= end {
+                    return Ok(true);
+                }
+                hands.pause(run, 20)?;
+            }
+            Ok(false)
         };
         if let Some(id) = node {
-            if !left(self)? || self.desk.act(id, &Act::Set(String::new()))? && !left(self)? {
+            if !left(self, run, 0)? || self.desk.act(id, &Act::Set(String::new()))? && !left(self, run, 150)? {
                 return Ok(());
             }
         }
@@ -1870,8 +2011,7 @@ impl Hands {
                 self.press(run, &combo.iter().map(|k| k.to_string()).collect::<Vec<_>>(), 5)?;
             }
             self.press(run, &["delete".into()], 5)?;
-            self.pause(run, 40)?;
-            if !left(self)? {
+            if !left(self, run, 400)? {
                 return Ok(());
             }
         }
@@ -2031,7 +2171,8 @@ impl Hands {
             if let Some(hit) = hit {
                 let can = self.desk.node(&hit.node)?;
                 let mut done = false;
-                if can.as_ref().is_some_and(|n| n.can(Can::Select)) {
+                // Some that can do neither by their word can be chosen all the same.
+                if can.as_ref().is_none_or(|n| n.can(Can::Select) || !n.can(Can::Press)) {
                     done = self.desk.act(&hit.node, &Act::Select)?;
                 }
                 if !done && can.as_ref().is_some_and(|n| n.can(Can::Press)) {
@@ -2073,7 +2214,8 @@ impl Hands {
         if all.iter().any(|c| c.last().is_some_and(|k| !quiet.contains(&k.as_str()))) && run.shared && !global(&all) {
             self.keyboard()?;
         }
-        for i in 0..times {
+        let marked = self.marked(run, &all)?;
+        for i in 0..if marked { 0 } else { times } {
             for combo in &all {
                 self.press(run, combo, ms)?;
                 self.pause(run, 15)?;
@@ -2099,7 +2241,9 @@ impl Hands {
         if let Some(mut p) = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)? {
             self.allowed(run, &p.window.clone(), step)?;
             self.enter(run, &mut p)?;
-            self.aimed(run)?;
+            if !self.marked(run, all)? {
+                self.aimed(run)?;
+            }
             return Ok(Some(p.window));
         }
         let w = match get(step, &["window"]) {
@@ -2109,6 +2253,10 @@ impl Hands {
         self.allowed(run, &w, step)?;
         if !self.front(run, &w)? {
             return Err(format!("{} could not be brought to the front: no key was pressed", self.label(session, &w)));
+        }
+        run.field = self.left_off(run, &w)?;
+        if run.field.is_some() && !self.marked(run, all)? {
+            run.field = None;
         }
         Ok(Some(w))
     }
@@ -2645,6 +2793,9 @@ impl Hands {
                 };
                 out.push_str(&format!("The person is in {label}{when}. {STOP} stops Meccha.\n"));
             }
+            if self.desk.kind() == "Wayland" {
+                out.push_str(WAYLAND);
+            }
             let screens = self.desk.screens()?;
             if screens.len() > 1 {
                 let list: Vec<String> = screens.iter().enumerate().map(|(i, s)| format!("{} is {}x{} at {}, {}", i + 1, s.rect.w, s.rect.h, s.rect.x, s.rect.y)).collect();
@@ -2672,7 +2823,13 @@ impl Hands {
             Ok(w) => {
                 let label = self.label(&session, &w);
                 match self.look(&session, &w) {
-                    Ok(view) => out.push_str(&format!("Controls of {label}:\n{}", view.show(from, WHOLE))),
+                    Ok(view) => {
+                        out.push_str(&format!("Controls of {label}:\n{}", view.show(from, WHOLE)));
+                        // Browsers and what is made like them ask only once.
+                        if view.lines.is_empty() && view.away.is_empty() && matches!(self.desk.kind(), "X11" | "Wayland") {
+                            out.push_str("(some programs name them only when Meccha opened them: once this one is closed, open it with open)\n");
+                        }
+                    }
                     Err(e) => out.push_str(&format!("{label}: {e}\n")),
                 }
             }
@@ -2849,7 +3006,7 @@ impl Hands {
     }
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), surprised: false, pointer: None, opened: Vec::new(), glimpse: None };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, surprised: false, pointer: None, opened: Vec::new(), glimpse: None };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
@@ -3148,6 +3305,8 @@ mod tests {
         heeds: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
+        /// How far the list is rolled down that holds only what it shows.
+        rolled: i32,
     }
 
     #[derive(Clone, Default)]
@@ -3179,6 +3338,11 @@ mod tests {
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Set(t) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
                 Act::Press => s.nodes.push(Node { id: "done".into(), depth: 1, role: "text".into(), name: "Saved it".into(), ..Node::default() }),
+                Act::Scroll { down, .. } if id == "l" => {
+                    s.rolled = (s.rolled + down).clamp(0, 30);
+                    let from = s.rolled;
+                    s.nodes.iter_mut().filter(|n| n.role == "list item").enumerate().for_each(|(i, n)| (n.id, n.name) = (format!("r{}", from + i as i32), format!("Row {}", from + i as i32)));
+                }
                 _ => return Ok(false),
             }
             Ok(true)
@@ -3224,7 +3388,7 @@ mod tests {
             Ok(())
         }
         fn glimpse(&mut self, _: Rect) -> Result<Vec<u8>> {
-            Ok(vec![0; 9])
+            Ok(vec![self.0.borrow().rolled as u8 * 8; 9])
         }
         fn pointer(&mut self) -> Result<Pointer> {
             let mut s = self.0.borrow_mut();
@@ -3352,6 +3516,23 @@ mod tests {
         let handed = d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
         call(&mut h, click);
         assert_eq!(d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count(), handed);
+    }
+
+    #[test]
+    fn a_row_out_of_view_is_looked_for_in_its_list() {
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            let row = |i: i32| Node { id: format!("r{i}"), depth: 2, role: "list item".into(), name: format!("Row {i}"), rect: Rect::new(10, 200 + i * 20, 100, 20), can: vec![Can::Press], ..Node::default() };
+            let list = Node { id: "l".into(), depth: 1, role: "list".into(), name: "Rows".into(), rect: Rect::new(10, 200, 100, 60), ..Node::default() };
+            s.nodes.extend([list, row(0), row(1), row(2)]);
+        }
+        let r = call(&mut h, json!({"action": "click", "target": "Row 17"}));
+        assert!(!r.error && r.text.contains("\"Row 17\"") && d.0.borrow().acts.contains(&"r17 Press".to_string()), "{}", r.text);
+        // What is nowhere leaves the list as it was, and says where it looked.
+        let was = d.0.borrow().rolled;
+        let r = call(&mut h, json!({"action": "click", "target": "Row 99"}));
+        assert!(r.error && r.text.contains("Looked through list \"Rows\" too.") && d.0.borrow().rolled == was, "{}", r.text);
     }
 
     #[test]
