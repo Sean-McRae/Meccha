@@ -17,6 +17,7 @@ import { showMenu } from './ui/menu.js';
 import { confirmDialog, openDialog } from './ui/dialog.js';
 import { keysEl } from './ui/keys.js';
 import { icon } from './ui/icon.js';
+import { focusHome } from './ui/focus.js';
 import { $, h } from './ui/dom.js';
 
 const MIN = 220;
@@ -51,7 +52,7 @@ const moreButton = () => h('button.icon-btn.sm.side-act', { type: 'button', tabi
 
 function makeRow(entry) {
   const mark = h('span.side-mark');
-  const title = h('span.side-title');
+  const title = h('span.side-title', { dir: 'auto' });
   const time = h('span.side-time.tnum');
   const el = h('div.side-row.chat-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: entry.key } }, mark, title, h('span.side-end', time, moreButton()));
   return { el, mark, title, time, seen: {}, entry };
@@ -72,7 +73,7 @@ const MARKS = {
   running: () => icon('circle-dashed', 14, 2),
   here: () => icon('circle-dashed', 14, 2),
   unread: () => h('span.side-dot'),
-  failed: () => h('span.side-dot.failed'),
+  failed: () => icon('triangle-alert', 14, 2),
 };
 const MARK_WORDS = { session: 'From the terminal', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
 
@@ -108,7 +109,7 @@ function rowFor(entry, currentId, now) {
 
 function makeFolder(ws) {
   const mark = h('span.side-mark.folder-mark', icon('folder'), icon('chevron-right', 14, 2));
-  const title = h('span.side-title');
+  const title = h('span.side-title', { dir: 'auto' });
   const inside = h('span.side-inside');
   const el = h(
     'div.side-row.folder-row',
@@ -170,9 +171,21 @@ const renderSoon = () => {
   if (!queued) queued = requestAnimationFrame(render);
 };
 
+const isLost = () => !document.activeElement || document.activeElement === document.body;
+
 function render() {
   cancelAnimationFrame(queued);
   queued = 0;
+  const had = ui.list.contains(document.activeElement) && document.activeElement.closest('[role="treeitem"]');
+  const at = had ? visibleRows().indexOf(had) : -1;
+  draw();
+  if (!had || !isLost()) return;
+  // The row with the keyboard moved elsewhere, or is gone: then the next one.
+  const all = visibleRows();
+  focusRow(had.isConnected ? had : all[Math.min(at, all.length - 1)]);
+}
+
+function draw() {
   const now = Date.now();
   const chat = currentChat();
   const currentId = state.view === 'chat' && chat ? chat.id : null;
@@ -255,14 +268,16 @@ function openRow(el, { stay = false } = {}) {
   if (info.folder) toggleFolder(info.folder);
   else if (info.more) showMore(info.more);
   else if (info.entry.kind === 'chat') {
+    if (!stay) closeOverlay(); // first: nothing under it takes the keyboard
     goToChat(info.entry.id);
     if (stay) focusRow(el);
-    else closeOverlay();
   } else {
     el.classList.add('opening');
     goToSession(info.entry.id, info.entry.path).then((ok) => {
       el.classList.remove('opening');
-      if (ok) closeOverlay();
+      if (!ok || !root.hasAttribute('data-sidebar-over')) return;
+      closeOverlay();
+      focusHome();
     });
   }
 }
@@ -282,9 +297,9 @@ function renameRow(el) {
 function menuOf(el) {
   const info = infoOf.get(el);
   if (!info || info.more) return null;
-  if (info.folder) return folderMenu(info.folder.ws, { rename: () => renameRow(el), move: true });
-  if (info.entry.kind === 'chat') return chatMenu(info.entry.chat, { rename: () => renameRow(el) });
-  return sessionMenu(info.entry.session, info.entry.path);
+  if (info.folder) return folderMenu(info.folder.ws, { rename: () => renameRow(el), remove: () => removeRow(el), move: true });
+  if (info.entry.kind === 'chat') return chatMenu(info.entry.chat, { rename: () => renameRow(el), remove: () => removeRow(el) });
+  return sessionMenu(info.entry.session, info.entry.path, { remove: () => removeRow(el) });
 }
 
 function openMenu(el, anchor, options) {
@@ -298,27 +313,15 @@ function openMenu(el, anchor, options) {
 function removeRow(el) {
   const info = infoOf.get(el);
   if (!info || info.more) return;
-  const all = visibleRows();
-  const next = all[all.indexOf(el) + 1] || all[all.indexOf(el) - 1];
-  const goOn = () => {
-    if (el.isConnected) return;
-    const again = next && ui.list.querySelector(`[data-key="${CSS.escape(next.dataset.key)}"]`);
-    focusRow(again || visibleRows()[0]);
-  };
   if (info.folder) {
     const item = folderMenu(info.folder.ws, { rename: null, move: true }).find((i) => i.icon === 'folder-x');
     if (!item.disabled) removeFolder(info.folder.ws);
     render();
-    goOn();
   } else if (info.entry.kind === 'chat') {
-    deleteChat(info.entry.id).then(() => {
-      render();
-      goOn();
-    });
+    deleteChat(info.entry.id).then(render);
   } else {
     hideFromList(info.entry.session, info.entry.path);
     render();
-    goOn();
   }
 }
 
@@ -435,10 +438,28 @@ function slide(el, from) {
   if (el && ms) el.animate([{ transform: `translateX(${from}px)` }, { transform: 'none' }], { duration: ms, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
 }
 
+// The button that hides the sidebar goes with it, and the one that shows it
+// goes when it is back: the keyboard passes from one to the other, or back to
+// the row it was on.
+let sidebarFocus = null;
+const canFocus = (el) => !!el && el.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+
+function passFocus(shown) {
+  const at = document.activeElement;
+  if (ui.side.contains(at)) {
+    if (shown) return;
+    sidebarFocus = at;
+  } else if (!at || !at.matches('.topbar-open')) return;
+  const to = (shown ? [sidebarFocus, ui.hide] : [document.querySelector('.topbar-open')]).find(canFocus);
+  if (to) to.focus({ preventScroll: true });
+  else focusHome();
+}
+
 function applyCollapsed(collapsed, animate) {
   if ((root.dataset.sidebar === 'collapsed') === collapsed) return;
   if (collapsed) root.dataset.sidebar = 'collapsed';
   else delete root.dataset.sidebar;
+  if (!NARROW.matches) passFocus(!collapsed);
   if (!animate || NARROW.matches) return;
   // The sidebar slides over the page (shell.css). The page gets its new width
   // at once and only glides to its new middle, so nothing reflows on the way.
@@ -460,8 +481,11 @@ function closeOverlay() {
   if (!root.hasAttribute('data-sidebar-over')) return;
   root.removeAttribute('data-sidebar-over');
   $('main').inert = false;
-  if (ui.side.contains(document.activeElement)) document.activeElement.blur();
-  if (document.activeElement === document.body && overlayFocus && document.contains(overlayFocus)) overlayFocus.focus();
+  if (ui.side.contains(document.activeElement) || isLost()) {
+    const to = [overlayFocus, document.querySelector('.topbar-open')].find((el) => el !== document.body && canFocus(el));
+    if (to) to.focus({ preventScroll: true });
+    else focusHome();
+  }
   overlayFocus = null;
 }
 
@@ -533,14 +557,15 @@ let connection = 'ok'; // ok | none | down
 let wantedUpdate = false; // an update the person asked for and that failed
 
 function status() {
-  if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', run: explainMissing };
-  if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', run: () => tryAction('settings.open', 'model') };
-  if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
-  if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', end: update.latest, run: restartToUpdate };
+  if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', say: 'A part of Meccha is missing', run: explainMissing };
+  if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', say: 'No model connected', run: () => tryAction('settings.open', 'model') };
+  if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', say: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
+  if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', say: 'The update is ready. Restart to update.', end: update.latest, run: restartToUpdate };
   if (update.status === 'installing') return { icon: 'loader-circle', spin: true, text: 'Updating Meccha' };
-  if (update.status === 'downloading') return { icon: 'download', text: 'Downloading update', end: update.percent == null ? '' : `${Math.round(update.percent)}%`, percent: update.percent || 0 };
+  if (update.status === 'downloading') return { icon: 'download', text: 'Downloading update', say: 'Downloading the update', end: update.percent == null ? '' : `${Math.round(update.percent)}%`, percent: update.percent || 0 };
   if (update.status === 'available') return { icon: 'download', text: 'Update Meccha', end: update.latest, run: () => { wantedUpdate = true; advanceUpdate(); } };
-  if (update.status === 'error' && wantedUpdate) return { icon: 'triangle-alert', tone: 'warn', text: 'The update failed. Try again', run: () => advanceUpdate() };
+  if (update.status === 'checking' && wantedUpdate) return { icon: 'loader-circle', spin: true, text: 'Looking for the update' };
+  if (update.status === 'error' && wantedUpdate) return { icon: 'triangle-alert', tone: 'warn', text: 'The update failed. Try again', say: 'The update failed.', run: () => advanceUpdate() };
   return null;
 }
 
@@ -566,25 +591,40 @@ function explainMissing() {
   });
 }
 
+// One button for all of it, so it keeps the keyboard while what it says
+// changes. The moving number is a progress bar; what is worth interrupting
+// for is said once, by `status.say`.
 let statusSeen = '';
 function renderStatus() {
   const s = status();
+  const { row, bar, live } = ui.status;
   const look = s ? [s.icon, s.text, s.tone].join('|') : '';
   if (look !== statusSeen) {
     statusSeen = look;
-    ui.status.replaceChildren();
+    if (!s && row === document.activeElement) ui.settings.focus({ preventScroll: true });
+    row.classList.toggle('hidden', !s);
     if (s) {
       const glyph = icon(s.icon);
-      if (s.spin) glyph.classList.add('spin');
-      ui.status.append(h(s.run ? 'button.side-row.status-row' : 'div.side-row.status-row', { class: s.tone || '', type: s.run ? 'button' : null, onclick: () => (status() || {}).run?.() }, h('span.side-mark', glyph), h('span.side-title', s.text), h('span.side-time.tnum')));
-      if (s.percent != null) ui.status.append(h('div.status-bar', h('div')));
+      glyph.classList.toggle('spin', !!s.spin);
+      row.children[0].replaceChildren(glyph);
+      row.children[1].textContent = s.text;
+      row.classList.toggle('warn', s.tone === 'warn');
+      if (s.run) row.removeAttribute('aria-disabled');
+      else row.setAttribute('aria-disabled', 'true');
     }
+    live.textContent = (s && s.say) || '';
   }
+  const percent = s && s.percent != null ? Math.round(s.percent) : null;
+  bar.classList.toggle('hidden', percent == null);
   if (!s) return;
-  const end = ui.status.querySelector('.side-time');
+  const end = row.children[2];
   if (end.textContent !== (s.end || '')) end.textContent = s.end || '';
-  const bar = ui.status.querySelector('.status-bar > div');
-  if (bar) bar.style.transform = `scaleX(${s.percent / 100})`;
+  if (percent == null) end.removeAttribute('aria-hidden');
+  else {
+    end.setAttribute('aria-hidden', 'true');
+    bar.setAttribute('aria-valuenow', String(percent));
+    bar.firstChild.style.transform = `scaleX(${percent / 100})`;
+  }
 }
 
 async function readProvider() {
@@ -613,18 +653,22 @@ function build() {
     pinned,
     h('div.side-section', { role: 'presentation' }, h('div.side-label', h('span', 'Folders'), h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Open folder', keys: 'mod+o' }, onclick: () => runAction('folder.open') }, icon('folder-plus'))), h('div.side-folders-box', { role: 'presentation' }, dropHost, folderHost))
   );
-  const statusHost = h('div.side-status', { role: 'status' });
+  const statusRow = h('button.side-row.status-row.hidden', { type: 'button', onclick: () => (status() || {}).run?.() }, h('span.side-mark'), h('span.side-title'), h('span.side-time.tnum'));
+  const statusBar = h('div.status-bar.hidden', { role: 'progressbar', 'aria-label': 'Downloading update', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div'));
+  const statusLive = h('div.sr-only', { role: 'status' });
+  const hide = h('button.icon-btn', { type: 'button', dataset: { tip: 'Hide sidebar', keys: 'mod+b' }, onclick: () => runAction('sidebar.toggle') }, icon('panel-left'));
+  const settings = h('button.side-row.top-row', { type: 'button', onclick: () => { closeOverlay(); tryAction('settings.open'); } }, h('span.side-mark', icon('settings')), h('span.side-title', 'Settings'), h('span.side-keys', keysEl('mod+comma')));
   const edge = h('div.side-edge', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Sidebar width', 'aria-valuemin': MIN, 'aria-valuemax': MAX });
   side.append(
-    h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), h('button.icon-btn', { type: 'button', dataset: { tip: 'Hide sidebar', keys: 'mod+b' }, onclick: () => runAction('sidebar.toggle') }, icon('panel-left'))),
+    h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
     h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k')),
     list,
-    h('div.side-foot', statusHost, h('button.side-row.top-row', { type: 'button', onclick: () => { closeOverlay(); tryAction('settings.open'); } }, h('span.side-mark', icon('settings')), h('span.side-title', 'Settings'), h('span.side-keys', keysEl('mod+comma')))),
+    h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), settings),
     edge
   );
   const scrim = h('div', { id: 'sidebar-scrim', onclick: closeOverlay });
   $('app').append(scrim);
-  ui = { side, list, pinned, pinnedRows, folders: folderHost, dropHost, status: statusHost, edge };
+  ui = { side, list, pinned, pinnedRows, folders: folderHost, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
 
   list.addEventListener('click', (ev) => {
     const el = ev.target.closest('[role="treeitem"]');
@@ -633,8 +677,8 @@ function build() {
     if (!act) openRow(el);
     else if (act.dataset.act === 'more') openMenu(el, act, { align: 'end' });
     else if (act.dataset.act === 'new') {
-      newChatIn(infoOf.get(el).folder.ws.path);
       closeOverlay();
+      newChatIn(infoOf.get(el).folder.ws.path);
     }
   });
   list.addEventListener('contextmenu', (ev) => {
@@ -732,7 +776,10 @@ export function installSidebar() {
   setInterval(updateTimes, 30e3);
   window.addEventListener('focus', updateTimes);
   window.addEventListener('resize', () => applyWidth());
-  NARROW.addEventListener('change', closeOverlay);
+  NARROW.addEventListener('change', () => {
+    closeOverlay();
+    passFocus(sidebarShown());
+  });
   document.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Escape' || ev.defaultPrevented || !root.hasAttribute('data-sidebar-over') || document.querySelector('dialog[open]')) return;
     ev.preventDefault();

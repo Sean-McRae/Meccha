@@ -96,15 +96,15 @@ function rowEl(row, id) {
   let end = null;
   if (item.kind === 'action') end = item.keys ? keysEl(item.keys) : null;
   else if (item.kind === 'folder') end = h('span.palette-hint', 'New chat here');
-  else end = [h('span.palette-hint.truncate', folderName(item.path)), h('span.palette-time.tnum', shortTime(item.at))];
+  else end = [h('span.palette-hint.truncate', { dir: 'auto' }, folderName(item.path)), h('span.palette-time.tnum', shortTime(item.at))];
   return h(
     'div.palette-row',
     { id, role: 'option', 'aria-selected': 'false', class: row.snippet ? 'two' : '' },
     h('span.palette-glyph', glyph(item)),
     h(
       'span.palette-text',
-      h('span.palette-title', marked(item.title, row.ranges), item.kind === 'folder' ? h('span.palette-path', shortPath(item.path)) : null),
-      row.snippet ? h('span.palette-snippet', marked(row.snippet, row.marks)) : null
+      h('span.palette-title', { dir: 'auto' }, marked(item.title, row.ranges), item.kind === 'folder' ? h('span.palette-path', { dir: 'ltr' }, shortPath(item.path)) : null),
+      row.snippet ? h('span.palette-snippet', { dir: 'auto' }, marked(row.snippet, row.marks)) : null
     ),
     h('span.palette-end', end)
   );
@@ -118,6 +118,7 @@ function openPalette(scope = 'all') {
   let rows = []; // { row, el }
   let active = -1;
   let timer = null;
+  let sayTimer = null;
   let drawn = '';
 
   const list = h('div.palette-list', { id: 'palette-list', role: 'listbox', 'aria-label': 'Results' });
@@ -126,6 +127,7 @@ function openPalette(scope = 'all') {
     type: 'text',
     role: 'combobox',
     spellcheck: 'false',
+    dir: 'auto',
     autocomplete: 'off',
     autofocus: true,
     'aria-expanded': 'true',
@@ -133,6 +135,7 @@ function openPalette(scope = 'all') {
     'aria-autocomplete': 'list',
     'aria-label': 'Search',
   });
+  const live = h('div.sr-only', { role: 'status' });
   const hints = h('div.palette-foot', h('span', keysEl('up'), keysEl('down'), 'to move'), h('span', keysEl('enter'), 'to open'), h('span', keysEl('escape'), 'to close'));
 
   const activate = (i, { scroll = true } = {}) => {
@@ -183,6 +186,10 @@ function openPalette(scope = 'all') {
       );
     }
     list.replaceChildren(...parts);
+    // Said when the typing pauses, not at every letter.
+    clearTimeout(sayTimer);
+    const count = !query.trim() ? '' : !rows.length ? 'Nothing found' : rows.length === 1 ? '1 result' : `${rows.length} results`;
+    sayTimer = setTimeout(() => (live.textContent = count), 500);
     const at = was ? rows.findIndex((r) => r.row.item.key === was) : -1;
     active = -1;
     activate(at < 0 ? 0 : at, { scroll: drawn !== query });
@@ -219,11 +226,12 @@ function openPalette(scope = 'all') {
   const dialog = openDialog({
     label: 'Search',
     className: 'palette',
-    body: [h('div.palette-head', icon('search', 18), chip, field), list, hints],
+    body: [h('div.palette-head', icon('search', 18), chip, field), list, hints, live],
     onClose: (item) => {
       palette = null;
       off();
       clearTimeout(timer);
+      clearTimeout(sayTimer);
       if (item) open(item);
     },
   });

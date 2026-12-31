@@ -96,7 +96,7 @@ export async function deleteChat(id) {
   if (isRunning(id)) {
     const yes = await confirmDialog({
       title: 'Stop the reply and delete this chat?',
-      body: `Meccha is still working in “${chat.title}”. What it has changed so far stays changed.`,
+      body: `Meccha is still working in “\u2068${chat.title}\u2069”. What it has changed so far stays changed.`,
       confirm: 'Stop and delete',
       danger: true,
     });
@@ -147,7 +147,7 @@ export function showDetails(id) {
     className: 'details-dialog',
     body: h(
       'dl.details',
-      row('Title', chat.title),
+      [h('dt', 'Title'), h('dd.selectable', { dir: 'auto' }, chat.title)],
       row('Folder', shortPath(chat.workspace), true),
       row('Started', fullTime(chat.createdAt)),
       row('Last used', fullTime(chat.updatedAt)),
@@ -160,24 +160,27 @@ export function showDetails(id) {
   });
 }
 
-/** Menu entries for a chat. `rename` starts editing where the menu was. */
-export function chatMenu(chat, { rename }) {
+/**
+ * Menu entries for a chat. `rename` starts editing where the menu was;
+ * `remove` is given by a list that has to pass the keyboard on.
+ */
+export function chatMenu(chat, { rename, remove = () => deleteChat(chat.id) }) {
   return [
     { label: 'Rename', icon: 'pencil', keys: 'F2', run: rename },
     { label: chat.pinned ? 'Unpin' : 'Pin', icon: chat.pinned ? 'pin-off' : 'pin', run: () => togglePin(chat.id) },
     { label: 'Export as Markdown', icon: 'download', disabled: !chat.messages.length, run: () => exportChat(chat.id) },
     { label: 'Details', icon: 'info', run: () => showDetails(chat.id) },
     { separator: true },
-    { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: () => deleteChat(chat.id) },
+    { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
   ];
 }
 
-export function sessionMenu(session, path) {
+export function sessionMenu(session, path, { remove = () => hideFromList(session, path) } = {}) {
   return [
     { label: 'Open', icon: 'message-square', run: () => goToSession(session.id, path) },
     { label: 'Copy chat id', icon: 'copy', run: () => copy(session.id, 'Chat id copied') },
     { separator: true },
-    { label: 'Remove from list', icon: 'x', keys: 'Del', run: () => hideFromList(session, path) },
+    { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove },
   ];
 }
 
@@ -220,7 +223,7 @@ export function removeFolder(ws) {
   const before = [...state.workspaces];
   const active = state.activeWorkspace;
   removeWorkspace(ws.path);
-  toast(`“${ws.name}” removed from the list`, {
+  toast(`“\u2068${ws.name}\u2069” removed from the list`, {
     action: {
       label: 'Undo',
       run: () => {
@@ -239,7 +242,7 @@ export function removeFolder(ws) {
 }
 
 /** Menu entries for a folder; `move` adds the ones that only fit the list. */
-export function folderMenu(ws, { rename, move = false }) {
+export function folderMenu(ws, { rename, remove = () => removeFolder(ws), move = false }) {
   const at = state.workspaces.indexOf(ws);
   const last = state.workspaces.length - 1;
   const busy = busyIn(ws.path);
@@ -258,7 +261,7 @@ export function folderMenu(ws, { rename, move = false }) {
       keys: move ? 'Del' : null,
       detail: busy ? 'Meccha is still working here' : 'Files and chats are kept. Open the folder again to see them.',
       disabled: busy || (last === 0 && ws.path === appInfo.home),
-      run: () => removeFolder(ws),
+      run: remove,
     },
   ].filter(Boolean);
 }
@@ -268,7 +271,7 @@ export function folderMenu(ws, { rename, move = false }) {
 /** Puts a field in place of `label`. Enter and leaving save, Esc does not. */
 export function editInPlace(label, value, save, done) {
   let over = false;
-  const field = h('input.rename-field', { type: 'text', spellcheck: 'false', 'aria-label': 'New name', maxlength: '200' });
+  const field = h('input.rename-field', { type: 'text', dir: 'auto', spellcheck: 'false', 'aria-label': 'New name', maxlength: '200' });
   field.value = value;
   const end = (keep, byKey) => {
     if (over) return;

@@ -122,7 +122,7 @@ module.exports = [
   { name: 'side-900', size: '900x700', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) { await wait(900); await shot(); await act(js, 'view.terminal'); await wait(500); await shot('terminal'); } },
   { name: 'side-wide', state: long(), prefs: { sidebarWidth: 420 }, size: '900x700', sessions },
   { name: 'side-update', state: base(), sessions, ...available, speed: 0.5, async run({ js, shot, wait, click, waitFor }) {
-    await waitFor(`document.querySelector('.status-row')`);
+    await waitFor(`document.querySelector('.status-row:not(.hidden)')`);
     await shot('1-available');
     await click('.status-row');
     await wait(900);
@@ -308,6 +308,110 @@ module.exports = [
     await is('Backspace widens the search', `document.querySelector('.palette-scope').classList.contains('hidden')`);
     await key('k', ['control']);
     await is('Ctrl+K closes it too', `!document.querySelector('dialog')`);
+  } },
+  // Where the keyboard is after each thing that takes its place away.
+  { name: 'side-focus', state: { ...long(), activeChat: { [ATLAS]: 'c4' } }, sessions, ...available, async run({ js, wait, waitFor, key, type, win }) {
+    await wait(900);
+    const is = async (what, code) => {
+      const got = await js(`(() => { const m = window.__meccha; const s = m.state; const at = document.activeElement; return ${code}; })()`);
+      if (got !== true) await js(`console.error(${JSON.stringify(`expected: ${what}; got `)} + ${JSON.stringify(JSON.stringify(got))} + ' at ' + document.activeElement.outerHTML.slice(0, 160))`);
+    };
+    const item = (label) => js(`[...document.querySelectorAll('.menu-item')].find((b) => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+    const push = () => js('document.activeElement.click()'); // Enter on a button, which the harness cannot send
+    const toggle = async () => { await key('b', ['control']); await wait(350); };
+
+    await js(`document.querySelector('[data-tip="Hide sidebar"]').focus()`);
+    await push();
+    await wait(350);
+    await is('hiding by its button goes to the one that shows it', `at.dataset.tip === 'Show sidebar'`);
+    await push();
+    await wait(350);
+    await is('and back', `at.dataset.tip === 'Hide sidebar'`);
+    await js(`(${row('bench the parser')}).focus()`);
+    await toggle();
+    await is('Ctrl+B in the list', `at.dataset.tip === 'Show sidebar'`);
+    await toggle();
+    await is('and back to the row', `at.textContent.includes('bench the parser')`);
+
+    const remove = async (title) => {
+      await js(`(${row(title)}).focus()`);
+      await key('F10', ['shift']);
+      await wait(60);
+      await item(title === 'bench the parser' ? 'Remove' : 'Delete');
+      await wait(120);
+    };
+    await remove('bench the parser');
+    await is('a session removed by its menu passes on to a row', `!!at.closest('[role=treeitem]') && s.hiddenSessions.length === 1`);
+    await remove('averyvery');
+    await is('a chat deleted by its menu passes on to a row', `!s.chats.c2 && !!at.closest('[role=treeitem]')`);
+    await js(`(${row('Explain how refunds')}).focus()`);
+    await js(`window.__meccha.updateChat('c5', { pinned: true })`);
+    await wait(80);
+    await js(`window.__meccha.updateChat('c5', { pinned: false })`);
+    await wait(80);
+    await is('a row that moves keeps it', `at.dataset.key === 'c5'`);
+
+    await js(`document.querySelector('.topbar-title').focus()`);
+    await push();
+    await wait(60);
+    await item('Delete');
+    await wait(150);
+    await is('deleting from the title goes to the message box', `!m.currentChat() && !!at.closest('#composer')`);
+
+    // Straight after the key: the terminal's own part is in terminal.js.
+    await js(`document.querySelector('[role=tab][aria-selected=true]').focus()`);
+    await is('an arrow stays on the tabs', `(at.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })), s.view === 'terminal' && document.activeElement.getAttribute('aria-label') === 'Terminal')`);
+    await js(`window.__meccha.setView('chat')`);
+
+    await waitFor(`!document.querySelector('.status-row').classList.contains('hidden')`);
+    await is('an update on offer is not shouted', `document.querySelector('.side-status [role=status]').textContent === ''`);
+    await js(`(() => { window.said = []; const live = document.querySelector('.side-status [role=status]'); new MutationObserver(() => window.said.push(live.textContent)).observe(live, { childList: true }); document.querySelector('.status-row').focus(); })()`);
+    await push();
+    await wait(250);
+    await is('downloading: still on the row, with a progress bar', `at.matches('.status-row') && at.getAttribute('aria-disabled') === 'true' && +document.querySelector('.side-status [role=progressbar]').getAttribute('aria-valuenow') > 0`);
+    await waitFor(`window.__meccha.updates.update.status === 'ready'`);
+    await is('ready: still there, and said twice in all', `at.matches('.status-row') && !at.hasAttribute('aria-disabled') && window.said.length === 2`);
+
+    await key('k', ['control']);
+    await type('refunds');
+    await wait(700);
+    await is('the palette says how many', `/^\\d+ results?$/.test(document.querySelector('.palette [role=status]').textContent)`);
+    await type(' qwzx');
+    await wait(700);
+    await is('or that there is nothing', `document.querySelector('.palette [role=status]').textContent === 'Nothing found'`);
+    await key('Escape');
+    await is('row buttons are large enough', `(() => { const r = document.querySelector('.chat-row'); r.classList.add('menu-open'); const b = r.querySelector('.side-act').getBoundingClientRect(); r.classList.remove('menu-open'); return b.width >= 24 && b.height >= 24; })()`);
+
+    win.setContentSize(800, 600);
+    await wait(400);
+    await js(`document.querySelector('.topbar-open').focus()`);
+    await push();
+    await wait(350);
+    await js(`(${row('Explain how refunds')}).focus()`);
+    await key('Return');
+    await wait(100);
+    await is('narrow: a chosen chat goes to the message box', `m.currentChat().id === 'c5' && !!at.closest('#composer')`);
+    await js(`document.querySelector('.topbar-open').focus()`);
+    win.setContentSize(1200, 700);
+    await wait(500);
+    await is('wide again: the button is gone, the keyboard is not', `at !== document.body && !at.matches('.topbar-open')`);
+  } },
+  { name: 'side-rtl', state: (() => {
+    const s = structuredClone(withChat(fixedDates, { title: 'لماذا تظهر الحجوزات في اليوم الخطأ للمسافرين من الولايات المتحدة' }));
+    s.chats.c2.title = 'ייבוא הלילה איטי מאוד, איפה הזמן הולך';
+    s.chats.c4.messages[1].error = true;
+    s.chats.c4.unread = true;
+    return s;
+  })(), sessions, async run({ js, shot, wait, type }) {
+    await wait(900);
+    await shot('1-list');
+    await act(js, 'chat.rename');
+    await shot('2-rename');
+    await js(`document.activeElement.blur()`);
+    await act(js, 'palette.open');
+    await type('الحجوزات');
+    await wait(300);
+    await shot('3-palette');
   } },
   { name: 'side-speed', state: base(), sessions, async run({ js, wait }) {
     await fill(js, 800, { activeChat: { [ATLAS]: 'n4' } });

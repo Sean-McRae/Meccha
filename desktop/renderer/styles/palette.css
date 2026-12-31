@@ -90,6 +90,10 @@ dialog.palette {
   background: var(--selected);
 }
 
+.palette-row.active :is(.palette-end, .palette-path, .palette-snippet) {
+  color: var(--text-2);
+}
+
 .palette-row:active {
   background: var(--press);
 }
@@ -135,7 +139,8 @@ dialog.palette {
   padding: 1px;
   border-radius: 3px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .palette-end {

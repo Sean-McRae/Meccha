@@ -6,6 +6,7 @@ import { action, getAction, runAction } from './actions.js';
 import { tryAction, canRun, chatMenu, folderMenu, folderOf, folderName, renameChat, renameFolder, editInPlace } from './chat-actions.js';
 import { showMenu } from './ui/menu.js';
 import { icon } from './ui/icon.js';
+import { focusHome } from './ui/focus.js';
 import { $, h } from './ui/dom.js';
 
 let ui = null;
@@ -25,7 +26,9 @@ function render() {
   const info = git.get(path);
   // At home the folder and its branch stand under the message box.
   const home = state.view === 'chat' && !chat;
+  const had = home && document.activeElement === ui.title;
   ui.title.classList.toggle('hidden', home);
+  if (had) focusHome(); // its chat was deleted
   ui.context.classList.toggle('hidden', home);
   setText(ui.text, chat ? chat.title || 'New chat' : name);
   ui.title.setAttribute('aria-label', `${chat ? chat.title || 'New chat' : name}: menu`);
@@ -83,23 +86,30 @@ function openTitleMenu() {
   else if (ws) showMenu(ui.title, folderMenu(ws, { rename }).map((item) => (item.keys ? { ...item, keys: null } : item)));
 }
 
+function openView(view, ev) {
+  if (ev.detail) ev.currentTarget.blur(); // a click means the view, not the tab
+  runAction(`view.${view}`);
+}
+
 function build() {
-  const text = h('span.truncate');
+  const text = h('span.truncate', { dir: 'auto' });
   const title = h('button.topbar-title', { type: 'button', 'aria-haspopup': 'menu', onclick: openTitleMenu }, text, icon('chevron-down', 14));
-  const folderLabel = h('span.truncate');
+  const folderLabel = h('span.truncate', { dir: 'auto' });
   const folder = h('span.topbar-fact', icon('folder', 14), folderLabel);
   const branchLabel = h('span.truncate');
   const branch = h('span.topbar-fact', icon('git-branch', 14), branchLabel);
   const context = h('div.topbar-context', folder, branch);
-  const tab = (view, label, glyph, keys) => h('button', { type: 'button', role: 'tab', 'aria-label': label, dataset: { tip: label, keys }, onclick: () => runAction(`view.${view}`) }, icon(glyph, 14), h('span', label));
+  const tab = (view, label, glyph, keys) => h('button', { type: 'button', role: 'tab', 'aria-label': label, dataset: { tip: label, keys }, onclick: (ev) => openView(view, ev) }, icon(glyph, 14), h('span', label));
   const tabs = { chat: tab('chat', 'Chat', 'message-square', 'mod+1'), terminal: tab('terminal', 'Terminal', 'square-terminal', 'mod+2') };
   const segmented = h('div.segmented', { role: 'tablist', 'aria-label': 'View' }, Object.values(tabs));
   segmented.addEventListener('keydown', (ev) => {
     if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
     ev.preventDefault();
     const next = state.view === 'chat' ? 'terminal' : 'chat';
-    setView(next); // not the action: it would move the keyboard into the view
+    // The tab has the keyboard before the view hears of the change, and views
+    // leave it there. (Not the action: that goes into the view.)
     tabs[next].focus();
+    setView(next);
   });
   const panel = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Activity', keys: 'mod+j' }, onclick: () => tryAction('panel.toggle') }, icon('panel-right'));
   $('topbar').append(
