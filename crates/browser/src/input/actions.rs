@@ -16,6 +16,7 @@ use super::super::traits::{
 use super::super::capture::change::{change, mean, Lookout};
 use super::super::capture::shot::ScreenshotAction;
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
+use super::ground::Ground;
 use super::frames::synthetic_entry;
 use super::keys::{key_down, key_hold, key_press, key_up, type_paced};
 use super::mouse::{drag_native, mouse_click, mouse_down, mouse_drag, mouse_hold, mouse_move, mouse_up, mouse_wheel, TargetArgs};
@@ -432,12 +433,12 @@ pub const KEY_UP_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}. Switching modes does not retroactively affect a dialog already resolved.";
+pub const DIALOG_MODE_DESCRIPTION: &str = "Who answers this session's JS dialogs. \"auto\" (the default): one that asks something (confirm, prompt, leaving a page with unsaved work) stays open for you, surfaced as GET /state's pending_dialog {type,message}, and resolve_dialog answers it; an alert, which asks nothing, is closed and told. \"manual\" leaves alerts open too. \"accept\" answers everything OK from now on (prompts are dismissed), for steps you know will ask. A dialog already open is not affected.";
 pub const DIALOG_MODE_PARAMS: &[ParamSpec] = &[
     p("mode", ParamKind::Str, false, None),
 ];
 
-pub const RESOLVE_DIALOG_DESCRIPTION: &str = "Resolve the dialog GET /state currently reports under pending_dialog (only ever non-null in manual dialog_mode): accept (default True) clicks OK/Allow, False clicks Cancel; text supplies the value typed into a \"prompt\" dialog's input (ignored for alert/confirm -- they have no input to fill). Errors if no dialog is currently pending.";
+pub const RESOLVE_DIALOG_DESCRIPTION: &str = "Answer the dialog that is open on this tab (GET /state's pending_dialog): accept (default True) clicks OK/Allow, False clicks Cancel; text supplies the value typed into a \"prompt\" dialog's input (ignored for alert/confirm -- they have no input to fill). Errors if no dialog is open.";
 pub const RESOLVE_DIALOG_PARAMS: &[ParamSpec] = &[
     p("accept", ParamKind::Bool, false, Some("true")),
     p("text", ParamKind::Str, true, Some("null")),
@@ -805,11 +806,13 @@ pub async fn batch(ctx: &ActionCtx, steps: &[Value], fast: bool) -> Result<Actio
         return Err(ActionError::runtime("batch is unavailable: no step dispatcher was wired up"));
     };
     let _quiet = ctx.instance.cursor().filter(|_| fast).map(|c| c.quiet());
-    batch_with(dispatch.as_ref(), steps, fast).await
+    let ground = Ground::new(&ctx.page);
+    batch_with(dispatch.as_ref(), steps, fast, Some((&ctx.state, ground))).await
 }
 
-/// The body of [`batch`] against any dispatcher.
-pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool) -> Result<ActionResult, ActionError> {
+/// The body of [`batch`] against any dispatcher. It ends where the page did
+/// what the steps left cannot have reckoned with (see [`Ground`]).
+pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool, mut ground: Option<(&DaemonState, Ground)>) -> Result<ActionResult, ActionError> {
     let mut results: Vec<Value> = Vec::new();
     for step in steps {
         let Value::Object(step) = step else {
@@ -837,8 +840,15 @@ pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool)
         if fast && WINDMOUSE_ACTIONS.contains(&name_s.as_str()) {
             params.insert("straight".into(), json!(true));
         }
+        if let Some(why) = ground.as_mut().and_then(|(state, ground)| ground.unforeseen(state, &name_s, &params)) {
+            results.push(json!({"action": name, "ok": false, "error": why}));
+            break;
+        }
         let timeout = step.get("timeout").filter(|v| truthy(v)).and_then(py_float);
         let (_status, body) = dispatch.dispatch_single(&name_s, Value::Object(params), timeout).await;
+        if let Some((_, ground)) = &mut ground {
+            ground.after(&name_s);
+        }
         let mut entry = Map::new();
         entry.insert("action".into(), name);
         let ok = body.get("ok").is_some_and(truthy);
@@ -1167,7 +1177,7 @@ mod tests {
             json!({"action": "mouse_move", "params": {"x": 1, "y": 2, "straight": false}}),
             json!({"action": "key_press", "params": {"key": "a"}, "timeout": 5}),
         ];
-        let r = batch_with(&d, &steps, true).await.unwrap();
+        let r = batch_with(&d, &steps, true, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": true, "steps": [{"action": "mouse_move", "ok": true}, {"action": "key_press", "ok": true}]}"#
@@ -1177,7 +1187,7 @@ mod tests {
         assert_eq!(calls[0].2, None);
         assert_eq!(calls[1].2, Some(5.0));
         let d = FakeDispatch::default();
-        let r = batch_with(&d, &[json!({"params": {}}), json!({"action": "x"})], false).await.unwrap();
+        let r = batch_with(&d, &[json!({"params": {}}), json!({"action": "x"})], false, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": false, "steps": [{"ok": false, "error": "batch step missing \"action\""}]}"#
@@ -1186,7 +1196,7 @@ mod tests {
             reply: Some((500, json!({"ok": false, "error": "RuntimeError: boom"}))),
             ..Default::default()
         };
-        let r = batch_with(&d, &[json!({"action": "a"}), json!({"action": "b"})], false).await.unwrap();
+        let r = batch_with(&d, &[json!({"action": "a"}), json!({"action": "b"})], false, None).await.unwrap();
         assert_eq!(
             r.extracted_content.unwrap(),
             r#"{"ok": false, "steps": [{"action": "a", "ok": false, "error": "RuntimeError: boom"}]}"#

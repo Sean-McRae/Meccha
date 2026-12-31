@@ -568,7 +568,7 @@ impl BrowserInstance {
             (None, false) => None,
         };
         let extension_dirs = if config.extensions {
-            super::extensions::ensure_default_extensions(&config.extension_cache).await
+            super::extensions::ensure_default_extensions(&config.extension_cache, config.cookie_banners).await
         } else {
             Vec::new()
         };

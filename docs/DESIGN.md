@@ -4051,6 +4051,15 @@ too, so `/browser private` (this session) or `"keep_logins": false` under
 `/browser forget` deletes everything kept. Chrome is asked to end and given
 two seconds before it is killed, because it writes the last logins then.
 
+**What a page asks is the agent's to answer.** A confirm, a prompt and the
+question before unsaved work is left stay open until `resolve_dialog`; the
+action that brought one up ends there, and OK is judged by the words of the
+question like a button by its own. A batch ends where the page did what its
+steps cannot have reckoned with (`input/ground.rs`). Cookie banners too are
+the agent's; `"cookie_banners": true` under `browser`
+(`MECCHA_BROWSER_COOKIE_BANNERS=1`) has an extension answer cookie banners by
+itself, which accepts where that is the quickest way past one.
+
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
 What a `Browser` call returns taints the session like a fetched page

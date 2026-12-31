@@ -249,12 +249,99 @@ async fn an_action_answers_with_what_it_did() {
     assert!(out.contains("script error: ReferenceError: nope is not defined"), "{out}");
     let out = a.ok("click", json!({"target": "Refresh"})).await;
     assert!(out.contains("no visible change"), "{out}");
+    // What the page asks is the agent's to answer, and nothing else is done
+    // on the page before.
+    let asked = std::time::Instant::now();
     let out = a.ok("click", json!({"target": "Delete"})).await;
-    assert!(out.contains("confirm dialog \"Delete all?\", answered OK") && out.contains("\nDeleted"), "{out}");
+    assert!(out.contains("confirm dialog \"Delete all?\" is open") && out.contains("resolve_dialog") && !out.contains("\nDeleted"), "{out}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(3), "told at once: {:?}", asked.elapsed());
+    let out = a.no("send_keys", json!({"keys": "Tab"})).await;
+    assert!(out.contains("Nothing done; answer it first"), "{out}");
+    let out = a.ok("resolve_dialog", json!({"accept": false})).await;
+    assert!(!out.contains("\nDeleted"), "{out}");
+    a.ok("click", json!({"target": "Delete"})).await;
+    let out = a.ok("resolve_dialog", json!({"accept": true})).await;
+    assert!(out.contains("\nDeleted"), "{out}");
     let out = a.ok("click", json!({"target": "Export"})).await;
     assert!(out.contains("downloaded ") && out.contains("report.csv"), "{out}");
     let out = a.ok("click", json!({"target": "Next"})).await;
     assert!(out.contains("--- page: /two") && out.contains("# Second page"), "{out}");
+    a.stop().await;
+}
+
+// The steps of a call end where the page does what the agent could not have
+// seen when it wrote them; what it said in advance goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steps_end_where_the_page_surprises() {
+    let keys = "<h1>Other</h1><p id=k>none</p><script>onkeydown=(e)=>{document.getElementById('k').textContent='got '+e.key};onmousedown=()=>{document.getElementById('k').textContent='hit'}</script>";
+    let Some(a) = Agent::on(&[
+        ("/", "<a href=/other>Go</a> <button onclick=\"alert('Wrong number')\">Check</button> <button onclick=\"o.textContent=confirm('Sure?')?'Yes':'No'\">Ask</button><p id=o></p><script>var o=document.getElementById('o')</script>"),
+        ("/other", keys),
+        ("/form", "<input aria-label=Note><script>onbeforeunload=(e)=>{e.preventDefault();return 'x'}</script>"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let steps = |steps: Value| json!({"steps": steps});
+    // Another page came: a key and a point meant for the one before.
+    for blind in [json!({"action": "key_press", "key": "a"}), json!({"action": "mouse_click", "x": 20, "y": 20})] {
+        a.go("/").await;
+        let out = a.no("batch", steps(json!([{"action": "click", "target": "Go"}, blind, {"action": "wait", "seconds": 0.1}]))).await;
+        assert!(out.contains("step 2: ") && out.contains("meant for the one before") && out.contains("Other"), "{out}");
+        assert!(a.js("document.getElementById('k').textContent").await.contains("none"));
+    }
+    // One that was ordered is no surprise.
+    let there = format!("{}/other", a.base);
+    let out = a.ok("batch", steps(json!([{"action": "navigate", "url": there}, {"action": "key_press", "key": "a"}]))).await;
+    assert!(out.contains("got a"), "{out}");
+    // An alert says something nobody reckoned with.
+    a.go("/").await;
+    let out = a.no("batch", steps(json!([{"action": "click", "target": "Check"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("Wrong number") && !out.contains("Other"), "{out}");
+    // A question: answered in the same call by who expected it, or ended there.
+    let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "resolve_dialog", "accept": true}]))).await;
+    assert!(out.contains("\nYes"), "{out}");
+    let out = a.no("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("Sure?") && out.contains("not_run"), "{out}");
+    a.ok("resolve_dialog", json!({"accept": false})).await;
+    a.ok("dialog_mode", json!({"mode": "accept"})).await;
+    let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("Other"), "{out}");
+    a.ok("dialog_mode", json!({"mode": "auto"})).await;
+    // Leaving what was typed is a question as well.
+    a.go("/form").await;
+    a.ok("input", json!({"target": "Note", "text": "draft"})).await;
+    let r = a.call("navigate", json!({"url": there})).await;
+    assert!(r.output.contains("beforeunload dialog") && r.output.contains("is open"), "{}", r.output);
+    let out = a.ok("resolve_dialog", json!({"accept": false})).await;
+    assert!(!out.contains("Other"), "{out}");
+    assert!(a.js("document.querySelector('input').value").await.contains("draft"));
+    a.call("navigate", json!({"url": there})).await;
+    a.ok("resolve_dialog", json!({"accept": true})).await;
+    assert!(a.ok("state", json!({})).await.contains("Other"));
+    a.stop().await;
+}
+
+// A cookie banner is in the view of the page it covers, wherever it is made,
+// and one click answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_banner_costs_one_step() {
+    let banner = |inside: &str| format!("<h1>News</h1><button onclick=\"this.textContent='Hit'\">Play</button>{inside}");
+    let shadow = banner(
+        "<div id=c style='position:fixed;inset:0;background:#fff'></div><script>var c=document.getElementById('c');\
+         c.attachShadow({mode:'open'}).innerHTML='We use cookies <button>Accept all</button><button id=no>Reject all</button>';c.shadowRoot.getElementById('no').onclick=()=>c.remove()</script>",
+    );
+    let frame = banner(
+        "<iframe id=c src=/consent style='position:fixed;inset:0;width:100%;height:100%;background:#fff'></iframe><script>onmessage=()=>document.getElementById('c').remove()</script>",
+    );
+    let Some(a) = Agent::on(&[("/shadow", shadow.as_str()), ("/frame", frame.as_str()), ("/consent", "We use cookies <button>Accept all</button><button onclick=\"parent.postMessage('no','*')\">Reject all</button>")]).await else { return };
+    for page in ["/shadow", "/frame"] {
+        let out = a.go(page).await;
+        assert!(out.contains("Reject all"), "{page}: {out}");
+        a.ok("batch", json!({"steps": [{"action": "click", "target": "Reject all"}, {"action": "click", "target": "Play"}]})).await;
+        assert!(a.js("document.querySelector('button').textContent").await.contains("Hit"), "{page}");
+    }
     a.stop().await;
 }
 

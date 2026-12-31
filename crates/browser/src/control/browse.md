@@ -259,14 +259,14 @@ result content.) The full action space:
   after being interrupted, and recovery can legitimately take real wall-clock time (minutes, in
   the worst case live on techcrunch.com) while that script activity runs its course — retry, but
   expect to possibly need to wait it out rather than treat one stop_loading as a guaranteed fix.
-- JS dialogs (alert/confirm/prompt/beforeunload): default behavior is unchanged — accepted/
-  dismissed instantly, same as always. dialog_mode{mode:"manual"} instead leaves the next dialog
-  OPEN, surfaced on every `state` as `pending_dialog: {type,message}` (and `last_dialog` for the
-  most recently resolved one, in either mode, for free on every poll) — `state` answers
-  immediately from cache while one is pending rather than blocking on a DOM build the paused
-  renderer can't finish. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
-  or Cancel (False), with `text` as the typed value for a "prompt" dialog's input. Switch back
-  with dialog_mode{mode:"auto"}.
+- JS dialogs: one that asks something (confirm/prompt/beforeunload) stays OPEN until you answer it,
+  surfaced on every `state` as `pending_dialog: {type,message}`; the action that brought it up ends
+  there, and the page takes no other until resolve_dialog{accept,text} clicks OK (accept, default
+  True) or Cancel (False), with `text` as the value for a "prompt". An alert asks nothing: it is
+  closed and told (`last_dialog`). dialog_mode{mode:"accept"} answers everything OK in advance, for
+  steps you know will ask; {mode:"manual"} leaves alerts open too; {mode:"auto"} is the default.
+- A `batch` ends early when a dialog comes up, or when the page goes to another by itself and the
+  next step is meant for a point or the keyboard of the page before.
 
 Memory & history (yours to use; the browser layer stores, never interprets):
 - `memory` (GET /memory) `{key?}` / `memory` (POST /memory) `{key, value | append |

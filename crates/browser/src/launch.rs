@@ -287,6 +287,9 @@ pub struct LaunchConfig {
     /// them into browser-use's cache on first use. Default on, like
     /// browser-use; `BROWSER_USE_DISABLE_EXTENSIONS=1` turns it off.
     pub extensions: bool,
+    /// An extension answers cookie banners by itself, accepting where that is
+    /// the quickest way past one. Off: the agent answers those it meets.
+    pub cookie_banners: bool,
     /// Where the extensions are cached (browser-use's
     /// `BROWSER_USE_EXTENSIONS_DIR`, see `extensions::cache_dir`).
     pub extension_cache: PathBuf,
@@ -319,6 +322,7 @@ impl Default for LaunchConfig {
             command_timeout: super::cdp::DEFAULT_COMMAND_TIMEOUT,
             engine_cross_origin: true,
             extensions: true,
+            cookie_banners: false,
             extension_cache: super::extensions::cache_dir(),
             stealth_all_tabs: false,
             cursor: super::cursor::Show::Visible,
@@ -419,7 +423,7 @@ impl LaunchConfig {
     /// config file's `browser` object:
     /// `{chrome_path, headless, profile_dir, data_dir, extra_args,
     ///   user_agent, proxy, viewport: {width, height}, command_timeout_secs,
-    ///   launch_timeout_secs, cursor}`.
+    ///   launch_timeout_secs, cursor, extensions, cookie_banners}`.
     #[allow(clippy::field_reassign_with_default)] // reads top to bottom as precedence
     pub fn from_sources(env: impl Fn(&str) -> Option<String>, browser: Option<&Value>) -> Self {
         let raw_env = &env;
@@ -485,6 +489,7 @@ impl LaunchConfig {
         if let Some(e) = file.get("extensions").and_then(Value::as_bool) {
             cfg.extensions = e;
         }
+        cfg.cookie_banners = env("MECCHA_BROWSER_COOKIE_BANNERS").map_or_else(|| file.get("cookie_banners").and_then(Value::as_bool).unwrap_or(false), |v| !extensions_enabled_from(Some(&v)));
         if let Some(e) = file.get("stealth_all_tabs").and_then(Value::as_bool) {
             cfg.stealth_all_tabs = e;
         }
@@ -1283,7 +1288,8 @@ mod tests {
         assert!(extensions_enabled_from(Some("false")));
         assert!(!extensions_enabled_from(Some("1")));
         let cfg = LaunchConfig::from_sources(|_| None, None);
-        assert!(cfg.extensions && !cfg.stealth_all_tabs);
+        assert!(cfg.extensions && !cfg.stealth_all_tabs && !cfg.cookie_banners);
+        assert!(LaunchConfig::from_sources(|_| None, Some(&serde_json::json!({"cookie_banners": true}))).cookie_banners);
         assert_eq!(cfg.chrome_path, None);
         assert_eq!(cfg.headless, None);
         assert_eq!(cfg.profile, ProfileMode::Temporary);

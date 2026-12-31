@@ -47,8 +47,8 @@ page open, ask them, do other work meanwhile, and carry on from `state` once the
 to do it in, start {headless: false, force: true} opens one. Never get round a robot check or a site that turns
 programs away: another source, or the user.
 
-JavaScript with its value back: js {code}. JS dialogs are answered OK by themselves; dialog_mode
-{mode: "manual"} leaves the next one for resolve_dialog {accept, text?}.
+JavaScript with its value back: js {code}. A JS dialog that asks something waits for your answer:
+resolve_dialog {accept, text?}. dialog_mode {mode: "accept"} answers all of them OK in advance.
 
 More, when you need it: help {about: "NAME"} for any action or endpoint (parameters and known
 traps), help {about: "gotchas" | "eyes" | "hands" | "timing" | "memory" | "collaboration" | "setup"},

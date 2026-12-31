@@ -79,6 +79,14 @@ pub fn pressed(name: &str, place: &str) -> Option<&'static str> {
     does(&name)
 }
 
+/// What saying yes to a question does, told by the words in it.
+pub fn agreed(question: &str) -> Option<&'static str> {
+    let asked = format!(" {} ", plain(question));
+    let says = |with: &str| if with.is_ascii() || with.chars().any(|c| c.is_lowercase()) { asked.contains(&format!(" {with} ")) } else { asked.contains(with) };
+    let all = WORDS.iter().flat_map(|(effect, all)| all.iter().map(move |w| (w.len(), *effect, *w)));
+    all.filter(|(_, _, w)| !w.ends_with('$') && says(w)).max_by_key(|(len, ..)| *len).map(|(_, effect, _)| effect)
+}
+
 /// What Enter does in the field called `field`: what the first control of
 /// `after`, those that follow it (its role and its name), would do that
 /// does anything.
@@ -214,6 +222,16 @@ mod tests {
         ] {
             assert_eq!(pressed(name, place), effect, "{name} in {place:?}");
         }
+    }
+
+    #[test]
+    fn a_yes_is_judged_by_the_question() {
+        assert_eq!(agreed("Are you sure you want to delete 3 files?"), Some(DELETES));
+        assert_eq!(agreed("Pay $51.25 now?"), Some(SPENDS));
+        assert_eq!(agreed("确定要删除吗"), Some(DELETES));
+        assert_eq!(agreed("Leave the page? Changes are lost."), None);
+        assert_eq!(agreed("Payment details saved. Go on?"), None);
+        assert_eq!(agreed(""), None);
     }
 
     #[test]

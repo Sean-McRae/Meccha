@@ -61,16 +61,19 @@ pub fn names(state: &DaemonState, tab: &str, call: &Call) -> serde_json::Map<Str
 /// by the names on the last view of the tab, or by the call's own words.
 pub fn acts(at: Option<(&DaemonState, String)>, call: &Call) -> Vec<&'static str> {
     let mut t = super::Tab::default();
+    let mut asked = String::new();
     if let Some((state, tab)) = at {
+        let open = state.instance().and_then(|inst| crate::browser::input::dialogs::pending_on(state, &inst, &tab));
+        asked = open.and_then(|d| Some(d.get("message")?.as_str()?.to_string())).unwrap_or_default();
         if let Some(known) = state.ext::<Pilot>().tabs.lock().unwrap().get(&tab) {
             t = known.clone();
         }
     }
-    acts_on(t.latest.as_deref(), &t.seen, call)
+    acts_on(t.latest.as_deref(), &t.seen, call, &asked)
 }
 
-fn acts_on(view: Option<&page::View>, seen: &std::collections::BTreeMap<u64, page::Line>, call: &Call) -> Vec<&'static str> {
-    use crate::permissions::acts::{entered, has_enter, pressed, POSTS};
+fn acts_on(view: Option<&page::View>, seen: &std::collections::BTreeMap<u64, page::Line>, call: &Call, asked: &str) -> Vec<&'static str> {
+    use crate::permissions::acts::{agreed, entered, has_enter, pressed, POSTS};
     let title = view.map_or("", |v| v.title.as_str());
     let line = |v: &Value| {
         let index = as_index(v).or_else(|| match view?.pick(v.as_str()?, Want::Any) {
@@ -114,6 +117,8 @@ fn acts_on(view: Option<&page::View>, seen: &std::collections::BTreeMap<u64, pag
                     _ => None,
                 }
             }
+            // OK to what the page asks.
+            "resolve_dialog" if p("accept").is_none_or(super::on) => agreed(asked),
             "send_keys" if has_enter(text("keys")) => enter(field),
             "key_press" if has_enter(text("key")) => enter(field),
             "fetch" if !matches!(text("method").to_ascii_uppercase().as_str(), "" | "GET" | "HEAD" | "OPTIONS") => Some(POSTS),
@@ -244,7 +249,7 @@ mod tests {
         let lines = vec![line(1, "textbox", "Search"), line(2, "button", "Buy now"), line(3, "textbox", "Address"), line(4, "button", "Place order"), line(5, "textbox", "Message"), line(6, "button", "Send"), line(7, "button", "Yes")];
         let seen: std::collections::BTreeMap<u64, page::Line> = lines.iter().map(|l| (l.index.unwrap(), l.clone())).collect();
         let view = page::View { title: "Delete the list?".into(), lines, ..Default::default() };
-        let acts = |v: Value| acts_on(Some(&view), &seen, &parse_call(&v).unwrap());
+        let acts = |v: Value| acts_on(Some(&view), &seen, &parse_call(&v).unwrap(), "Are you sure you want to delete the list for good?");
         assert_eq!(acts(json!({"action": "click", "index": 4})), [SPENDS]);
         assert_eq!(acts(json!({"action": "click", "target": "Place order"})), [SPENDS]);
         assert_eq!(acts(json!({"action": "click", "index": 7})), [DELETES]);
@@ -254,7 +259,9 @@ mod tests {
         assert!(acts(json!({"action": "click", "index": 5})).is_empty());
         assert_eq!(acts(json!({"action": "fetch", "url": "https://x.example/a", "method": "POST"})), [POSTS]);
         // Of a page nobody has looked at, the call's own words tell.
-        assert_eq!(acts_on(None, &Default::default(), &parse_call(&json!({"action": "click", "target": "Buy now"})).unwrap()), [SPENDS]);
+        assert_eq!(acts_on(None, &Default::default(), &parse_call(&json!({"action": "click", "target": "Buy now"})).unwrap(), ""), [SPENDS]);
+        assert_eq!(acts(json!({"action": "resolve_dialog", "accept": true})), [DELETES]);
+        assert!(acts(json!({"action": "resolve_dialog", "accept": false})).is_empty());
     }
 
     #[test]

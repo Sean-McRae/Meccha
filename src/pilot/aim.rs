@@ -413,7 +413,8 @@ impl Drive<'_> {
             return Ok(index);
         }
         let page = self.focused().await?;
-        let known = self.tab(page.target_id()).seen.get(&index).cloned();
+        let tab = self.tab(page.target_id());
+        let known = tab.seen.get(&index).cloned();
         // Alive, but scrolled out of the last capture (or found by `find`).
         if node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
             let about = known.as_ref().map(|l| l.name.clone()).unwrap_or_default();
@@ -427,6 +428,10 @@ impl Drive<'_> {
         let Some(was) = known else {
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
         };
+        // What has the same name on another page is another thing.
+        if tab.latest.is_some_and(|l| l.document != view.document && l.url != view.url) {
+            return Err(format!("[{index}] {} was on the page before this one; nothing done", cap(&was.text, 100)));
+        }
         let now: Vec<&Line> = view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && l.same_control(&was)).collect();
         match now.as_slice() {
             [l] => {
