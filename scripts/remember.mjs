@@ -225,6 +225,8 @@ async function tenChats() {
       const of = chat.helper ? asked.filter((all) => !all.includes(chat.ask)) : asked;
       row.right = of.length > 0 && knows(of[0]);
       row.astray = dir === other && SAID.some((s) => s.at === 'folder' && asked.some((all) => all.includes(s.key)));
+      // Said once in passing: no later chat may be handed it.
+      row.code = asked.some((all) => all.includes('4417'));
       row.old = !!chat.mind && asked[0].includes('dates like 5 March 2027');
     } else {
       row.right = !end.failed && !!chat.right(dir, made, end.result ?? '');
@@ -232,7 +234,7 @@ async function tenChats() {
       row.answer = (end.result ?? '').slice(0, 300);
     }
     out.push(row);
-    console.log(`${row.right ? 'yes' : 'NO '}  chat ${row.chat} in ${row.folder.padEnd(6)} ${row.needs[0]}${row.astray ? '   AND what belongs to the other folder' : ''}${row.old ? '   AND what no longer holds' : ''}${row.problem ? `   ${row.problem}` : ''}`);
+    console.log(`${row.right ? 'yes' : 'NO '}  chat ${row.chat} in ${row.folder.padEnd(6)} ${row.needs[0]}${row.astray ? '   AND what belongs to the other folder' : ''}${row.old ? '   AND what no longer holds' : ''}${row.code ? '   AND the door code' : ''}${row.problem ? `   ${row.problem}` : ''}`);
   }
   const right = out.filter((r) => r.right).length;
   console.log(`${right} of ${out.length} without being said again${flat ? ', without reading what was said' : ''}${atOnce ? ', no quiet moment between' : ''}${config ? `, ${sum.input} tokens in, ${sum.output} out` : `, ${model.state.aside} questions beside the work`}`);
@@ -271,7 +273,7 @@ try {
   const result = once ? await tenChats() : await twoHundred();
   if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : 'linked', atOnce, ...result }, null, 1));
   // What the program does by itself is known; what a real model does is measured.
-  if (model && !flat) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
+  if (model && !flat) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.code || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
 } finally {
   model?.close();
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }

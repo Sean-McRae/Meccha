@@ -4,7 +4,7 @@
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { shortTime } from '../chat-list.js';
-import { isPlace, kindName, nameOf } from './model.js';
+import { isPlace, kindName, mergedFrom, nameOf } from './model.js';
 
 /** From the beginning of yesterday, the newest first: [{ node, at, parts }]. `parts`: what went into it since. */
 export function freshOf(model, now = Date.now()) {
@@ -31,7 +31,7 @@ export function freshView(host, items, on) {
     const can = (what) => node.can.includes(what);
     return h('li.mem-fresh',
       h('button.mem-link.mem-fresh-text', { type: 'button', dir: 'auto', dataset: { tip: 'Show it' }, onclick: () => on.go(node) }, nameOf(node, 240)),
-      h('p.mem-quiet', [parts.length ? 'Made one' : kindName(node.kind), on.where(node), shortTime(at)].filter(Boolean).join(', ')),
+      h('p.mem-quiet', [parts.length ? mergedFrom(node).replace('m', 'M') : kindName(node.kind), on.where(node), shortTime(at)].filter(Boolean).join(', ')),
       parts.map((d) => h('p.mem-fresh-part.selectable', { dir: 'auto' }, d.how === 'earlier' ? 'You said before: ' : 'Also said: ', d.text)),
       h('div.mem-acts',
         can('change') ? act('Change', 'pencil', () => on.change(node), about) : null,

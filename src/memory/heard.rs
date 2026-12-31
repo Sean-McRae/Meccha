@@ -61,7 +61,7 @@ pub fn hear(cwd: &Path, session: &str, text: &str) {
     if text.chars().count() < *SENTENCE.start() || text.starts_with('/') {
         return;
     }
-    let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(text, PIECE) };
+    let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(&super::codes::without(text), PIECE) };
     let Ok(line) = serde_json::to_string(&row) else { return };
     let path = file(cwd);
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(cwd));
@@ -188,7 +188,7 @@ where
         for line in named {
             let quote = one_line(&line.sentence);
             let Some(row) = piece.iter().find(|r| one_line(&r.text).contains(&quote)) else { continue };
-            let secret = crate::security::secrets::redact(&quote) != quote;
+            let secret = quote.contains(super::codes::LEFT_OUT) || crate::security::secrets::redact(&quote) != quote;
             if !SENTENCE.contains(&quote.chars().count()) || quote.ends_with('?') || secret {
                 continue;
             }
@@ -282,6 +282,25 @@ mod tests {
         registers::claim(&own, Claim { key: "week".into(), value: "Thursday to Wednesday".into(), said: Some("Our week begins on Thursday. It ends on Wednesday.".into()), from_user: true, ..Default::default() }, false).unwrap();
         hear(cwd.path(), "two", "Our week begins on Thursday.");
         assert!(read(config.path(), cwd.path(), &|_| ready(Some("folder | week.start | Our week begins on Thursday. | -".to_string()))).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_door_code_goes_into_no_other_chat() {
+        let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        hear(cwd.path(), "one", "The code for the door is 4417. The big pump is called Berta.");
+        let next = waiting(cwd.path(), "two").unwrap();
+        assert!(next.contains("Berta") && !next.contains("4417"), "{next}");
+        let asked = std::sync::Mutex::new(String::new());
+        let ask = |q: String| {
+            *asked.lock().unwrap() = q;
+            ready(Some("folder | door.code | The code for the door is (left out). | -\nfolder | door.code | The code for the door is 4417. | -".to_string()))
+        };
+        assert!(read(config.path(), cwd.path(), &ask).await.is_empty() && !asked.lock().unwrap().contains("4417"));
+        // The log of what was said: found when asked for, quoted without it.
+        let ctx = crate::tools::tests::test_context(cwd.path());
+        super::super::episodes::append(&ctx, super::super::episodes::Event::new("user", "The code for the cellar door is 4417, and the cellar pump is called Berta"));
+        let block = super::super::pointers::for_prompt(&ctx, "what is the cellar pump called").unwrap_or_default();
+        assert!(block.contains("Berta") && !block.contains("4417"), "{block}");
     }
 
     #[tokio::test]

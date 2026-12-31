@@ -27,6 +27,7 @@
 //! (`verify`).
 
 pub mod codemap;
+pub mod codes;
 pub mod consolidate;
 pub mod credit;
 pub mod edit;

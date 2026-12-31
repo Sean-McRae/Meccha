@@ -72,7 +72,9 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
     for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
         let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
-        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&hit.snippet, 300));
+        // Nobody asked for a door code that was said once; what was put down to be remembered stays whole.
+        let said = if hit.doc.kind == "episode" { super::codes::without_in(&hit.snippet, &hit.doc.text) } else { hit.snippet.clone() };
+        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&said, 300));
         if used + line.len() > MEMORY_CHARS {
             break;
         }

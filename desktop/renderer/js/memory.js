@@ -41,6 +41,7 @@ function build(first) {
   let turn = 0;
   let gone = false;
   let glance = false; // what is new since yesterday stands in the card's place
+  const glances = (on) => { glance = on; cardHost.classList.toggle('glance', on); cardHost.setAttribute('aria-label', on ? 'New since yesterday' : 'The chosen entry'); };
   const filter = { query: '', off: new Set(), reach: '', folder: '', days: 0, doubtful: false };
   const before = document.activeElement;
 
@@ -202,14 +203,14 @@ function build(first) {
   function look() {
     const opens = !glance;
     if (the.node) choose(null);
-    glance = true;
+    glances(true);
     const folder = (n) => (n.reach === 'everywhere' ? 'everywhere' : ((model.folders || []).find((f) => f.key === n.folder) || {}).name || '');
     freshView(cardHost, freshOf(model), { go: (n) => choose(n, true), change, act: (name, n) => perform(name, n), where: folder, close: () => { choose(null); filters.querySelector('.mem-new')?.focus(); } });
     // The picture steps into the room that is left.
     if (opens) requestAnimationFrame(() => requestAnimationFrame(() => pic.fit()));
   }
   function choose(node, look = false) {
-    glance = false;
+    glances(false);
     pic.choose(node, look);
     table.choose(node);
     if (!node) return the.hide();

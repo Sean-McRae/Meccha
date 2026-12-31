@@ -564,7 +564,7 @@
 
 .mem-fresh {
   padding: 12px 0;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--line);
 }
 
 .mem-fresh-text {
@@ -619,6 +619,13 @@
     box-shadow: var(--shadow-3);
   }
 
+  /* A list to go through takes the picture's place. */
+  .mem-card.glance {
+    left: 212px;
+    width: auto;
+    box-shadow: none;
+  }
+
   .mem-row-reach {
     display: none;
   }
@@ -627,6 +634,10 @@
 @media (max-width: 819px) {
   .mem-side {
     width: 172px;
+  }
+
+  .mem-card.glance {
+    left: 172px;
   }
 
   .mem-row-kind {

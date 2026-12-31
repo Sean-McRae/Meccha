@@ -19,15 +19,17 @@ const scene = (name, count, run, extra = {}) => ({ name, state: base(), sessions
   await run(tools);
 } });
 const largest = '[...window.__memory.model.nodes].filter((n) => n.reach).sort((a, b) => b.links.length - a.links.length)[0]';
+const glance = async ({ shot, js, wait }) => {
+  await js(`document.querySelector('.mem-new').click(); 1`);
+  await wait(1100);
+  await shot();
+};
 
 module.exports = [
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),
-  scene('memory-new', 8, async ({ shot, js, wait }) => {
-    await js(`document.querySelector('.mem-new').click(); 1`);
-    await wait(500);
-    await shot();
-  }),
+  scene('memory-new', 8, glance),
+  { ...scene('memory-new-small', 8, glance), size: '820x620' },
   scene('memory-some', 300, async ({ shot, js, wait, type, click }) => {
     await shot('1');
     await js(`window.__memory.choose(${largest}, true)`);
