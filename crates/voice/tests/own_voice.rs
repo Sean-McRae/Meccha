@@ -207,17 +207,22 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
         // Somebody listens to the long one from its first sound on: how long
         // is it silent where it should go on?
         for _ in 0..3 {
-            let (mut began, mut given, mut gap) = (None::<Instant>, 0.0, 0f64);
+            let (mut began, mut given, mut gaps) = (None::<Instant>, 0.0, Vec::new());
             for sentence in aloud::sentences(&aloud::markdown::blocks(TEXTS[9].1), Some("en"), false) {
+                let mut of_it = 0.0;
                 own.say(&sentence.say, "en", &mut |rate, sound| {
                     let late = began.get_or_insert_with(Instant::now).elapsed().as_secs_f64() - given;
-                    gap = gap.max(late);
-                    given += sound.len() as f64 / f64::from(rate) + late.max(0.0);
+                    if late > 0.01 {
+                        gaps.push(format!("{:.0} ms after {of_it:.2} s of a sentence", late * 1000.0));
+                    }
+                    let long = sound.len() as f64 / f64::from(rate);
+                    of_it += long;
+                    given += long + late.max(0.0);
                     true
                 })
                 .unwrap();
             }
-            println!("| a paragraph of {given:.0} s beside the recognizer | longest gap {:.0} ms |", gap * 1000.0);
+            println!("| a paragraph of {given:.0} s beside the recognizer | gaps: {gaps:?} |");
         }
         for (_, text, _) in TEXTS.iter().chain(TEXTS) {
             let said = say(&mut own, text);

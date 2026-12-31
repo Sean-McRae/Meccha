@@ -217,8 +217,11 @@ fn give_to_system() {
     }
 }
 
-/// "Main St." is a street, "St. Paul" is a saint; the library knows saints only.
-fn streets(text: &str) -> String {
+/// As a person reads it: "e.g." is "for example", and "Main St." a street,
+/// while "St. Paul" is a saint. The library spells the first and knows only
+/// saints.
+fn read_out(text: &str) -> String {
+    let text = text.replace("e.g.", "for example").replace("E.g.", "For example").replace("i.e.", "that is");
     let words: Vec<&str> = text.split(' ').collect();
     let named = |word: &str| word.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
     let read = |(n, word): (usize, &&str)| {
@@ -259,7 +262,7 @@ pub fn say(speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), Voic
 fn say_from(folder: &Path, speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), VoiceError> {
     let session = session(speaker, folder)?;
     let rate = session.sample_rate();
-    let text = streets(text);
+    let text = read_out(text);
     let mut pieces = session.stream(&text).map_err(|e| damaged(folder, e))?;
     let said = loop {
         match pieces.next() {
@@ -287,10 +290,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_street_is_no_saint() {
-        assert_eq!(streets("Dr. Lee lives on Main St., near 5th St. in town."), "Dr. Lee lives on Main Street, near 5th Street in town.");
-        assert_eq!(streets("It is on Main St."), "It is on Main Street.");
-        assert_eq!(streets("Visit St. Paul, or fly to St. Louis."), "Visit St. Paul, or fly to St. Louis.");
-        assert_eq!(streets("Nothing  here."), "Nothing  here.");
+    fn short_forms_are_read_as_a_person_does() {
+        assert_eq!(read_out("Try another, e.g. Maeve (i.e., a British one)."), "Try another, for example Maeve (that is, a British one).");
+        assert_eq!(read_out("Dr. Lee lives on Main St., near 5th St. in town."), "Dr. Lee lives on Main Street, near 5th Street in town.");
+        assert_eq!(read_out("It is on Main St."), "It is on Main Street.");
+        assert_eq!(read_out("Visit St. Paul, or fly to St. Louis."), "Visit St. Paul, or fly to St. Louis.");
+        assert_eq!(read_out("Nothing  here."), "Nothing  here.");
     }
 }
