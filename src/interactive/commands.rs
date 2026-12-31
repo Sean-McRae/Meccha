@@ -529,10 +529,85 @@ pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
     };
     let status = crate::composer::run_editor(&editor, path);
     match status {
-        Ok(status) if status.success() => out_ok(&format!("Edited {shown} · changes load in the next session"), color),
+        Ok(status) if status.success() => {
+            let when = if path.ends_with("SKILL.md") { "it counts from now on" } else { "changes load in the next session" };
+            out_ok(&format!("Edited {shown} · {when}"), color)
+        }
         Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),
         Err(err) => out_err(&format!("Could not start the editor: {err}"), color),
     }
+}
+
+/// `/skills`: all there are, and in one place what Meccha made here itself,
+/// with what became of it. `edit`, `remove`, `keep` and `back` take a name.
+fn skills_page(agent: &mut Agent, args: &str, color: bool) {
+    use crate::skill_record as record;
+    let (word, name) = args.trim().split_once(char::is_whitespace).unwrap_or((args.trim(), ""));
+    let (word, name) = (word.to_ascii_lowercase(), name.trim());
+    let rt = agent.runtime.clone();
+    let now = rt.now();
+    if !word.is_empty() {
+        if !["edit", "remove", "keep", "back"].contains(&word.as_str()) || name.is_empty() {
+            return out_err("/skills shows them all · /skills edit, remove, keep or back NAME", color);
+        }
+        if word == "remove" && !now.skills.contains_key(name) && crate::abilities::made(&rt.cwd).contains_key(name) {
+            let done = crate::abilities::disconnect(&agent.tool_context(), name);
+            return if done.is_error { out_err(&done.output, color) } else { out_ok(&done.output, color) };
+        }
+        let Some(skill) = now.skills.get(name) else { return out_err(&format!("There is no skill {name} · /skills shows them all"), color) };
+        if skill.builtin || skill.plugin.is_some() {
+            return out_err(&match &skill.plugin {
+                Some(plugin) => format!("{name} is part of the plugin {} · /plugins off or remove takes it out", plugin.name),
+                None => format!("{name} comes with Meccha · a skill of your own by that name takes its place"),
+            }, color);
+        }
+        // Its folder stays trusted: what changes in it the person just chose.
+        let kept = |change: &dyn Fn() -> Result<String>| crate::security::trust::keeping(&rt.config_dir, &rt.cwd, ".meccha/skills/", change);
+        let done = match word.as_str() {
+            "edit" => {
+                let _ = kept(&|| { open_in_editor(&skill.path, &rt.cwd, color); Ok(String::new()) });
+                crate::abilities::take_up(&rt, &skill.path);
+                return;
+            }
+            "remove" => kept(&|| record::remove(skill).map(|to| format!("Took {name} away · its folder is kept in {}", nice_path(&to, &rt.cwd)))).inspect(|_| crate::abilities::let_go(&rt, name)),
+            "keep" => record::confirm(skill).map(|()| format!("{name} counts as yours now")),
+            _ => kept(&|| record::back(skill).map(|()| format!("{name} says again what it said before"))).inspect(|_| crate::abilities::take_up(&rt, &skill.path)),
+        };
+        return match done {
+            Ok(text) => out_ok(&text, color),
+            Err(why) => out_err(&format!("{why:#}"), color),
+        };
+    }
+    let servers = crate::abilities::made(&rt.cwd);
+    if now.skills.is_empty() && servers.is_empty() {
+        return out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
+    }
+    out_heading("Skills", color);
+    let mut skills: Vec<(&crate::context::Skill, Option<String>)> = now.skills.values().map(|s| (s, record::standing(&rt.cwd, s))).collect();
+    // Its own first: they are what the person may want to look through.
+    skills.sort_by(|(a, x), (b, y)| y.is_some().cmp(&x.is_some()).then(a.name.cmp(&b.name)));
+    let statuses = rt.mcp.statuses();
+    let server = |name: &str| match statuses.iter().find(|s| s.name == name) {
+        Some(s) if s.error.is_none() => format!("tool server made by Meccha · runs, {} tools", s.tools),
+        Some(s) => format!("tool server made by Meccha · does not run: {}", s.error.as_deref().unwrap_or("")),
+        None => "tool server made by Meccha · not started".to_string(),
+    };
+    let mut rows: Vec<(String, String, String)> = servers.keys().map(|name| (String::new(), theme::paint_hex(theme::TEXT, name, color), server(name))).collect();
+    rows.extend(skills.iter().map(|(s, standing)| (String::new(), theme::paint_hex(theme::TEXT, &s.name, color), standing.as_ref().map_or_else(|| s.description.clone(), |how| format!("{} · {how}", s.description)))));
+    out_list(&rows, color);
+    let act = |label: &str, word: &str, name: &str| page::action(label, format!("/skills {word} {name}"));
+    let shown: Vec<Value> = skills.iter().map(|(s, standing)| {
+        let mut actions: Vec<Value> = s.user_invocable.then(|| page::action("Use", format!("/{}", s.name))).into_iter().collect();
+        if !s.builtin && s.plugin.is_none() {
+            let (confirm, back) = record::can(s);
+            actions.extend(confirm.then(|| act("It is right", "keep", &s.name)));
+            actions.extend(back.then(|| act("As it was before", "back", &s.name)));
+            actions.push(act("Remove", "remove", &s.name));
+        }
+        json!({"name": s.name, "description": s.description, "path": (!s.builtin).then_some(&s.path), "builtin": s.builtin, "arguments": s.arguments, "made": standing, "actions": actions})
+    }).collect();
+    let servers: Vec<Value> = servers.keys().map(|name| json!({"name": name, "made": server(name), "actions": [act("Remove", "remove", name)]})).collect();
+    page::data("skills", json!({"skills": shown, "servers": servers}));
 }
 
 /// What can be done about the plugins a list names.
@@ -1534,25 +1609,7 @@ pub(crate) async fn handle_slash(
         "context" => status::print_context(agent, color),
         "cost" => status::print_usage(agent, color),
         "memory" => memory_subcommand(agent, line, args, verbose, color).await,
-        "skills" => {
-            if now.skills.is_empty() {
-                out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
-            } else {
-                out_heading("Skills", color);
-                let mut skills: Vec<_> = now.skills.values().collect();
-                skills.sort_by(|a, b| a.name.cmp(&b.name));
-                let rows: Vec<(String, String, String)> = skills
-                    .iter()
-                    .map(|s| (String::new(), theme::paint_hex(theme::TEXT, &s.name, color), s.description.clone()))
-                    .collect();
-                out_list(&rows, color);
-                let rows = skills.iter().map(|s| {
-                    let actions: Vec<Value> = s.user_invocable.then(|| page::action("Use", format!("/{}", s.name))).into_iter().collect();
-                    json!({"name": s.name, "description": s.description, "path": (!s.builtin).then_some(&s.path), "builtin": s.builtin, "arguments": s.arguments, "actions": actions})
-                });
-                page::data("skills", json!({"skills": rows.collect::<Vec<_>>()}));
-            }
-        }
+        "skills" => skills_page(agent, args, color),
         "agents" => {
             out_heading("Subagent types", color);
             let mut defs: Vec<_> = now.agents.values().collect();

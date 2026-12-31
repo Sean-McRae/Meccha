@@ -55,6 +55,9 @@ struct Inner {
     /// Skill files in the folder that are not in use, as far as they are
     /// known or were spoken of.
     strangers: HashSet<PathBuf>,
+    /// The skills opened so far that can be written, with their names, and
+    /// whether one was spoken of in [`mended`].
+    opened: BTreeMap<PathBuf, (String, bool)>,
 }
 
 /// What a look at the places found to do.
@@ -417,7 +420,8 @@ pub fn news(rt: &Runtime, since: u64, may: &dyn Fn(&str) -> bool, window: usize)
 
 /// A file tool that writes a skill, seen before it runs.
 pub struct Writing {
-    skills: Vec<PathBuf>,
+    /// Each with what stood there before.
+    skills: Vec<(PathBuf, Option<String>)>,
     servers: bool,
     kept: Option<crate::security::trust::Kept>,
 }
@@ -432,7 +436,7 @@ pub fn before(ctx: &ToolContext, name: &str, input: &Value) -> Option<Writing> {
     let inside = |p: &Path| crate::context::trusted_ancestors(&ctx.cwd).iter().any(|dir| p.starts_with(dir.join(".meccha/skills")));
     let servers = paths.iter().any(|p| named(p, ".mcp.json") || named(p, "mcp.json") && p.parent().is_some_and(|d| named(d, ".meccha")));
     let folder = paths.iter().any(|p| inside(p));
-    let skills: Vec<PathBuf> = paths.into_iter().filter(|p| named(p, "SKILL.md")).collect();
+    let skills: Vec<_> = paths.into_iter().filter(|p| named(p, "SKILL.md")).map(|p| (p.clone(), std::fs::read_to_string(&p).ok())).collect();
     // A folder that was trusted stays so: what changed is the session's own.
     let kept = folder.then(|| crate::security::trust::Kept::before(&ctx.config_dir, &ctx.cwd, ".meccha/skills/"));
     (servers || folder || !skills.is_empty()).then_some(Writing { skills, servers, kept })
@@ -445,8 +449,8 @@ impl Writing {
             kept.after();
         }
         let mut out = String::new();
-        for path in &self.skills {
-            out.push_str(&wrote(ctx, path));
+        for (path, was) in &self.skills {
+            out.push_str(&wrote(ctx, path, was.as_deref()));
         }
         if self.servers {
             out.push_str("\nWriting this file starts nothing. Plugins {\"action\": \"connect\", \"name\": NAME, \"command\": COMMAND} starts a server now, tells you its tools or its errors, and keeps it for this folder.");
@@ -455,7 +459,7 @@ impl Writing {
     }
 }
 
-fn wrote(ctx: &ToolContext, path: &Path) -> String {
+fn wrote(ctx: &ToolContext, path: &Path, was: Option<&str>) -> String {
     let rt = &ctx.runtime;
     let now = rt.now();
     let own = crate::context::trusted_ancestors(&ctx.cwd).into_iter().map(|dir| dir.join(".meccha/skills")).chain([rt.config_dir.join("skills")]).any(|root| path.starts_with(root));
@@ -478,8 +482,9 @@ fn wrote(ctx: &ToolContext, path: &Path) -> String {
     if rt.loaded.found.own && path.starts_with(rt.config_dir.join("skills")) {
         inner.skills.insert(path.to_path_buf(), skill.mark());
     }
+    let record = crate::skill_record::written(ctx, &skill, was, &now.skills);
     inner.put(rt, skill);
-    let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it.");
+    let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it.{record}");
     if torn {
         out.push_str(" Its header has no closing `---` line: put one above the text.");
     }
@@ -487,6 +492,30 @@ fn wrote(ctx: &ToolContext, path: &Path) -> String {
         out.push_str(" It has no `description:` in its header, and that is all others see of it: say there what it does and when it helps.");
     }
     out
+}
+
+/// `skill` was opened: when something fails and then goes with it open, it
+/// may lack what was learned.
+pub fn opened(rt: &Runtime, skill: &Skill) {
+    if !skill.builtin && skill.plugin.is_none() {
+        rt.abilities.lock().opened.entry(skill.path.clone()).or_insert((skill.name.clone(), false));
+    }
+}
+
+/// A command that had failed went through. Of the skills that are open and
+/// can be written, each is spoken of once.
+pub fn mended(rt: &Runtime) -> Option<String> {
+    let mut inner = rt.abilities.lock();
+    let said: Vec<String> = inner.opened.iter_mut().filter(|(path, (_, told))| !told && path.is_file()).map(|(path, (name, told))| {
+        *told = true;
+        format!("{name} ({})", meccha_sys::path::shown(path))
+    }).collect();
+    (!said.is_empty()).then(|| format!("\n(This failed before and goes now. You had a skill open for this work: {}. If it does not say what was wrong, put that into it now, in a line or two where the step stands, so that nobody meets it again. If it had nothing to do with it, go on.)", said.join(", ")))
+}
+
+/// The person took a skill away.
+pub fn let_go(rt: &Runtime, name: &str) {
+    rt.abilities.lock().take(rt, name);
 }
 
 /// A skill the person or a check chose is in use from now on.

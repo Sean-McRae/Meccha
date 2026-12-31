@@ -84,6 +84,10 @@ Where nothing ready does what a task needs, Meccha writes it: a skill, a script,
 - **A skill** is in use as soon as Meccha has written its `SKILL.md`. A skill file that came another way, with a download or from a command, is not: Meccha names it and leaves it alone until it was read and taken in.
 - **A tool server** is written, connected with the `Plugins` tool and called. When it fails, Meccha reads its own error text, mends it and connects it again. Connecting one asks you as starting that program would, and does not ask where you have said yes to commands.
 - **It is there again next time.** A server that worked is kept for this folder, in Meccha's own place and not in the folder. The next session starts it by itself where its command runs without a question, and else offers it.
+- **It is kept while it holds.** When something fails and then goes with a skill open, Meccha adds to the skill what was wrong. The text from before is kept with how checks went, so a change that made it worse is taken back. A skill leaves the list when checks went better without it, or when nobody opened it for a long time. Its file stays. Your own skills are never set aside.
+- **No two for the same.** When a new skill is close to one that is there, Meccha is told to add to that one.
+- **What the web may have written needs your word.** A skill written while web pages were in the session is used there. Later sessions read it as information and not as instructions, until you confirm it with `/skills keep NAME`.
+- **You see all of it in `/skills`**: what was made, when, how checks went with it. `/skills edit`, `remove`, `keep` and `back` take a name.
 - **What you add yourself counts at once too**: a skill in your own skills folder, or a server in `~/.config/meccha/mcp.json`. What a project folder brings needs your trust and a new session, as ever.
 
 ### From a session to a skill

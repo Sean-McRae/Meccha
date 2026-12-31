@@ -61,7 +61,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/context` | What fills the context window: conversation, memory, tools |
 | `/cost` | Session token usage in one line (with a cost only when [prices](providers.md#prices) are set) |
 | `/memory` | What Meccha remembers, on one page: what you asked for, what it noted, what worked before, skills that wait for you. `enter` reads, `e` edits, `d` forgets, `u` takes that back, `s` makes a lesson hold here or everywhere, `/` searches. `/memory credit` shows how checks went with each |
-| `/skills` | List skills |
+| `/skills [edit\|remove\|keep\|back NAME]` | All skills, and what Meccha [made for itself](plugins-and-skills.md#what-meccha-makes-for-itself): how checks went with it, with edit, remove, confirm and go back |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
 | `/swarm [N\|auto\|bench]` | Slots in use, queue length, and the measured throughput table; `/swarm bench` re-measures, `/swarm N` or `/swarm auto` sets (and saves) the limit |

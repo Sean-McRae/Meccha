@@ -1260,6 +1260,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
+    if ctx.state.memory.take_mended() {
+        outcome.output.extend(crate::abilities::mended(&ctx.runtime));
+    }
     if let Some(text) = attached {
         outcome.output.push_str(&text);
     }
@@ -1989,6 +1992,10 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Hit::None => return ToolOutcome::err(crate::skill_names::unknown(&ctx.runtime, name)),
     };
     let mut out = crate::skill_text::skill(ctx, &skill, args).await;
+    if let Some(caution) = crate::skill_record::caution(ctx, &skill) {
+        out.insert_str(0, &caution);
+    }
+    crate::abilities::opened(&ctx.runtime, &skill);
     // The skill a plugin is named after stands for all of it.
     let others: Vec<String> = crate::skill_names::of(&ctx.runtime, &skill.name).into_iter().map(|s| s.name).filter(|n| *n != skill.name).collect();
     if !others.is_empty() {

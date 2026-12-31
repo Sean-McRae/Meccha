@@ -505,6 +505,9 @@ fn short(about: &str) -> String {
     about.split([':', ',', ';']).next().and_then(|s| s.split(". ").next()).unwrap_or("").trim_end_matches('.').chars().take(70).collect()
 }
 
+/// After a search: what there is where none of it fits.
+const ELSE: &str = "\nWhere none of them fits, search the web for one (a repository with a SKILL.md or a tool server), see who makes it, under which license and what it would run, and install it as owner/name. Is there none, or only a poor one, make it: a skill as .meccha/skills/NAME/SKILL.md, or a tool server that connect starts.";
+
 /// Before the plugins a search did not find.
 const ALSO: &str = "Also there: ";
 
@@ -567,7 +570,11 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 if finding && !done.notes.iter().any(|n| n.starts_with(ALSO)) {
                     done.notes.extend(others(&ctx.config_dir, &done.rows));
                 }
-                ToolOutcome::ok(done.plain())
+                let mut out = done.plain();
+                if finding {
+                    out.push_str(ELSE);
+                }
+                ToolOutcome::ok(out)
             }
             Err(why) => ToolOutcome::err(why),
         }

@@ -10,6 +10,7 @@ All notable changes to Meccha, newest first.
 - **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
 - **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
 - **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder.
+- **What it made for itself gets better or goes.** When something fails and then works with a skill open, what was wrong goes into the skill. A change that made it worse is taken back, a skill that work goes better without leaves the list, and one that covers the same as another is not made twice. `/skills` shows all of it with how checks went, to edit, confirm or remove.
 - **What you install or connect while it works is there at once**, also for helpers that are already at work: skills, tool servers, commands and agents of a plugin. Before, a tool server came only with the next session.
 - **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.

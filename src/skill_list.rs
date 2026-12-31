@@ -7,7 +7,7 @@ use crate::context::{LoadedContext, Skill};
 use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const HEADING: &str = "\n# Available skills\n";
 /// Fewer characters than this about a skill say nothing.
@@ -18,10 +18,11 @@ const MOST: usize = 16_000;
 
 /// The section with everything the skills say; [`fit`] shortens it.
 pub fn section(loaded: &LoadedContext, cwd: &Path) -> String {
-    let listed: Vec<(String, PathBuf)> = loaded.skills.values().map(|s| (s.name.clone(), s.path.clone())).collect();
-    // Learned skills nobody used for a while say only a few words.
-    let dormant = crate::memory::skills::dormant_learned(cwd, &listed, loaded.settings.memory.limits().skill_dormant_sessions);
-    let shown: Vec<&Skill> = loaded.skills.values().filter(|s| s.listed).collect();
+    let all: Vec<&Skill> = loaded.skills.values().collect();
+    // Those an agent made that nobody used for a while say only a few words,
+    // and those that did not hold leave the list.
+    let (dormant, gone) = crate::skill_record::resting(cwd, &all, loaded.settings.memory.limits().skill_dormant_sessions);
+    let shown: Vec<&Skill> = all.into_iter().filter(|s| s.listed && !gone.contains(&s.name)).collect();
     if shown.is_empty() {
         return String::new();
     }

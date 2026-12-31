@@ -207,7 +207,7 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
 | `skill_proposal` | `/evolve` | `name`, `path` |
 | `rules` | `/rules` | `rules`: number, text |
-| `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`; `agents` |
+| `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`, with how one that Meccha made stands as `made`, and as `servers` the tool servers it made; `agents` |
 | `plugins` | `/plugins [search …]` | `title`, `plugins`: name, fact, about |
 | `status`, `context`, `usage` | `/status`, `/context`, `/cost` | session, model, server, mode, folder; `used`, `window` and its parts; tokens |
 | `doctor` | `/doctor` | `checks`: name, said, ok; `warnings` |

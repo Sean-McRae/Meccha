@@ -48,8 +48,8 @@ fn only_looks(command: &str, args: &str) -> bool {
     let first = args.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     match command {
         "" | "?" | "help" | "diff" | "subagents" => true,
-        "status" | "context" | "cost" | "doctor" | "todos" | "skills" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
-        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" => first.is_empty(),
+        "status" | "context" | "cost" | "doctor" | "todos" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
+        "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" | "skills" => first.is_empty(),
         "config" => first != "set",
         "digest" => matches!(first.as_str(), "" | "all"),
         "tasks" => matches!(first.as_str(), "" | "list"),

@@ -10,9 +10,9 @@
 //! where it is in use at once (`abilities::take_up`).
 //!
 //! Each use of a skill is an episode (`skill`). A learned skill nobody has
-//! used for `memory.skillDormantSessions` (10) sessions leaves the skill
-//! list in the system prompt; it stays on disk and the Skill tool still
-//! loads it by name.
+//! used for `memory.skillDormantSessions` (10) sessions is only named with a
+//! few words in the system prompt; what becomes of one an agent wrote itself
+//! is in `skill_record`.
 
 use super::episodes::{self, Event};
 use super::{notes, project_root, Trust};
@@ -194,13 +194,17 @@ pub fn usage(root: &Path) -> BTreeMap<String, Usage> {
     out
 }
 
-/// Learned skills (with `derived_from:`) not used in the last `sessions`
-/// sessions of this project (counted since adoption), for the prompt list.
-pub fn dormant_learned(cwd: &Path, skills: &[(String, PathBuf)], sessions: usize) -> HashSet<String> {
+/// Learned skills (with `derived_from:`) and those an agent made (`made`:
+/// their names, and since when) not used in the last `sessions` sessions of
+/// this project, for the prompt list.
+pub fn dormant(cwd: &Path, skills: &[(String, PathBuf)], made: &BTreeMap<String, String>, sessions: usize) -> HashSet<String> {
     let mut out = HashSet::new();
     let learned: Vec<(String, String)> = skills
         .iter()
         .filter_map(|(name, path)| {
+            if let Some(since) = made.get(name) {
+                return Some((name.clone(), since.clone()));
+            }
             let text = std::fs::read_to_string(path).ok()?;
             let (fields, _) = notes::parse_frontmatter(&text);
             field(&fields, "derived_from")?;
@@ -285,7 +289,7 @@ mod tests {
             event(&format!("s{i}"), &format!("2026-02-0{}T00:00:00Z", i + 1), "command");
         }
         assert_eq!(usage(&root)["fix-linker"], Usage { uses: 1, last_used: Some("2026-02-01T00:00:00Z".into()), fixes_after: 1 });
-        assert!(dormant_learned(cwd, &skills, 4).is_empty());
-        assert_eq!(dormant_learned(cwd, &skills, 3), HashSet::from(["fix-linker".to_string()]), "hand-written skills never go dormant");
+        assert!(dormant(cwd, &skills, &BTreeMap::new(), 4).is_empty());
+        assert_eq!(dormant(cwd, &skills, &BTreeMap::new(), 3), HashSet::from(["fix-linker".to_string()]), "hand-written skills never go dormant");
     }
 }
