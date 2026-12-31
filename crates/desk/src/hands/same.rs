@@ -179,12 +179,11 @@ impl Hands {
         Ok(self.stands(&l)?.filter(|n| !n.rect.empty() && n.rect.holds(x, y)).map(|n| Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l }))
     }
 
-    /// Whether something lies at a place that was not there when the window
-    /// was read last.
+    /// Whether something lies at a place that was never read.
     pub(super) fn came_since(&mut self, session: &str, w: &Window, x: i32, y: i32) -> bool {
         let all = self.desk.under(w.id, x, y, "").ok().flatten().unwrap_or_default();
         let Some(n) = all.iter().find(|n| n.role != "document" && WORKS.contains(&n.role.as_str())) else { return false };
-        self.session(session).view.as_ref().is_some_and(|v| v.window == w.id && !v.lines.iter().chain(&v.away).any(|l| l.node == n.id))
+        !self.session(session).numbers.contains_key(&n.id)
     }
 
     /// The control at a place right now. A window that moves is read until
