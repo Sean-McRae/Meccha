@@ -9,6 +9,9 @@ mod imp;
 
 pub use imp::*;
 
+/// Bash waits for a command on its ninth descriptor and does it.
+const TAKES_ONE: &str = r#"IFS= read -r -d '' -u 9 m || exit 0; exec 9<&-; eval "unset m;$m""#;
+
 /// The language a command has to be written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {

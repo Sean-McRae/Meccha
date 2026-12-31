@@ -15,6 +15,7 @@ mod office;
 pub mod pages;
 pub mod picture;
 pub mod readers;
+pub mod ready;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -351,6 +352,8 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Shells that wait for the next command.
+    pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -400,6 +403,7 @@ impl Default for AppState {
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),

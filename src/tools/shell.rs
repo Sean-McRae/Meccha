@@ -487,6 +487,18 @@ pub const MOVED: &str = "Still running, now in the background: the person wrote 
 /// A command about to end is not moved to the background for a message.
 const STEER_GRACE: Duration = Duration::from_millis(1500);
 
+/// Has a shell held ready once a command is over.
+struct HoldNext<'a>(&'a ToolContext, &'a std::path::Path);
+
+impl Drop for HoldNext<'_> {
+    fn drop(&mut self) {
+        // Not while the program ends.
+        if tokio::runtime::Handle::try_current().is_ok() && !leaving() {
+            super::ready::hold(self.0, self.1);
+        }
+    }
+}
+
 async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) -> ToolOutcome {
     let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Bash requires 'command' as a string.");
@@ -622,19 +634,23 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let prepared = crate::tools::sandbox::prepare(ctx, command, input);
     let (mut command_builder, sandboxed) = prepared.command();
     let denial_mark = crate::tools::sandbox::denial_mark();
+    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone())];
+    // Read-only runs neutralize repository config that runs programs;
+    // the canary rides along (security::shell_env).
+    env.extend(crate::security::shell_env(command, &ctx.cwd));
+    env.extend(super::stops::env(ctx, command));
+    // The next command finds its shell ready, however this one ends.
+    let _next = prepared.plain().is_some().then(|| HoldNext(ctx, dir));
+    let ready = prepared.plain().and_then(|line| super::ready::take(ctx, dir, line, &env, &stdout_path, &stderr_path));
     command_builder
         .current_dir(dir)
         .env("MECCHA", "1")
-        .env("MECCHA_SESSION_ID", &ctx.session_id)
-        // Read-only runs neutralize repository config that runs programs;
-        // the canary rides along (security::shell_env).
-        .envs(crate::security::shell_env(command, &ctx.cwd))
-        .envs(super::stops::env(ctx, command))
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
-    let mut child = match command_builder.spawn_group() {
+    let mut child = match ready.map_or_else(|| command_builder.spawn_group(), Ok) {
         Ok(c) => c,
         Err(err) => {
             let _ = fs::remove_file(&stdout_path);

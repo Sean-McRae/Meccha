@@ -284,7 +284,9 @@ const parts = {
       'Bash (writes a file)': (i) => ['Bash', { command: `echo ${i} > b${i}.txt`, description: 'write' }],
     };
     const names = Object.keys(kinds);
-    const { model } = await once((step) => (step < each * names.length ? { calls: [kinds[names[Math.floor(step / each)]](step % each)] } : null));
+    // No model answers at once: what Meccha does while it thinks is no wait.
+    const first = 250;
+    const { model } = await once((step) => (step < each * names.length ? { first, calls: [kinds[names[Math.floor(step / each)]](step % each)] } : null));
     const all = gaps(model);
     const limits = { Read: 120, Grep: 160, Write: 160 };
     // The first of a kind warms up what the others find ready.
