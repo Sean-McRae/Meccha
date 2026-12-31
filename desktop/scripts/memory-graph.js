@@ -107,4 +107,101 @@ const places = () => web({
   links: [['E1', 'leads to', 'E2'], ['E2', 'leads to', 'E3'], ['E3', 'leads to', 'E4'], ['E6', 'part of', 'E3'], ['E7', 'part of', 'E2'], ['E8', 'part of', 'E1'], ['E11', 'supports', 'E10'], ['E12', 'leads to', 'E5'], ['E9', 'speaks against', 'E12'], ['E13', 'rests on', 'E12'], ['E14', 'rests on', 'E13'], ['E15', 'leads to', 'E5'], ['E8', 'part of', 'E15'], ['E16', 'rests on', 'E3'], ['E17', 'speaks against', 'E16'], ['E18', 'part of', 'E2'], ['E19', 'rests on', 'E16'], ['E20', 'leads to', 'E4']],
 });
 
-module.exports = { graph, brain, places };
+/** A memory that can be worked with: what the program's memory commands do and answer, in short. */
+function mind(count) {
+  const long = graph(count);
+  const webs = [brain(), places()];
+  const chat = { kind: 'memory_graph', scope: 'chat', session: 'mock-0001', nodes: [{ id: 'c1', kind: 'rule', text: 'In this chat, change nothing under src/api', reach: 'chat', trust: 'person', can: ['forget', 'keep'] }, { id: 'c2', kind: 'to_self', text: 'The second test needs the server', reach: 'chat', trust: 'own', can: ['forget', 'keep'] }], links: [], do: DO, ms: 1 };
+  let back = null;
+  let next = 1;
+  const copy = (value) => JSON.parse(JSON.stringify(value));
+  const all = () => [long, chat, ...webs];
+  const changed = (said, ids = []) => ({ markdown: said, data: { kind: 'memory_changed', said, ids, undo: '/memory undo' } });
+  const bad = (said) => ({ markdown: said, ok: false });
+  const short = (node) => `“${node.text.slice(0, 60)}”`;
+  function act(web, name, ids, words) {
+    const found = ids.map((id) => web.nodes.find((n) => n.id === id));
+    if (name !== 'add' && (!found.length || found.some((n) => !n))) return bad(`Nothing is remembered under the id ${ids.join(' ')}`);
+    const before = copy(all());
+    const [node, other] = found;
+    let out;
+    const cut = (gone) => { web.links = web.links.filter((l) => !gone.has(l.from) && !gone.has(l.to)); };
+    if (name === 'add') {
+      const id = web.scope === 'brain' ? `E${100 + next}` : `new${next}`;
+      next += 1;
+      const everywhere = /^everywhere /.test(words);
+      const text = words.replace(/^(everywhere|folder) /, '');
+      web.nodes.push({ id, kind: web.scope === 'brain' ? 'idea' : 'asked', state: web.scope === 'brain' ? 'open' : undefined, text, reach: web.scope === 'brain' ? 'brain' : everywhere ? 'everywhere' : 'folder', folder: 'f1', trust: 'person', by: 'you', created: new Date().toISOString(), updated: new Date().toISOString(), can: web.scope === 'brain' ? ['change', 'state', 'forget', 'link'] : ['change', 'move', 'forget', 'link'] });
+      if (web.brain) web.brain.rev += 1;
+      out = changed(`Remembered ${short({ text })}.`, [id]);
+    } else if (name === 'read') return { markdown: node.text, data: { kind: 'memory_entry', id: node.id, whole: node.text, before: node.before || [] } };
+    else if (name === 'change') {
+      node.before = [...(node.before || []), { text: node.text, at: node.updated }];
+      node.text = words;
+      node.updated = new Date().toISOString();
+      out = changed(`Changed. It now says ${short(node)}.`, [node.id]);
+    } else if (name === 'reach') {
+      for (const n of found) n.reach = words;
+      out = changed(found.length > 1 ? `${found.length} hold ${words === 'folder' ? 'in this folder only' : 'everywhere'} now.` : `${short(node)} holds ${words === 'folder' ? 'in this folder only' : 'everywhere'} now.`, ids);
+    } else if (name === 'forget') {
+      const gone = new Set(ids);
+      web.nodes = web.nodes.filter((n) => !gone.has(n.id));
+      cut(gone);
+      out = changed(found.length > 1 ? `Forgot ${found.length} of them.` : `Forgot ${short(node)}.`);
+    } else if (name === 'strike' || name === 'restore') {
+      node.gone = name === 'strike' || undefined;
+      node.can = node.gone ? ['restore'] : ['change', 'state', 'forget', 'link'];
+      if (node.gone) cut(new Set(ids));
+      out = changed(node.gone ? `Struck ${short(node)}.` : `${short(node)} is back.`, ids);
+    } else if (name === 'state') {
+      const [to, why] = words.split(/:\s*/);
+      Object.assign(node, { state: to, why });
+      for (const l of web.links) if (l.to === node.id && l.kind === 'rests on') web.nodes.find((n) => n.id === l.from).doubtful = to === 'refuted' ? `rests on ${node.id}, refuted` : undefined;
+      out = changed(`${short(node)} is ${to} now.`, ids);
+    } else if (name === 'link' || name === 'unlink') {
+      const [kind, why] = web.scope === 'brain' && words ? words.split(/:\s*/) : ['linked', 'you linked them'];
+      web.links = web.links.filter((l) => !(l.kind === kind && [l.from, l.to].sort().join() === [...ids].sort().join()));
+      if (name === 'link') web.links.push({ from: node.id, to: other.id, kind, why });
+      out = changed(name === 'link' ? `Linked ${short(node)} and ${short(other)}.` : 'The link is gone.', ids);
+    } else if (name === 'join') {
+      node.text = words;
+      web.nodes = web.nodes.filter((n) => n !== other);
+      cut(new Set([other.id]));
+      out = changed(`Made one of the two: ${short(node)}.`, [node.id]);
+    } else if (name === 'keep') {
+      chat.nodes = chat.nodes.filter((n) => n !== node);
+      long.nodes.push({ ...node, id: `kept-${node.id}`, kind: 'asked', reach: 'folder', folder: 'f1', can: ['change', 'move', 'forget', 'link'] });
+      out = changed(`Kept for good: ${short(node)}.`, [`kept-${node.id}`]);
+    } else return bad(`/memory ${name} is not known here`);
+    back = before;
+    return out;
+  }
+  return function run(line) {
+    const [name = '', ...rest] = line.replace(/^\/memory\s*/, '').split(' ').filter(Boolean);
+    if (name === 'graph') return { markdown: '', data: copy(rest[0] === 'chat' ? chat : { ...long, scope: rest[0] === 'all' ? 'all' : 'folder' }) };
+    if (name === 'undo') {
+      if (!back) return bad('There is nothing to take back');
+      all().forEach((web, i) => Object.assign(web, back[i]));
+      back = null;
+      return { markdown: 'Taken back.', data: { kind: 'memory_changed', said: 'Taken back.', ids: [] } };
+    }
+    if (name === 'sort') {
+      const ids = long.nodes.filter((n) => n.trust === 'person' && n.reach === 'folder').slice(0, 2).map((n) => n.id);
+      return { markdown: `${ids.length} are about you.`, data: ids.length ? { kind: 'memory_sort', ids, actions: [] } : null };
+    }
+    if (name === 'brain') {
+      if (!rest.length) return { markdown: '', data: { kind: 'memory_brains', open: webs[0].brain.id, brains: webs.map((w, i) => ({ ...w.brain, open: !i, closed: false, entries: w.nodes.length, ends: 4, holds: 8, doubtful: 2 })) } };
+      const web = webs.find((w) => w.brain.id === rest[0]);
+      if (!web) return bad(`There is no brain ${rest[0]}`);
+      const [, does, ...more] = rest;
+      if (!does) return { markdown: '', data: copy(web) };
+      const n = does === 'add' ? 0 : /link$/.test(does) ? 2 : 1;
+      return act(web, does, more.slice(0, n), more.slice(n).join(' '));
+    }
+    const n = { add: 0, forget: rest.length, reach: rest.length - 1, link: 2, unlink: 2, join: 2 }[name] ?? 1;
+    const ids = rest.slice(0, n);
+    return act(ids[0] && chat.nodes.some((c) => c.id === ids[0]) ? chat : long, name, ids, rest.slice(n).join(' '));
+  };
+}
+
+module.exports = { graph, brain, places, mind };
