@@ -310,7 +310,10 @@ impl Shared {
                 false
             }
             MAP_WINDOW => {
-                let (menu, main) = (self.seen().menus.contains(&window), self.seen().windows.contains(&window));
+                let (menu, main) = {
+                    let seen = self.seen();
+                    (seen.menus.contains(&window), seen.windows.contains(&window))
+                };
                 if main {
                     if !self.lets() {
                         self.own(|own| own.lay_under(window));
@@ -634,6 +637,42 @@ mod tests {
         assert_eq!(cookie_in(&file, 3), None);
         assert_eq!(cookie_in(&file[..file.len() - 2], 0), None);
         assert_eq!(cookie_in(&entry(b"", b"any"), 3).unwrap(), b"any");
+    }
+
+    #[test]
+    fn what_comes_to_the_front_is_blanked_unless_it_is_wanted() {
+        let (to, _server) = UnixStream::pair().unwrap();
+        let own = Own { to, root: 1, name: 0, utf8: 0, user_time: 0, activate: 0 };
+        let s = Shared { number: 0, root: 1, user_time: 70, activate: 71, own: Mutex::new(own), seen: Mutex::default(), ended: AtomicBool::new(false) };
+        let request = |op: u8, words: &[u32]| {
+            let mut out = vec![op, 0];
+            out.extend((words.len() as u16 + 1).to_le_bytes());
+            words.iter().for_each(|w| out.extend(w.to_le_bytes()));
+            out
+        };
+        let judged = |op: u8, words: &[u32]| {
+            let mut r = request(op, words);
+            s.judge(&mut r);
+            r[0]
+        };
+        // A window, and a menu, which no window manager is asked about.
+        judged(CREATE_WINDOW, &[10, 1, 0, 0, 0, 0, 0]);
+        judged(CREATE_WINDOW, &[11, 1, 0, 0, 0, 0, 1 << 9, 1]);
+        let asks: [(u8, &[u32]); 5] =
+            [(MAP_WINDOW, &[11]), (CONFIGURE_WINDOW, &[10, 1 << 6, 0]), (SET_INPUT_FOCUS, &[10, 0]), (WARP_POINTER, &[0, 10, 0, 0, 0]), (SET_SELECTION_OWNER, &[10, 1, 0])];
+        s.seen().until = Some(Instant::now() + SHOWN);
+        judged(MAP_WINDOW, &[10]);
+        for (op, words) in asks {
+            assert_eq!(judged(op, words), op);
+        }
+        s.seen().until = None;
+        s.seen().acted = Some(Instant::now());
+        for (op, words) in asks {
+            assert_eq!(judged(op, words), NO_OPERATION, "{op}");
+        }
+        // What is let go of, and other changes of a window, are no one's.
+        assert_eq!(judged(SET_SELECTION_OWNER, &[0, 1, 0]), SET_SELECTION_OWNER);
+        assert_eq!(judged(CONFIGURE_WINDOW, &[10, 3, 5, 5]), CONFIGURE_WINDOW);
     }
 
     #[test]
