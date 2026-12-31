@@ -4,7 +4,7 @@
 {"out":{"type":"output","id":"c1","markdown":"","data":{"rules":[],"kind":"rules"},"done":false}}
 {"out":{"type":"output","id":"c1","markdown":"Nothing you wrote so far goes on holding for later work\n\n","done":false}}
 {"out":{"type":"output","id":"c1","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2358,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2449,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c2","line":"/rules"}}
 {"out":{"type":"output","id":"c2","markdown":"","data":{"rules":[],"kind":"rules"},"done":false}}
 {"out":{"type":"output","id":"c2","markdown":"Nothing you wrote so far goes on holding for later work\n\n","done":false}}

@@ -6,7 +6,7 @@ import { renderMarkdown } from '../chat/markdown.js';
 import { highlightLines, tokenNodes } from '../chat/highlight.js';
 import { diffView } from '../chat/diff.js';
 import { changesOf, fields, listing, relPath, textBox } from '../chat/tools.js';
-import { revealHidden, revealIn } from './ask-rules.js';
+import { isBeforehand, revealHidden, revealIn } from './ask-rules.js';
 
 const ALL = 400; // lines drawn at once; a button brings the rest
 
@@ -20,6 +20,7 @@ const block = (code, lang) => h('pre.ask-code.selectable', { dir: 'ltr' }, highl
 /** The nodes for one ask, in the order they are read. */
 export function askBody(ask, root) {
   if (ask.kind === 'plan') return [h('div.ask-plan.selectable', renderMarkdown(String(ask.text || (ask.input && ask.input.plan) || '')))];
+  if (isBeforehand(ask)) return []; // its warnings name every place and who gets it there
   const tool = ask.tool || '';
   const input = revealIn(ask.input && typeof ask.input === 'object' ? ask.input : {});
   const path = input.file_path || input.notebook_path || '';

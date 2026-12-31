@@ -18,7 +18,7 @@ import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { isMouseAsk } from '../activity.js';
 import { askBody, warningsEl } from './ask-body.js';
-import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
+import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isBeforehand, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
 const fill = (ask) => {
@@ -83,7 +83,7 @@ export function createAsks({ input, type }) {
   }
 
   function choose(choice) {
-    if (choice === 'deny') openNote(true);
+    if (choice === 'deny' && !isBeforehand(shown)) openNote(true);
     else send({ choice });
   }
 

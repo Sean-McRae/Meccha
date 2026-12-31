@@ -25,6 +25,7 @@ const MISSION_MORE = [
   { separator: true },
   { label: 'Run commands while I am away', line: '/mission commands on' },
   { label: 'Commands wait for me', line: '/mission commands off' },
+  { label: 'Ask me before everything it sends', line: '/mission sending off' },
   { label: 'Decide without me', line: '/mission unattended on' },
   { label: 'Questions wait for me', line: '/mission unattended off' },
   { separator: true },

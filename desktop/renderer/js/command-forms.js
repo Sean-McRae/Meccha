@@ -82,6 +82,7 @@ export const FORMS = {
   'mission always': reply('allow from now on', 'mission.show#held'),
   'mission deny': reply('refuse', 'mission.show#held'),
   'mission commands': reply('run without asking', 'mission.show'),
+  'mission sending': reply('may send without asking', 'mission.show'),
   'mission unattended': reply('decide without me', 'mission.show'),
   'mission config': menu('mission.show#settings', 'mission settings'),
   'mission seal': reply('hidden check audit', 'mission.show'),

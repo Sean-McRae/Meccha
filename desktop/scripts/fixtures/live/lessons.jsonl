@@ -1,42 +1,42 @@
 {"in":{"type":"command","id":"c1","line":"#Say what the tide does"}}
 {"out":{"type":"ready","protocol":1,"version":"0.23.0","session_id":"session-1"}}
-{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2358,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
 {"out":{"type":"output","id":"c1","markdown":"✓ Remembered · kept for this folder · /memory shows it\n\n","done":false}}
 {"out":{"type":"output","id":"c1","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2449,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c2","line":"/learn Short sentences"}}
 {"out":{"type":"output","id":"c2","markdown":"✓ Remembered · kept for this folder · /memory shows it\n\n","done":false}}
 {"out":{"type":"output","id":"c2","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2378,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2468,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c3","line":"/memory"}}
 {"out":{"type":"output","id":"c3","markdown":"## Memory\n\nKept on this machine.\n\n","done":false}}
 {"out":{"type":"output","id":"c3","markdown":"### You asked me to\n\n","done":false}}
-{"out":{"type":"output","id":"c3","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Short sentences | here · yesterday | 9ca333 |\n| Say what the tide does | here · yesterday | 19e831 |\n\n","done":false}}
+{"out":{"type":"output","id":"c3","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Short sentences | here · yesterday | ecb3fb |\n| Say what the tide does | here · yesterday | 94b546 |\n\n","done":false}}
 {"out":{"type":"output","id":"c3","markdown":"/memory read \\<id> shows one, /memory forget \\<id> forgets it, /memory change \\<id> \\<words> says it anew, /memory undo takes the last change back. A line that begins with # is remembered.\n\n","done":false}}
-{"out":{"type":"output","id":"c3","markdown":"","data":{"items":[{"id":"9ca333","section":"You asked me to","text":"Short sentences","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-9ad339988de9\\memory\\notes/feedback.md","change":"/memory change 9ca333 ","actions":[{"label":"Read","line":"/memory read 9ca333"},{"label":"Everywhere","line":"/memory move 9ca333"},{"label":"Forget","line":"/memory forget 9ca333"}]},{"id":"19e831","section":"You asked me to","text":"Say what the tide does","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-9ad339988de9\\memory\\notes/feedback.md","change":"/memory change 19e831 ","actions":[{"label":"Read","line":"/memory read 19e831"},{"label":"Everywhere","line":"/memory move 19e831"},{"label":"Forget","line":"/memory forget 19e831"}]}],"kind":"memory"},"done":false}}
+{"out":{"type":"output","id":"c3","markdown":"","data":{"items":[{"id":"ecb3fb","section":"You asked me to","text":"Short sentences","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-2f6de42bc364\\memory\\notes/feedback.md","change":"/memory change ecb3fb ","actions":[{"label":"Read","line":"/memory read ecb3fb"},{"label":"Everywhere","line":"/memory move ecb3fb"},{"label":"Forget","line":"/memory forget ecb3fb"}]},{"id":"94b546","section":"You asked me to","text":"Say what the tide does","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-2f6de42bc364\\memory\\notes/feedback.md","change":"/memory change 94b546 ","actions":[{"label":"Read","line":"/memory read 94b546"},{"label":"Everywhere","line":"/memory move 94b546"},{"label":"Forget","line":"/memory forget 94b546"}]}],"kind":"memory"},"done":false}}
 {"out":{"type":"output","id":"c3","markdown":"","done":true,"ok":true}}
-{"in":{"type":"command","id":"c4","line":"/memory read 9ca333"}}
+{"in":{"type":"command","id":"c4","line":"/memory read ecb3fb"}}
 {"out":{"type":"output","id":"c4","markdown":"## You asked me to\n\nShort sentences\n\n","done":false}}
-{"out":{"type":"output","id":"c4","markdown":"here · yesterday · \\/play/config/projects/play-project/notes-9ad339988de9/memory/notes/feedback.md\n\n","done":false}}
+{"out":{"type":"output","id":"c4","markdown":"here · yesterday · \\/play/config/projects/play-project/notes-2f6de42bc364/memory/notes/feedback.md\n\n","done":false}}
 {"out":{"type":"output","id":"c4","markdown":"","done":true,"ok":true}}
-{"in":{"type":"command","id":"c5","line":"/memory change 9ca333 Say when the tide turns"}}
+{"in":{"type":"command","id":"c5","line":"/memory change ecb3fb Say when the tide turns"}}
 {"out":{"type":"output","id":"c5","markdown":"✓ Changed · /memory undo takes it back\n\n","done":false}}
 {"out":{"type":"output","id":"c5","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c6","line":"/memory"}}
 {"out":{"type":"output","id":"c6","markdown":"## Memory\n\nKept on this machine.\n\n","done":false}}
 {"out":{"type":"output","id":"c6","markdown":"### You asked me to\n\n","done":false}}
-{"out":{"type":"output","id":"c6","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Say when the tide turns | here · yesterday | 744a1b |\n| Say what the tide does | here · yesterday | 19e831 |\n\n","done":false}}
+{"out":{"type":"output","id":"c6","markdown":"| What | About it | Id |\n| --- | --- | --- |\n| Say when the tide turns | here · yesterday | 49bd1e |\n| Say what the tide does | here · yesterday | 94b546 |\n\n","done":false}}
 {"out":{"type":"output","id":"c6","markdown":"/memory read \\<id> shows one, /memory forget \\<id> forgets it, /memory change \\<id> \\<words> says it anew, /memory undo takes the last change back. A line that begins with # is remembered.\n\n","done":false}}
-{"out":{"type":"output","id":"c6","markdown":"","data":{"items":[{"id":"744a1b","section":"You asked me to","text":"Say when the tide turns","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-9ad339988de9\\memory\\notes/feedback.md","change":"/memory change 744a1b ","actions":[{"label":"Read","line":"/memory read 744a1b"},{"label":"Everywhere","line":"/memory move 744a1b"},{"label":"Forget","line":"/memory forget 744a1b"}]},{"id":"19e831","section":"You asked me to","text":"Say what the tide does","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-9ad339988de9\\memory\\notes/feedback.md","change":"/memory change 19e831 ","actions":[{"label":"Read","line":"/memory read 19e831"},{"label":"Everywhere","line":"/memory move 19e831"},{"label":"Forget","line":"/memory forget 19e831"}]}],"kind":"memory"},"done":false}}
+{"out":{"type":"output","id":"c6","markdown":"","data":{"items":[{"id":"49bd1e","section":"You asked me to","text":"Say when the tide turns","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-2f6de42bc364\\memory\\notes/feedback.md","change":"/memory change 49bd1e ","actions":[{"label":"Read","line":"/memory read 49bd1e"},{"label":"Everywhere","line":"/memory move 49bd1e"},{"label":"Forget","line":"/memory forget 49bd1e"}]},{"id":"94b546","section":"You asked me to","text":"Say what the tide does","about":"here · yesterday","look":false,"path":"/play\\config\\projects\\play-project\\notes-2f6de42bc364\\memory\\notes/feedback.md","change":"/memory change 94b546 ","actions":[{"label":"Read","line":"/memory read 94b546"},{"label":"Everywhere","line":"/memory move 94b546"},{"label":"Forget","line":"/memory forget 94b546"}]}],"kind":"memory"},"done":false}}
 {"out":{"type":"output","id":"c6","markdown":"","done":true,"ok":true}}
-{"in":{"type":"command","id":"c7","line":"/memory forget 744a1b"}}
+{"in":{"type":"command","id":"c7","line":"/memory forget 49bd1e"}}
 {"out":{"type":"output","id":"c7","markdown":"✓ Forgot “Say when the tide turns” · /memory undo takes it back\n\n","done":false}}
 {"out":{"type":"output","id":"c7","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2369,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2460,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c8","line":"/memory undo"}}
 {"out":{"type":"output","id":"c8","markdown":"✓ Taken back\n\n","done":false}}
 {"out":{"type":"output","id":"c8","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"default","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c9","line":"/memory forget nothing"}}
 {"out":{"type":"output","id":"c9","markdown":"✗ Nothing is remembered under the id nothing · /memory lists what is\n\n","done":false}}
 {"out":{"type":"output","id":"c9","markdown":"","done":true,"ok":false}}
@@ -62,15 +62,15 @@
 {"in":{"type":"command","id":"c14","line":"/permissions acceptEdits"}}
 {"out":{"type":"output","id":"c14","markdown":"✓ Permission mode set to accept edits\n\n","done":false}}
 {"out":{"type":"output","id":"c14","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c15","line":"/model play-small"}}
 {"out":{"type":"output","id":"c15","markdown":"✓ Switched to play-small\n\n","done":false}}
 {"out":{"type":"output","id":"c15","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-small","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-small","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c16","line":"/model play-large"}}
 {"out":{"type":"output","id":"c16","markdown":"✓ Switched to play-large\n\n","done":false}}
 {"out":{"type":"output","id":"c16","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c17","line":"/config set polish off"}}
 {"out":{"type":"output","id":"c17","markdown":"✗ There is no setting polish · /config lists them\n\n","done":false}}
 {"out":{"type":"output","id":"c17","markdown":"","done":true,"ok":false}}
@@ -93,7 +93,7 @@
 {"out":{"type":"output","id":"c22","markdown":"✓ Renamed session to Boats\n\n","done":false}}
 {"out":{"type":"output","id":"c22","markdown":"","data":{"title":"Boats","rename":"/rename ","kind":"name"},"done":false}}
 {"out":{"type":"output","id":"c22","markdown":"","done":true,"ok":true}}
-{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2380,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"Boats","trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"acceptEdits","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2470,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"Boats","trust":"trusted","listening":[]}}
 {"in":{"type":"command","id":"c23","line":"/voice settings"}}
 {"out":{"type":"output","id":"c23","markdown":"## Voice\n\nOff. /voice turns it on.\n\n","done":false}}
 {"out":{"type":"output","id":"c23","markdown":"- **Microphone:** System default\n- **Language:** Detect automatically\n- **When you finish:** Leave it in the prompt to review\n- **Waveform:** Moving\n\n","done":false}}

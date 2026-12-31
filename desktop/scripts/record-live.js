@@ -204,8 +204,9 @@ const SESSIONS = {
   },
   async polish({ start }) {
     const live = start(FREE);
-    await live.message('m1', 'PLAY: polish this');
+    // By itself it does this only where the server can do two things at once.
     await live.command('c1', '/polish preview');
+    await live.message('m1', 'PLAY: polish this', [pick('Send polished')]);
     await live.message('m2', 'PLAY: polish this', [pick('Edit polished')]);
     await live.message('m3', 'PLAY: hello');
     await live.message('m4', 'PLAY: polish this', [pick('Send as typed')]);

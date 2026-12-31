@@ -54,6 +54,7 @@ const ICONS = [
   [/^(Agent|Task)$/, 'bot'],
   [/^mcp__/, 'plug'],
   [/^(Read|Glob|Grep)$/, 'file-search'],
+  [/^GoalUpdate$/, 'rocket'],
 ];
 
 /** The words of an ask: { icon, title, by, warnings, why, said }. */
@@ -90,6 +91,9 @@ export function yesWord(effects) {
   return acts.size === 1 ? [...acts][0] : 'Yes';
 }
 
+/** A mission asks at its start what it may send without asking each time. A no lets it go on. */
+export const isBeforehand = (ask) => ask.kind === 'permission' && ask.tool === 'GoalUpdate';
+
 /** A title that is answered with yes or no is a question. */
 export const asQuestion = (title) => (/[?!.:…]$/.test(title) ? title : `${title}?`);
 
@@ -103,6 +107,8 @@ export function choicesOf(ask) {
       { choice: 'deny', key: 'n', label: 'No' },
     ].filter(Boolean);
   }
+  // This yes sends nothing yet: it is for all that is sent there.
+  if (isBeforehand(ask)) return [{ choice: 'allow', key: 'y', label: 'Yes' }, { choice: 'deny', key: 'n', label: flat(ask.deny) || 'No, ask me each time' }];
   const [yes, more, no] = [{ choice: 'allow', key: 'y', label: yesWord(ask.warnings) }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
   // Not asking again about what cannot be taken back is no equal of the other two.
   return (isRisky(ask) ? [yes, no, more && { ...more, quiet: true }] : [yes, more, no]).filter(Boolean);

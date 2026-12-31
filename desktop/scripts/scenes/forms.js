@@ -18,7 +18,7 @@ const open = async (s, id, tab = '') => {
 const at = (minutes) => new Date(now - minutes * 60e3).toISOString();
 const act = (label, line) => ({ label, line });
 
-const MISSION = { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'] };
+const MISSION = { goal: 'Every booking shows on the right day, in every time zone', phase: 'verify', criteria: [{ text: 'Plain dates are read as local time', state: 'met' }, { text: 'Tests pass in three time zones', state: 'in progress' }, { text: 'Old rows are corrected and listed', state: 'open' }], next: 'Run the tests with TZ set to Asia/Tokyo', blockers: ['Needs your yes to change 581 old rows'], sends: [{ place: 'Mail', recipient: 'Anna' }, { place: 'blog.example', recipient: '' }] };
 const LIVE = { x1: [
   { type: 'state', mode: 'acceptEdits', context: { used: 124000, window: 200000 }, mission: MISSION, tasks: [], todos: [], agents: [
     { id: 's-1', parent_id: null, type: 'Explore', description: 'Find every place that reads a date', model: 'sonata-mini', doing: 'Reading src/api/session.ts', tokens: 18400, running: true, started_at: at(2) },
@@ -32,6 +32,7 @@ const COMMANDS = {
     { id: 'H2', tool: 'Bash', target: 'git push origin fix/import-dates', reason: 'Publishes the branch', at: at(6), sources: [], actions: [act('Approve and run it now', '/mission approve H2'), act('Deny', '/mission deny H2')] },
   ] } },
   '/mission approve H1': { markdown: '✓ Allowed · ran node scripts/correct.js --write' },
+  '/mission sending off': { markdown: '✓ Everything this mission sends waits for you again' },
   '/mission decisions': { data: { kind: 'decisions', decisions: [
     { id: 'D1', question: 'Which day counts for a row without a time zone?', decision: 'The day in the place of the hotel', why: 'It is what the guest booked', actions: [act('Overrule: The day in UTC', '/mission overrule D1 The day in UTC'), act('Overrule: Leave such rows out', '/mission overrule D1 Leave such rows out')] },
   ] } },
@@ -65,6 +66,9 @@ module.exports = [
     await rows(s);
     await must(s, 'document.activeElement.matches(".place-tab[aria-selected=true]")', 'The tab should have the keyboard');
     await s.shot('now');
+    await s.js('document.querySelector("dialog.place [data-focus-key=sends]").click()');
+    await s.waitFor('!document.querySelector("dialog.place [data-focus-key=sends]")', 4000);
+    await must(s, 'document.activeElement.matches(".place-tab[aria-selected=true]")', 'What was taken back should leave the keyboard in the form');
     await s.key('Right');
     await rows(s);
     await s.wait(200);

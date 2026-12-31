@@ -172,7 +172,7 @@ for (const name of Object.keys(all)) {
     const ended = (id) => outs(lines).find((e) => e.type === 'output' && e.id === id && e.done);
     assert.deepStrictEqual(chat.messages.filter((m) => m.role === 'command').map((m) => [m.line, m.ok]), commands.map((c) => [c.line, ended(c.id).ok]));
     // Notes are for what stands nowhere else.
-    assert.ok(!chat.messages.some((m) => (m.notes || []).some((n) => /^(Steer|Polished) /.test(n))));
+    assert.ok(!chat.messages.some((m) => (m.notes || []).some((n) => /^(Steer|Polished) |^Sent polished/.test(n))));
   });
 }
 
