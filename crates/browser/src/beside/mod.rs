@@ -9,6 +9,9 @@
 //! (`Emulation.setFocusEmulationEnabled`), and a small extension picks the
 //! tab inside its window, without which Chrome draws no picture of it.
 
+pub(crate) mod clipboard;
+
+use super::cdp::CdpError;
 use super::session::BrowserInstance;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,33 @@ const MANIFEST: &str = include_str!("manifest.json");
 const WORKER: &str = include_str!("worker.js");
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
+
+/// What pages may do in a place of the browser. With a window the clipboard
+/// and the messages on the screen are the person's: there pages get neither.
+pub(crate) async fn permit(inst: &BrowserInstance, place: Option<&str>) -> Result<(), CdpError> {
+    let within = |mut params: Value| {
+        if let Some(place) = place {
+            params["browserContextId"] = json!(place);
+        }
+        params
+    };
+    if inst.headless() {
+        let all = json!({"permissions": ["clipboardReadWrite", "notifications"]});
+        return inst.cdp().send("Browser.grantPermissions", within(all), None).await.map(drop);
+    }
+    for what in [
+        json!({"name": "notifications"}),
+        json!({"name": "clipboard-read"}),
+        json!({"name": "clipboard-write"}),
+        json!({"name": "clipboard-write", "allowWithoutSanitization": true}),
+    ] {
+        let deny = within(json!({"permission": what, "setting": "denied"}));
+        if let Err(e) = inst.cdp().send("Browser.setPermission", deny, None).await {
+            log::warn!("browser: a permission could not be set: {e}");
+        }
+    }
+    Ok(())
+}
 
 /// Whether the person is in a tab, and whether they were since it was last
 /// looked at.

@@ -20,7 +20,7 @@ class X11:
         x = self.x = ctypes.CDLL("libX11.so.6")
         t = self.t = ctypes.CDLL("libXtst.so.6")
         x.XOpenDisplay.restype = c_void_p
-        for f in ("XDefaultRootWindow", "XCreateSimpleWindow", "XStringToKeysym"):
+        for f in ("XDefaultRootWindow", "XCreateSimpleWindow", "XStringToKeysym", "XInternAtom", "XGetSelectionOwner"):
             getattr(x, f).restype = c_ulong
         x.XDefaultRootWindow.argtypes = [c_void_p]
         x.XCreateSimpleWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong]
@@ -43,6 +43,11 @@ class X11:
         self.w = x.XCreateSimpleWindow(self.d, self.root, 0, 0, W, H, 0, 0, 0xFFFFFF)
         x.XStoreName(self.d, self.w, b"the person's window")
         # Keys, visibility, structure, focus.
+        # Something of theirs is in the clipboard.
+        x.XInternAtom.argtypes = [c_void_p, ctypes.c_char_p, c_int]
+        x.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
+        x.XSetSelectionOwner.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
+        self.clip = x.XInternAtom(self.d, b"CLIPBOARD", 0)
         x.XSelectInput(self.d, self.w, 1 | 1 << 16 | 1 << 17 | 1 << 21)
         x.XMapRaised(self.d, self.w)
         x.XSync(self.d, 0)
@@ -51,6 +56,7 @@ class X11:
 
     def front(self):
         self.x.XRaiseWindow(self.d, self.w)
+        self.x.XSetSelectionOwner(self.d, self.clip, self.w, 0)
         self.x.XSetInputFocus(self.d, self.w, 1, 0)
         self.t.XTestFakeMotionEvent(self.d, -1, 600, 400, 0)
         self.x.XSync(self.d, 0)
@@ -86,6 +92,8 @@ class X11:
         self.x.XGetInputFocus(self.d, ctypes.byref(f), ctypes.byref(r))
         if f.value != self.w:
             note("the focus is elsewhere")
+        if self.x.XGetSelectionOwner(self.d, self.clip) != self.w:
+            note("the clipboard changed")
         a = [ctypes.c_ulong(), ctypes.c_ulong()] + [ctypes.c_int() for _ in range(4)] + [ctypes.c_uint()]
         self.x.XQueryPointer(self.d, self.root, *[ctypes.byref(v) for v in a])
         if (a[2].value, a[3].value) != (600, 400):
@@ -120,6 +128,7 @@ class Windows:
             self.tk.update()
             time.sleep(0.02)
         self.text.delete("1.0", "end")
+        self.clip = self.u.GetClipboardSequenceNumber()
 
     def key(self, c):
         k = ord(c.upper())
@@ -130,6 +139,8 @@ class Windows:
         global got
         self.tk.update()
         got = self.text.get("1.0", "end").strip()
+        if self.u.GetClipboardSequenceNumber() != self.clip:
+            note("the clipboard changed")
         if self.u.GetForegroundWindow() != self.top:
             note("it lost the focus")
 

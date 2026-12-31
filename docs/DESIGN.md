@@ -4068,6 +4068,10 @@ picks the tab in its window, because `Page.bringToFront` and
 that brings it to the front. A tab the person is in is left alone, and looked at
 again before it is taken up. What a page opens itself (`window.open`) Chrome
 still puts in front.
+Copy, cut and paste by key use a clipboard of the browser's own there
+(`beside/clipboard.rs`), and pages may neither read nor write the system's nor
+show notifications; without a window Chrome has its own clipboard. A "Copy"
+button that uses the old `execCommand` still reaches the system's.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.

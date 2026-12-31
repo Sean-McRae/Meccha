@@ -650,6 +650,9 @@ impl BrowserInstance {
         ));
 
         let cursor = Cursor::start(config.cursor, headless, &cdp, &registry, bus.subscribe());
+        if !headless {
+            cdp.own_clipboard();
+        }
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
             pid,
@@ -704,12 +707,7 @@ impl BrowserInstance {
             )
             .await?;
             // browser-use's PermissionsWatchdog default grant, all origins.
-            cdp.send(
-                "Browser.grantPermissions",
-                json!({"permissions": ["clipboardReadWrite", "notifications"]}),
-                None,
-            )
-            .await?;
+            super::beside::permit(&instance, None).await?;
             cdp.send(
                 "Browser.setDownloadBehavior",
                 json!({"behavior": "allow",
@@ -974,7 +972,7 @@ impl BrowserInstance {
         let place = made.get("browserContextId").and_then(Value::as_str).ok_or_else(|| BrowserError::Launch("createBrowserContext returned no id".into()))?.to_string();
         self.places.lock().unwrap().0.insert(place.clone());
         // What the launch sets for the browser's own.
-        self.cdp.send("Browser.grantPermissions", json!({"permissions": ["clipboardReadWrite", "notifications"], "browserContextId": place}), None).await?;
+        super::beside::permit(self, Some(&place)).await?;
         self.cdp
             .send(
                 "Browser.setDownloadBehavior",

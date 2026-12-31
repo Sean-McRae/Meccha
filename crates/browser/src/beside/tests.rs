@@ -127,6 +127,13 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     desk.does("key_press", json!({"key": "a", "modifiers": ["ctrl"]})).await;
     desk.does("key_press", json!({"key": "x"})).await;
     assert_eq!(desk.ask("$('field').value").await, "x");
+    // Copied, cut and pasted beside the person's own clipboard.
+    let field = "$('field').value";
+    for (key, now) in [("a", "x"), ("c", "x"), ("v", "x"), ("v", "xx"), ("a", "xx"), ("x", ""), ("v", "xx")] {
+        desk.does("key_press", json!({"key": key, "modifiers": ["ctrl"]})).await;
+        assert_eq!(desk.ask(field).await, now, "after ctrl+{key}");
+    }
+    assert_eq!(desk.ask("navigator.clipboard.writeText('page').then(() => 'done', () => 'denied')").await, "denied");
     desk.does("mouse_drag", json!({"x1": 60, "y1": 220, "x2": 400, "y2": 220})).await;
     assert_eq!(desk.ask("$('box').offsetLeft").await, 380);
     wrong.push(("mouse and keys", person.met_with("mouse and keys")));
