@@ -94,13 +94,29 @@ ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
   <img src="assets/desktop-light.png" alt="Meccha Desktop: a chat with its work, and the activity panel beside it" />
 </picture>
 
-The same Meccha in a window of its own, on Windows, macOS and Linux. Download `Meccha-<version>-win-x64.exe` (or `.zip`), `Meccha-<version>-mac-x64.dmg` (or `.zip`) or `Meccha-<version>-linux-x86_64.AppImage` (or `linux-x64.tar.gz`) from the latest release. It uses the same configuration, permissions, skills and saved chats as the terminal.
+The same Meccha in a window of its own, on Windows, macOS and Linux. It uses the same configuration, permissions, skills and saved chats as the terminal.
 
 - **Chat**: replies written live, work as one quiet line that opens into commands, diffs and searches, several chats at once, files and pictures by `@`, paste or drop, skills by `/`, voice.
-- **Terminal**: the full interactive interface, one per folder.
+- **Commands**: everything the terminal interface can do, in the chat: `/` lists it, `!` runs a line in the shell, `#` notes a lesson.
 - **Activity**: the plan, changed files, commands, helpers and sources of the chat on screen.
 - **Permissions**: from Ask first to Full access. What was refused is shown whole and can be allowed for one reply.
 - **Search** over all chats, **settings** with a guided first start and a tested model connection, light and dark, and updates from inside the app.
+
+To install it, download the file for your computer from the [latest release](https://github.com/Sean-McRae/Meccha/releases/latest):
+
+- **Windows**: `Meccha-<version>-win-x64.exe`. Open it; it installs and starts by itself. Windows may say that it does not know the publisher, because the installer is not signed: **More info**, then **Run anyway**.
+- **macOS**: `Meccha-<version>-mac-x64.dmg`. Open it and drag Meccha into Applications. The first start is refused for the same reason: allow it in System Settings under **Privacy & Security**.
+- **Linux**: `Meccha-<version>-linux-x86_64.AppImage`. Make it executable, then open it.
+
+Do this only with a file from the page above. There is a `.zip` or `.tar.gz` of each as well.
+
+The first start asks three things:
+
+1. **Which model thinks for Meccha.** On this computer: a free program such as Ollama or LM Studio with a model downloaded in it. Online: a service such as Anthropic, OpenAI or OpenRouter, with a key from its website. Meccha tries the connection before it saves it.
+2. **Which folder to work in.** A project, a report, a pile of files to sort.
+3. **How much it may do on its own.** With the recommended choice it changes files in that folder and asks before a command that changes something.
+
+Then write what you want in your own words. When Meccha needs a yes, it shows the whole command or change above the message box and waits for you.
 
 To build it from source, see [`desktop/README.md`](desktop/README.md): put a built `meccha` in `desktop/vendor/`, then `npm ci && npm start` (or `npm run dist`). Set `MECCHA_BIN` to use another binary. CI builds installers for all three platforms in `.github/workflows/desktop.yml` on every `v*` tag.
 
