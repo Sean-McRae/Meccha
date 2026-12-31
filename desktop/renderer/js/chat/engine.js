@@ -30,10 +30,11 @@ const lifeOf = (chatId) => {
 
 const openCommands = (chat) => (chat ? chat.messages.filter((m) => m.role === 'command' && !m.done) : []);
 
-/** `what`: entries, notes, brains, skills, short, chat. Of a single brain the session itself says that it is gone. */
+/** `what`: entries, notes, brains, skills, short, chat, brain:ID. */
 export function memoryCleared(what = []) {
   for (const chat of Object.values(state.chats)) {
-    if (!what.includes('brains') || !chat.live || !chat.live.brain) continue;
+    const brain = chat.live && chat.live.brain;
+    if (!brain || !['brains', `brain:${brain.id}`].some((one) => what.includes(one))) continue;
     chat.live.brain = null;
     emit('live', chat.id);
   }
