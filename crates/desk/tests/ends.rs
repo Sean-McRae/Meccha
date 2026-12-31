@@ -97,7 +97,7 @@ fn nothing_stays_behind_when_it_is_killed() {
         let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", at).stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         assert!(lines.any(|l| l.contains("AT WORK")), "it did not begin");
-        let heard = std::thread::spawn(move || lines.count());
+        let heard = std::thread::spawn(move || lines.collect::<Vec<_>>());
         std::thread::sleep(Duration::from_millis(if at == "holding" { 2_500 } else { 300 + round * 137 }));
         let before = left();
         assert!(!cfg!(target_os = "linux") || !before.is_empty(), "it was not at work");
@@ -112,7 +112,10 @@ fn nothing_stays_behind_when_it_is_killed() {
         println!("KILLED while {at}: {before:?}, then {:?} after {} ms", left(), began.elapsed().as_millis());
         assert!(left().is_empty(), "{at}: {:?}", left());
         // And nobody holds on to what was open in it.
-        heard.join().unwrap();
+        let heard = heard.join().unwrap();
+        if at == "holding" && !before.iter().any(|l| l.contains("=down")) {
+            println!("It held nothing, and said:\n{}", heard.join("\n"));
+        }
         // The next one works as ever, and with the same pointer.
         #[cfg(target_os = "linux")]
         {

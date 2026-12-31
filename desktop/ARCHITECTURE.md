@@ -32,7 +32,7 @@ main/playtest*.js     the real app led by a script (talk, walk, measure) with a 
 | File | What it holds |
 | --- | --- |
 | `chat.js` | the live sessions, one per chat; `cli.js` finds and starts the program |
-| | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same |
+| | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same. The first content of an empty message box, whoever put it there, is told once (`typing` in docs/LIVE.md), nothing of the words with it |
 | `trust.js` | which folders the person trusted. Read from the program's own `trust.json` and never written; whoever would start something of a folder asks here first |
 | `git.js` | `git` and `findRepo`. Git runs only in a trusted folder, because a repository can name programs git then starts; elsewhere the branch is read from the files |
 | `gitignore.js` | what `.gitignore` files say, for folders where git is not started. No regular expressions: the patterns come from strangers |

@@ -6,11 +6,65 @@
 // and closing in the middle.
 
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 const chat = require('./chat.js');
 
-async function walk({ js, call, get, until, shot, check, wait, project, model }) {
+/** Every way to begin a message is told to the program once, and none of the words. */
+async function begins({ js, call, check, wait }) {
+  const told = [];
+  const { write } = net.Socket.prototype;
+  net.Socket.prototype.write = function (chunk, ...rest) {
+    if (typeof chunk === 'string' && chunk.includes('"typing"')) told.push(chunk);
+    return write.call(this, chunk, ...rest);
+  };
+  const since = async (act) => {
+    const from = told.length;
+    await act();
+    await wait(1500);
+    return told.length - from;
+  };
+  const letters = (text) => js(`(() => { document.getElementById('input').focus(); return document.execCommand('insertText', false, ${JSON.stringify(text)}); })()`);
+  const empty = () => js(`(() => { const i = document.getElementById('input'); i.focus(); i.select(); document.execCommand('delete'); for (const b of [...document.querySelectorAll('.composer-box .file-remove')]) b.click(); return 1; })()`);
+  const transfer = (type, add) => js(`(() => { const data = new DataTransfer(); ${add}; const on = document.getElementById('input'); on.focus(); on.dispatchEvent(new ${type === 'paste' ? "ClipboardEvent('paste', { clipboardData" : "DragEvent('drop', { dataTransfer"}: data, bubbles: true, cancelable: true })); return 1; })()`);
+  const seen = {};
+  try {
+    await call('runAction', 'chat.new');
+    await empty();
+    seen.letters = await since(async () => { for (const c of 'abc') await letters(c); });
+    seen.again = await since(async () => { await empty(); await letters('d'); });
+    await empty();
+    const file = `data.items.add(new File(['x'.repeat(40)], 'a.png', { type: 'image/png' }))`;
+    seen.paste = await since(() => transfer('paste', file));
+    await empty();
+    seen.drop = await since(() => transfer('drop', file));
+    await empty();
+    seen.suggestion = await since(() => js(`document.querySelector('.home-starts .btn').click()`));
+    await empty();
+    // Drafts that wait in chats nobody has opened yet.
+    const ids = [];
+    for (let i = 0; i < 10; i += 1) {
+      await call('createChat');
+      ids.push(await js(`(() => { const c = window.__meccha.currentChat(); c.draft = 'Draft ${i}'; return c.id; })()`));
+    }
+    await call('runAction', 'chat.new');
+    const before = chat.running();
+    seen.draft = await since(() => call('openChat', ids[0]));
+    seen.tenDrafts = await since(() => js(`for (const id of ${JSON.stringify(ids)}) window.__meccha.openChat(id)`));
+    check('ten drafts looked through need one more program at most', chat.running() <= before + 1, [before, chat.running()]);
+    for (const id of ids) await call('removeChat', id);
+    await call('runAction', 'chat.new');
+  } finally {
+    net.Socket.prototype.write = write;
+  }
+  const { tenDrafts, ...ways } = seen;
+  check('however a message begins, it is told once', Object.values(ways).every((n) => n === 1) && tenDrafts >= 1 && tenDrafts <= 10, seen);
+  check('and nothing of it', told.every((line) => line === '{"type":"typing"}\n'), told);
+}
+
+async function walk(t) {
+  const { js, call, get, until, shot, check, wait, project, model } = t;
   const dir = project();
   const chatId = () => get('chat.id');
   const answer = async (given, n = 0) => call('engine.answer', await chatId(), await get(`chat.asks[${n}].id`), given);
@@ -21,6 +75,7 @@ async function walk({ js, call, get, until, shot, check, wait, project, model })
   const users = () => get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`);
   await call('openWorkspace', dir);
   await call('setPermissionMode', 'bypassPermissions');
+  await begins(t);
 
   // Back to before a message.
   await call('createChat');

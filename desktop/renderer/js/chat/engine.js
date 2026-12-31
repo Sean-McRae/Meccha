@@ -61,6 +61,7 @@ const call = async (name, payload) => {
 };
 
 let started = ''; // what was started ahead last
+let startedAt = 0;
 
 /** The session of the chat on the screen, or of the new one that would be made. */
 export function sessionHere() {
@@ -69,14 +70,22 @@ export function sessionHere() {
   return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
 }
 
-/** The person writes: the program starts meanwhile, so that Enter finds it there. */
-export function startAhead() {
+/**
+ * The person writes: the program starts meanwhile, so that Enter finds it there.
+ * first: the empty box got its first content, which a running session is told too.
+ */
+export function startAhead(first = false) {
   const chat = currentChat();
-  if (chat ? !['none', 'closed'].includes(chat.live.status) : !state.activeWorkspace) return;
+  const runs = chat && !['none', 'closed'].includes(chat.live.status);
+  if (runs ? !first : !chat && !state.activeWorkspace) return;
   const start = sessionHere();
-  if (started === JSON.stringify(start)) return;
-  started = JSON.stringify(start);
-  call('liveAhead', start);
+  if (!runs) {
+    // One that waited too long is closed: now and then it is asked for again.
+    if (!first && started === JSON.stringify(start) && Date.now() - startedAt < 60000) return;
+    started = JSON.stringify(start);
+    startedAt = Date.now();
+  }
+  call('liveAhead', { ...start, first });
 }
 
 /** Something is sent to a chat's session: from now on it has these settings. */

@@ -162,7 +162,11 @@ fn whole(p: &Picture) -> Rect {
 
 /// `[x, y, w, h]`.
 pub fn place(v: &Value) -> Option<Rect> {
-    let n: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let one = |v: &Value| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok());
+    let n: Vec<f64> = match v {
+        Value::Object(o) => [["x", "x"], ["y", "y"], ["w", "width"], ["h", "height"]].iter().filter_map(|k| one(o.get(k[0]).or_else(|| o.get(k[1]))?)).collect(),
+        _ => v.as_array()?.iter().filter_map(one).collect(),
+    };
     (n.len() == 4 && n[2] >= 1.0 && n[3] >= 1.0).then(|| Rect::new(n[0].round() as i32, n[1].round() as i32, n[2].round() as i32, n[3].round() as i32))
 }
 

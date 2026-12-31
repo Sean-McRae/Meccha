@@ -4843,7 +4843,10 @@ command to run; never ask for secrets in chat.
 - Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
   short lines with an `[index]`; `click`, `double`, `right`, `hover`,
   `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
-  `clipboard` act by index, by words or by a point of the latest picture;
+  `clipboard` act by index, by words or by a point of a picture: the
+  last one the model had seen when it wrote the reply, however many calls
+  the reply holds and whatever pictures they bring, or the one a step names
+  (`"picture": 5`). The agent tells it at each request (`has_read`);
   `wait` and `batch` join them. `screenshot` shows the screen, a window or
   a region in full detail. Pictures are at most 1568 px long; points are
   scaled back and follow a window that has moved.

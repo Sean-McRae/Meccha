@@ -15,7 +15,7 @@ use crate::picture::{differing, Picture};
 use crate::view::{cap, squash, Line, Picked, View, Want};
 use crate::{guard, keys, lines, Act, Button, Can, Desk, Focus, Node, Person, Pointer, Rect, Result, Sent, Step, Tree, Window, WindowDo, STOP};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -186,6 +186,17 @@ impl Frame {
     }
 }
 
+/// What each session's model had read when it wrote its latest reply.
+static READ: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The model of this session reads all that was given to it so far, and what
+/// it writes next is said of that. `at` is another word for another reading;
+/// asked the same again, it has read nothing new. Where this is never told,
+/// every call is taken for a reply of its own.
+pub fn has_read(session: &str, at: &str) {
+    READ.lock().unwrap_or_else(|p| p.into_inner()).insert(session.into(), at.into());
+}
+
 /// What a session knows of the desktop.
 #[derive(Default)]
 struct Session {
@@ -197,7 +208,12 @@ struct Session {
     numbers: HashMap<String, u32>,
     seen: HashMap<u32, (u64, Line)>,
     view: Option<View>,
-    frame: Option<Frame>,
+    /// How the pictures given out lie on the desktop, by number.
+    frames: VecDeque<(u32, Frame)>,
+    /// The one places are said in: the last that the model had seen when it
+    /// wrote what is done now, and at which reading that was.
+    base: Option<(u32, Frame)>,
+    read: Option<String>,
     /// The pictures given out last, by number, so that only what is new since
     /// one of them need be told.
     shots: VecDeque<Shot>,
@@ -435,7 +451,15 @@ fn steps_of(input: &Value) -> Vec<Value> {
         Ok(step) => step,
         Err(_) => Some(json!({"action": "line", "line": l})),
     };
-    as_written(input).iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect()
+    let picture = input.get("picture").filter(|p| !p.is_null());
+    let mut all: Vec<Value> = as_written(input).iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect();
+    // What the whole list says it speaks of holds for each of its steps.
+    for step in all.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(p) = picture.filter(|_| !step.contains_key("picture")) {
+            step.insert("picture".into(), p.clone());
+        }
+    }
+    all
 }
 
 /// The steps of a batch as they stand there, lines as lines.
@@ -939,7 +963,9 @@ impl Hands {
         run.shared = begun;
         if !begun {
             if done.is_ok() {
-                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s{why}", began.elapsed().as_secs_f64()));
+                // Only a while that the person noticed is worth a number.
+                let long = Some(began.elapsed().as_secs_f64()).filter(|s| *s >= 1.0).map(|s| format!(", for {s:.1} s")).unwrap_or_default();
+                run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
                 if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
@@ -1192,9 +1218,9 @@ impl Hands {
         }
         let (x, y) = num(step, "x").zip(num(step, "y")).ok_or("\"if same\" is about a place in the latest picture: x and y")?;
         let session = run.ask.session.clone();
-        let s = self.session(&session);
-        let shot = s.shots.back().filter(|o| s.frame.as_ref().is_some_and(|f| (f.area, f.w, f.h) == (o.frame.area, o.frame.w, o.frame.h)));
-        let (number, was, area, of) = shot.map(|o| (o.number, o.picture.clone(), o.frame.area, o.frame.window)).ok_or("there is no picture yet to compare with: take one first")?;
+        let meant = self.base(&session, step)?.map(|b| b.0);
+        let shot = self.session(&session).shots.iter().find(|o| Some(o.number) == meant);
+        let (number, was, area, of) = shot.map(|o| (o.number, o.picture.clone(), o.frame.area, o.frame.window)).ok_or("there is no picture to compare with that you have just seen: take one first")?;
         let now = match of {
             Some((id, _)) if id == w.id => {
                 let all = self.desk.windows()?;
@@ -1528,22 +1554,63 @@ impl Hands {
         Ok(true)
     }
 
-    fn on_screen(&mut self, session: &str, x: f64, y: f64) -> Result<(i32, i32)> {
-        let Some(frame) = self.session(session).frame.clone() else {
-            return Err("take a screenshot first: x and y are pixels of the latest picture. Or name the control: {\"target\":\"Save\"}".into());
+    /// The model may have read more since the last call.
+    fn catch_up(&mut self, session: &str) {
+        let at = READ.lock().unwrap_or_else(|p| p.into_inner()).get(session).cloned();
+        let s = self.session(session);
+        if at.is_none() || at != s.read {
+            (s.read, s.base) = (at, s.frames.back().cloned());
+        }
+    }
+
+    /// The picture whose pixels a step speaks in: the one it names, else the
+    /// last that the model had seen when it wrote the step. What came since,
+    /// from calls of the same reply, it cannot have meant.
+    fn base(&mut self, session: &str, step: &Value) -> Result<Option<(u32, Frame)>> {
+        let s = self.session(session);
+        let Some(n) = get(step, &["picture"]).and_then(number) else { return Ok(s.base.clone()) };
+        let known = s.frames.iter().find(|f| f.0 as f64 == n).cloned();
+        known.map(Some).ok_or_else(|| match (s.frames.front(), s.frames.back()) {
+            (Some(a), Some(b)) => format!("there is no picture {n}, only {} to {}: nothing was done there", a.0, b.0),
+            _ => format!("there is no picture {n} yet: take a screenshot first"),
+        })
+    }
+
+    /// Where a place of a picture is on the desktop now.
+    fn on_screen(&mut self, session: &str, step: &Value, x: f64, y: f64) -> Result<(i32, i32)> {
+        let Some((n, frame)) = self.base(session, step)? else {
+            return Err("take a screenshot first and look at it: x and y are pixels of the last picture you have seen. Or name the control: {\"target\":\"Save\"}".into());
         };
         if !frame.holds(x, y) {
-            let shots = &self.session(session).shots;
             let size = |f: &Frame| format!("{}x{}", f.w, f.h);
-            let which = shots.back().map(|s| format!("picture {}, ", s.number)).unwrap_or_default();
-            let fits = shots.iter().rev().find(|s| s.frame.holds(x, y)).map(|s| format!(" The numbers would fit picture {} ({}).", s.number, size(&s.frame))).unwrap_or_default();
-            return Err(format!("{x}, {y} lies outside the latest picture ({which}{}), so nothing was done there.{fits} x and y are pixels of the latest one: take a new screenshot of the window, or name the control", size(&frame)));
+            let fits = self.session(session).frames.iter().rev().find(|f| f.1.holds(x, y)).map(|(n, f)| format!(" The numbers would fit picture {n} ({}): \"picture\":{n} says that they are meant there.", size(f))).unwrap_or_default();
+            return Err(format!("{x}, {y} lies outside picture {n} ({}), so nothing was done there.{fits} x and y are pixels of the last picture you had seen when you wrote this: take a new screenshot of the window, or name the control", size(&frame)));
         }
-        let now = match frame.window {
+        let now = self.now_at(&frame)?;
+        Ok(frame.point(x, y, now))
+    }
+
+    /// Where the window of a picture is now.
+    fn now_at(&mut self, frame: &Frame) -> Result<Option<Rect>> {
+        Ok(match frame.window {
             Some((id, _)) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.rect),
             None => None,
+        })
+    }
+
+    /// The part of the desktop a step means with `region`, in the pixels of
+    /// the picture it speaks in; before the first one, in those of the window
+    /// or the desktop itself.
+    fn part(&mut self, session: &str, step: &Value, window: Option<&Window>) -> Result<Option<Rect>> {
+        let Some(Rect { x, y, w, h }) = get(step, &["region", "clip"]).and_then(crate::order::place) else { return Ok(None) };
+        let Some((_, frame)) = self.base(session, step)? else {
+            let o = window.map(|w| w.rect).unwrap_or_default();
+            return Ok(Some(Rect::new(o.x + x, o.y + y, w, h)));
         };
-        Ok(frame.point(x, y, now))
+        let a = self.on_screen(session, step, x as f64, y as f64)?;
+        let now = self.now_at(&frame)?;
+        let b = frame.point((x + w).min(frame.w as i32) as f64, (y + h).min(frame.h as i32) as f64, now);
+        Ok(Some(Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)))
     }
 
     /// The topmost window at a place.
@@ -1586,9 +1653,9 @@ impl Hands {
             _ => num(step, slot.1).zip(num(step, slot.2)),
         };
         let Some((x, y)) = xy else { return Ok(None) };
-        let (px, py) = self.on_screen(session, x, y)?;
+        let (px, py) = self.on_screen(session, step, x, y)?;
         // Where no window is, there is the desktop itself.
-        let of = self.session(session).frame.as_ref().and_then(|f| f.window).map(|w| w.0);
+        let of = self.base(session, step)?.and_then(|f| f.1.window).map(|w| w.0);
         let window = match of {
             // A point of a window's picture is in that window, whatever lies
             // over it, or in a menu it has open.
@@ -2414,11 +2481,10 @@ impl Hands {
         if !run.shared && self.desk.grabs(&line.node)? {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
         }
-        if run.shared {
-            // Without the keyboard in it an opened list takes no choice.
-            self.desk.act(&line.node, &Act::Focus)?;
-        }
-        if !self.desk.act(&line.node, &Act::Open(true))? {
+        // Without the keyboard in it an opened list takes no choice. One that
+        // does not take it when asked gets it with a click.
+        let has_keys = !run.shared || self.desk.act(&line.node, &Act::Focus)?;
+        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
             let (x, y) = self.reach(run, place)?;
             self.click_at(run, x, y, Button::Left, 1, &[])?;
         }
@@ -2477,7 +2543,10 @@ impl Hands {
                             return Ok(());
                         }
                         run.field = Some(line.node.clone());
-                        self.desk.act(&line.node, &Act::Open(true))?;
+                        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
+                            let (x, y) = self.reach(run, place)?;
+                            self.click_at(run, x, y, Button::Left, 1, &[])?;
+                        }
                         self.pause(run, 80)?;
                         self.send(run, &[Step::Text { text: hit.name.clone() }])?;
                         self.press(run, &["enter".into()], 5)?;
@@ -2945,7 +3014,10 @@ impl Hands {
         if s.shots.len() > 6 {
             s.shots.pop_front();
         }
-        s.frame = Some(frame);
+        s.frames.push_back((s.count, frame));
+        if s.frames.len() > 200 {
+            s.frames.pop_front();
+        }
         small
     }
 
@@ -2957,7 +3029,7 @@ impl Hands {
         let s = self.session(session);
         let old = match v.as_bool() {
             Some(false) => return None,
-            Some(true) => s.shots.back()?,
+            Some(true) => s.shots.iter().find(|o| s.base.as_ref().is_some_and(|b| b.0 == o.number)).or(s.shots.back())?,
             None => s.shots.iter().find(|o| number(v) == Some(o.number as f64))?,
         };
         if (old.frame.area.w, old.frame.area.h) != (area.w, area.h) || old.frame.window.map(|w| w.0) != window.map(|w| w.id) {
@@ -2997,11 +3069,7 @@ impl Hands {
             Some(w) => Some(self.named(&session, w)?),
             None => None,
         };
-        let region = get(step, &["region", "clip"]).and_then(|r| match r {
-            Value::Array(a) if a.len() == 4 => Some([number(&a[0])?, number(&a[1])?, number(&a[2])?, number(&a[3])?]),
-            Value::Object(_) => Some([num(r, "x")?, num(r, "y")?, num(r, "w").or_else(|| num(r, "width"))?, num(r, "h").or_else(|| num(r, "height"))?]),
-            _ => None,
-        });
+        let region = if target_of(step).is_none() { self.part(&session, step, window.as_ref())? } else { None };
         let (mut area, mut what) = (whole, String::from("the whole desktop"));
         let mut portrait = None;
         if let Some(v) = target_of(step) {
@@ -3010,18 +3078,7 @@ impl Hands {
             area = Rect::new(r.x - 12, r.y - 12, r.w + 24, r.h + 24).meet(&whole);
             what = self.brief(&line);
             window = Some(w);
-        } else if let Some([x, y, w, h]) = region {
-            // In the latest picture's pixels, or the desktop's before one.
-            let r = match self.session(&session).frame.clone().filter(|_| window.is_none()) {
-                Some(f) => {
-                    let (a, b) = (f.point(x, y, None), f.point(x + w, y + h, None));
-                    Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)
-                }
-                None => {
-                    let o = window.as_ref().map(|w| w.rect).unwrap_or_default();
-                    Rect::new(o.x + x as i32, o.y + y as i32, w as i32, h as i32)
-                }
-            };
+        } else if let Some(r) = region {
             area = r.meet(&whole);
             what = "that part".into();
         } else if let Some(w) = &window {
@@ -3052,7 +3109,10 @@ impl Hands {
                 let (p, r) = self.window_picture(w, &all)?;
                 let (kx, ky) = (p.w as f64 / r.w.max(1) as f64, p.h as f64 / r.h.max(1) as f64);
                 let part = area.meet(&r);
-                area = if part.empty() { area } else { part };
+                if part.empty() {
+                    return Err(format!("that part is not in {}: region is in pixels of the last picture you had seen when you wrote this", self.label(&session, w)));
+                }
+                area = part;
                 p.cut(Rect::new(((area.x - r.x) as f64 * kx) as i32, ((area.y - r.y) as f64 * ky) as i32, (area.w as f64 * kx) as i32, (area.h as f64 * ky) as i32))
             }
             _ => self.desk.capture(area)?,
@@ -3311,7 +3371,7 @@ impl Hands {
         }
         if target_of(step).is_none() {
             if let Some((x, y)) = num(step, "x").zip(num(step, "y")).filter(|_| action(step) != "window") {
-                let (x, y) = self.on_screen(session, x, y).ok()?;
+                let (x, y) = self.on_screen(session, step, x, y).ok()?;
                 return Some(self.window_at(session, x, y).ok()?.map_or_else(|| DESKTOP.into(), |w| called(&w)));
             }
         }
@@ -3337,6 +3397,7 @@ impl Hands {
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
+        self.catch_up(&ask.session);
         let act = action(&ask.input);
         if self.playing_on() && !(matches!(act.as_str(), "play" | "state" | "find" | "screenshot" | "cursor") || act == "clipboard" && only_looks(&ask.input)) {
             let own = self.playing.as_ref().is_some_and(|p| p.session == ask.session);
@@ -3365,7 +3426,7 @@ impl Hands {
         let had = steps.len();
         while steps.len() == had {
             match run.come.pop_front().map_or_else(|| more.recv_timeout(Duration::from_millis(15)), Ok) {
-                Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step]}))),
+                Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step], "picture": input.get("picture")}))),
                 Ok(Next::Not(why)) => return Err(why),
                 Ok(Next::Whole(whole)) => {
                     let elsewhere = ["backend", "display"].iter().find(|k| whole.get(**k) != input.get(**k));
@@ -3400,7 +3461,7 @@ impl Hands {
                     Ok(p) => p,
                     Err(e) => return bad(e),
                 };
-                let (x, y) = self.session(&session).frame.as_ref().map_or((p.x, p.y), |f| f.back(p.x, p.y));
+                let (x, y) = self.session(&session).frames.back().map_or((p.x, p.y), |f| f.1.back(p.x, p.y));
                 return Reply { quotes: false, ..fine(format!("Cursor at {x}, {y} (in the latest picture; on the desktop {}, {}).", p.x, p.y)) };
             }
             "play" => {
@@ -3588,8 +3649,8 @@ impl Hands {
                 Err(e) => text.push_str(&format!("{e}\n")),
             }
         }
-        if let (Some(p), Some(f)) = (shown.pointer, self.session(&session).frame.as_ref().filter(|_| picture.is_some())) {
-            shown.pointer = Some(f.back(p.0, p.1));
+        if let (Some(p), Some(f)) = (shown.pointer, self.session(&session).frames.back().filter(|_| picture.is_some())) {
+            shown.pointer = Some(f.1.back(p.0, p.1));
         }
         shown.picture = picture;
         crate::mark("picture");
@@ -3979,7 +4040,7 @@ mod tests {
         call(&mut h, json!({"action": "screenshot", "region": [0, 90, 200, 40]}));
         let done = d.0.borrow().steps.len();
         let r = call(&mut h, json!({"action": "click", "x": 60, "y": 5_000}));
-        assert!(r.error && r.text.contains("outside the latest picture (picture 2") && d.0.borrow().steps.len() == done, "{}", r.text);
+        assert!(r.error && r.text.contains("lies outside picture 2 (") && d.0.borrow().steps.len() == done, "{}", r.text);
         call(&mut h, json!({"action": "state"}));
         call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
         let r = call(&mut h, json!({"action": "click", "x": 60, "y": 110}));
@@ -4197,6 +4258,52 @@ mod tests {
             }
         }
         fn shown(&mut self, _: &Shown) {}
+    }
+
+    #[test]
+    fn places_in_one_reply_are_of_the_picture_seen_before_it() {
+        let (mut h, d) = desk();
+        let said = |session: &str, input: Value| Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: None };
+        let mut all = Only(&["Writer", "Paint"]);
+        has_read("reply", "1");
+        // Nothing seen yet: a place in the same reply can be of no picture.
+        assert!(!h.run(&said("reply", json!({"action": "screenshot"})), &mut all).error);
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 20, "y": 30})), &mut all).text.contains("ake a screenshot first"));
+        has_read("reply", "2");
+        // The whole desktop is shown smaller than it is, and three parts of it
+        // are asked for in one reply.
+        let shown = h.session("reply").frames.back().unwrap().1.clone();
+        let k = shown.area.w as f64 / shown.w as f64;
+        let near = |a: f64, b: i32| (a * k - b as f64).abs() <= k + 1.0;
+        for [x, y, w, t] in [[460, 225, 40, 40], [660, 172, 40, 40], [440, 330, 120, 35]] {
+            let r = h.run(&said("reply", json!({"action": "screenshot", "region": [x, y, w, t]})), &mut all);
+            let area = h.session("reply").frames.back().unwrap().1.area;
+            assert!(!r.error && near(x as f64, area.x) && near(y as f64, area.y) && near(w as f64, area.w) && near(t as f64, area.h), "{area:?} {}", r.text);
+        }
+        // Clicks and lists of steps as well, also after a picture of their own.
+        let (x, y) = (60.0 / k, 110.0 / k);
+        let went = |d: &Fake, to: i32| d.0.borrow().steps.iter().any(|s| matches!(s, Step::Move { x, y } if (x - 60).abs() <= 2 && (y - to).abs() <= 2));
+        let asked = h.presses("reply", &json!({"action": "click", "x": x, "y": y}));
+        assert!(matches!(asked.as_slice(), [p] if p.names == ["Save"]), "{asked:?}");
+        let r = h.run(&said("reply", json!({"action": "click", "x": x, "y": y})), &mut all);
+        assert!(r.text.contains("\"Save\"") && went(&d, 110), "{} {:?}", r.text, d.0.borrow().steps);
+        let r = h.run(&said("reply", json!({"action": "batch", "steps": [{"action": "screenshot", "region": [0, 0, 40, 40]}, {"action": "click", "x": x, "y": 50.0 / k}]})), &mut all);
+        assert!(!r.error && went(&d, 50), "{} {:?}", r.text, d.0.borrow().steps);
+        // A step can name its picture, and a list for all of its steps.
+        let window = h.session("reply").count + 1;
+        h.run(&said("reply", json!({"action": "screenshot", "window": "Letter"})), &mut all);
+        for named in [json!({"action": "click", "x": 60, "y": 110, "picture": window}), json!({"action": "batch", "picture": window, "steps": ["click 60,110"]})] {
+            let asked = h.presses("reply", &named);
+            assert!(matches!(asked.as_slice(), [p] if p.names == ["Save"]), "{named}: {asked:?}");
+        }
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 1, "y": 1, "picture": 99})), &mut all).text.contains("here is no picture 99"));
+        // Asked the same again it has seen nothing new; then it has.
+        has_read("reply", "2");
+        h.catch_up("reply");
+        assert_eq!(h.session("reply").base.as_ref().unwrap().0, 1);
+        has_read("reply", "3");
+        h.catch_up("reply");
+        assert!(h.session("reply").base.as_ref().unwrap().0 >= window);
     }
 
     #[test]

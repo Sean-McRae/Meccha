@@ -177,6 +177,25 @@ jobs:
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           cargo test --locked -p meccha-desk --test looks -- --nocapture --test-threads=1
+      - name: What crashed, and where
+        if: ${{ failure() }}
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          for path in sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*.ips")))[-8:]:
+              head, body = open(path).read().split("\n", 1)
+              try:
+                  r = json.loads(body)
+              except ValueError:
+                  continue
+              print("==", os.path.basename(path), r.get("exception"), r.get("termination"), r.get("asi"))
+              images = [i.get("name", "?") for i in r.get("usedImages", [])]
+              for t in r.get("threads", []):
+                  if t.get("triggered"):
+                      print("thread", t.get("name"), t.get("queue"))
+                      for f in t.get("frames", [])[:40]:
+                          print("  ", images[f["imageIndex"]] if f.get("imageIndex", -1) < len(images) else "?", f.get("symbol"), f.get("sourceFile", ""), f.get("sourceLine", ""))
+          EOF
       - name: Keep the pictures of the pointer
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2

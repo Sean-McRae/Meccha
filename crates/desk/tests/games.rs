@@ -76,6 +76,12 @@ fn the_agent_aims_call_by_call() {
     (looks.sort_unstable(), acts.sort_unstable());
     let mid = |v: &[u128]| v.get(v.len() / 2).copied().unwrap_or(0);
     println!("\n{} looks of {} ms, {} acts of {} ms, at worst {:?}", looks.len(), mid(&looks), acts.len(), mid(&acts), acts.last());
+    if g.result().is_none() {
+        // What it says when it looks after the click, and what else is there.
+        for input in [json!({"action": "state", "window": "Desk game"}), json!({"action": "screenshot", "window": "Desk game"}), json!({"action": "click", "x": 165, "y": 216}), json!({"action": "click", "x": 165, "y": 216, "by": "shared"})] {
+            println!("{input}: {}", call(input.clone()).text);
+        }
+    }
     let r = g.result().expect("30 targets within two minutes");
     println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
 }
