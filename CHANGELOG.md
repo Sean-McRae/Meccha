@@ -21,6 +21,7 @@ All notable changes to Meccha, newest first.
 
 ### Memory
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
+- **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.
 - **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.
 
 ### Computer
