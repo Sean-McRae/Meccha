@@ -1,4 +1,4 @@
-// Ctrl+K: one field that finds chats, terminal sessions, folders, actions and
+// Ctrl+K: one field that finds chats, saved sessions, folders, actions and
 // words said in any chat. And the sheet with all keyboard shortcuts.
 import { state, prefs, setPref, currentChat, baseName, shortPath } from './state.js';
 import { on } from './bus.js';
@@ -30,7 +30,7 @@ const sessionItems = () => {
 
 const actionItems = () =>
   allActions()
-    .filter((a) => !a.hidden && !(a.id === 'view.chat' && state.view === 'chat') && !(a.id === 'view.terminal' && state.view === 'terminal'))
+    .filter((a) => !a.hidden)
     .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group }));
 
 const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
@@ -86,7 +86,7 @@ const marked = (text, ranges) => pieces(text, ranges).map(([part, hit]) => (hit 
 function glyph(item) {
   if (item.kind === 'action') return icon(item.icon);
   if (item.kind === 'folder') return icon('folder');
-  if (item.kind === 'session') return icon('square-terminal');
+  if (item.kind === 'session') return icon('history');
   if (isRunning(item.id)) return icon('circle-dashed');
   return icon(item.chat.pinned ? 'pin' : 'message-square');
 }
@@ -325,8 +325,7 @@ function showShortcuts() {
 }
 
 export function installPalette() {
-  // On Windows and Linux Ctrl+K belongs to the terminal while one is typing in it.
-  action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, inTerminal: IS_MAC, run: () => openPalette('all') });
+  action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, run: () => openPalette('all') });
   action({ id: 'chat.search', title: 'Search chats', group: 'Chat', icon: 'search', run: () => openPalette('chats') });
   action({ id: 'shortcuts.show', title: 'Keyboard shortcuts', group: 'View', icon: 'keyboard', keys: 'mod+slash', run: showShortcuts });
 }

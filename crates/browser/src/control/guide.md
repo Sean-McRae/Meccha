@@ -22,7 +22,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   the ones mouse_click {x, y} takes.
 - Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
-  upload_file {path}, send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
+  upload_file {path} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
   next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
   scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
@@ -42,8 +42,10 @@ When something does not work the answer says why, and nothing was done unless it
   another way in.
 - a picture instead of text ("there is a canvas or video"): use shot, then mouse_click {x, y}.
 
-When only the user can go on (a code sent to them, a CAPTCHA, a payment to confirm), ask them, and carry on
-from `state` once they answer.
+When only the user can go on (signing in, a code sent to them, a robot check, a payment to confirm), leave the
+page open, ask them, do other work meanwhile, and carry on from `state` once they answer. If they have no window
+to do it in, start {headless: false, force: true} opens one. Never get round a robot check or a site that turns
+programs away: another source, or the user.
 
 JavaScript with its value back: js {code}. JS dialogs are answered OK by themselves; dialog_mode
 {mode: "manual"} leaves the next one for resolve_dialog {accept, text?}.

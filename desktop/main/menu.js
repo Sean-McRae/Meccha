@@ -47,9 +47,6 @@ function template() {
     {
       label: 'View',
       submenu: [
-        act('Chat', 'view.chat', 'Cmd+1'),
-        act('Terminal', 'view.terminal', 'Cmd+2'),
-        line,
         act('Show or hide sidebar', 'sidebar.toggle', 'Cmd+B'),
         act('Show or hide activity', 'panel.toggle', 'Cmd+J'),
         line,

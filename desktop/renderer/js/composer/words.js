@@ -93,49 +93,6 @@ export function mentionText(rel, { folder = false, into = false, after = '', rtl
   return `${front}${mention}${rtl ? tail(mention) : ''}${/^\s/.test(after) ? '' : ' '}`;
 }
 
-/** The "/skill" being typed as the first word, or null. "/usr/bin" is a path. */
-export function slashAt(value, caret) {
-  const hit = /^\/([^\s/]*)$/.exec(value.slice(0, caret));
-  if (!hit) return null;
-  const rest = /^[^\s/]*/.exec(value.slice(caret))[0];
-  if (value[caret + rest.length] === '/') return null;
-  return { start: 0, end: caret + rest.length, query: hit[1] };
-}
-
-/** The words that ask for a skill, ready for what it should work on. */
-export const skillText = (name, { after = '' } = {}) => `Use the ${name} skill:${/^\s/.test(after) ? '' : ' '}`;
-
-/** "/name words" → { name, args }, or null for any other message. */
-export function slashCall(text) {
-  const hit = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(String(text || '').trim());
-  return hit ? { name: hit[1], args: (hit[2] || '').trim() } : null;
-}
-
-/** A message that calls a skill by its full name, in words. Others stay as they are. */
-export function skillCall(text, skills) {
-  const call = slashCall(text);
-  const skill = call && skills.find((s) => s.name.toLowerCase() === call.name.toLowerCase());
-  if (!skill) return text;
-  return call.args ? `Use the ${skill.name} skill: ${call.args}` : `Use the ${skill.name} skill.`;
-}
-
-/** Skills that fit what is typed: by the start of the name, inside it, then by what they do. */
-export function findSkills(skills, query) {
-  const q = query.toLowerCase();
-  const rank = (s) => {
-    const name = s.name.toLowerCase();
-    if (name.startsWith(q)) return 0;
-    if (name.split(/[-_:.]/).some((part) => part.startsWith(q))) return 1;
-    if (name.includes(q)) return 2;
-    return q.length > 2 && String(s.description || '').toLowerCase().includes(q) ? 3 : -1;
-  };
-  return skills
-    .map((skill, i) => ({ skill, i, rank: rank(skill) }))
-    .filter((r) => r.rank >= 0)
-    .sort((a, b) => a.rank - b.rank || a.i - b.i)
-    .map((r) => r.skill);
-}
-
 /** Take files up to the limit. Returns { files, added, left } (left: how many did not fit). */
 export function mergeFiles(have, more, max = MAX_FILES) {
   const files = [...have];

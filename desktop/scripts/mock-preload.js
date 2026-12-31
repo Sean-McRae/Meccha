@@ -23,25 +23,78 @@ const later = (value, ms = 20) => new Promise((resolve) => setTimeout(() => reso
 const answer = (name, value) => async () => later(scene.answers && name in scene.answers ? scene.answers[name] : value);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ── A scripted reply ─────────────────────────────────────────────────────
-const running = new Map();
+// ── Live sessions ────────────────────────────────────────────────────────
+// A scene may give:
+//   script    steps of every reply: { text }, { think }, { tools: [{ name, input,
+//             result, ms, error, denied, tail: [lines while it runs] }] }, { wait },
+//             { system }, { stderr }, { fail: 'error text' }, { crash: true },
+//             { ask: { kind, … } } (waits for the answer; `{answer}` in later
+//             texts is what was chosen), { state: {…} }, { lines: [any line of
+//             docs/LIVE.md] } (tool ids: use `id` of a tool)
+//   commands  { '/memory': { markdown, data, ok, ms, pieces: [], ask: { kind, … } } }
+//   live      { chatId: [lines] }: sent once the window listens, as if that
+//             chat's session said them (state, ask, agent, view …)
+//   answers   the plain answer of any call, by its name
+const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
+let runs = 0;
+let steps = 0;
 
-async function play(id, script, sessionId) {
+const say = (chat, ...events) => fire('live:event', { chat, run: chats.get(chat).run, events });
+const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'];
+
+function open(opts) {
+  if (chats.has(opts.chat)) return chats.get(opts.chat);
+  runs += 1;
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: 'trusted' } };
+  chats.set(opts.chat, c);
+  setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
+  return c;
+}
+const state$ = (chat, fields) => {
+  const c = chats.get(chat);
+  Object.assign(c.state, fields);
+  say(chat, { type: 'state', ...c.state });
+};
+const queue$ = (chat) => say(chat, { type: 'queue', ids: chats.get(chat).waiting.map((m) => m.id) });
+
+function ask(chat, fields) {
+  const c = chats.get(chat);
+  const id = `a${(steps += 1)}`;
+  say(chat, { type: 'ask', id, agent: null, warnings: [], always: null, ...fields });
+  return new Promise((resolve) => c.asks.set(id, resolve));
+}
+
+async function play(chat, message) {
+  const c = chats.get(chat);
   const run = { stopped: false };
-  running.set(id, run);
-  const send = (...events) => fire('chat:event', { id, events });
-  send({ type: 'system', subtype: 'init', session_id: sessionId || 'mock-0001', model: 'sonata-large', cwd: 'C:\\code\\atlas', tools: [], permissionMode: 'acceptEdits' });
+  c.turn = run;
+  const script = scene.script || defaultScript;
+  const send = (...events) => say(chat, ...events);
+  send({ type: 'turn', id: message.id, why: message.why }, { type: 'system', subtype: 'init', session_id: c.session, model: c.state.model, cwd: 'C:\\code\\atlas', tools: [], permissionMode: c.state.mode });
   const started = Date.now();
-  let denials = [];
+  const denials = [];
   let error = null;
+  let given = '';
   for (const step of script) {
     if (run.stopped) break;
     if (step.wait) await wait(step.wait / speed);
+    if (step.state) state$(chat, step.state);
+    if (step.lines) send(...step.lines);
+    if (step.crash) {
+      chats.delete(chat);
+      fire('live:closed', { chat, run: c.run, why: 'crash', code: 3, signal: null, error: null });
+      return;
+    }
+    if (step.ask) {
+      const got = await ask(chat, step.ask);
+      given = got.answers ? got.answers.flatMap((a) => [...a.labels, a.other]).filter(Boolean).join(', ') : got.choice;
+      if (run.stopped) break;
+    }
     if (step.think || step.text) {
       const kind = step.think ? 'thinking' : 'text';
-      const full = step.think || step.text;
+      const full = (step.think || step.text).replaceAll('{answer}', given);
       for (const piece of full.match(/[\s\S]{1,9}/g) || []) {
         if (run.stopped) break;
         send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: `${kind}_delta`, [kind]: piece } } });
@@ -51,10 +104,11 @@ async function play(id, script, sessionId) {
       send({ type: 'assistant', message: { content: [{ type: kind, [kind]: full }] } });
     }
     if (step.tools) {
-      const uses = step.tools.map((t, i) => ({ type: 'tool_use', id: `${id}-${script.indexOf(step)}-${i}`, name: t.name, input: t.input || {} }));
+      const uses = step.tools.map((t) => ({ type: 'tool_use', id: t.id || `mock-${(steps += 1)}`, name: t.name, input: t.input || {} }));
       send({ type: 'assistant', message: { content: uses } });
       for (let i = 0; i < uses.length; i += 1) {
         const t = step.tools[i];
+        if (t.tail) send({ type: 'progress', tool_use_id: uses[i].id, tail: t.tail });
         await wait((t.ms || 500) / speed);
         if (run.stopped) break;
         if (t.denied) denials.push({ tool_name: t.name, tool_use_id: uses[i].id, tool_input: t.input || {}, reason: t.denied });
@@ -62,15 +116,136 @@ async function play(id, script, sessionId) {
       }
     }
     if (step.system) send({ type: 'system', ...step.system });
-    if (step.stderr) fire('chat:stderr', { id, line: step.stderr });
+    if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
+    // What the person said meanwhile goes in between two steps.
+    const steers = c.waiting.filter((m) => m.when !== 'next');
+    if (steers.length && !run.stopped) {
+      c.waiting = c.waiting.filter((m) => m.when === 'next');
+      send(...steers.map((m) => ({ type: 'steered', id: m.id })));
+      queue$(chat);
+    }
   }
-  if (!run.stopped) {
-    send({ type: 'result', subtype: error ? 'error_during_execution' : 'success', is_error: !!error, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials });
+  if (!chats.has(chat)) return; // closed meanwhile
+  c.turn = null;
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials });
+  const next = c.waiting.shift();
+  if (next) {
+    queue$(chat);
+    play(chat, next);
   }
-  running.delete(id);
-  fire('chat:done', { id, code: run.stopped ? null : error ? 1 : 0, signal: run.stopped ? 'SIGTERM' : null });
 }
+
+const given = (name) => scene.answers && name in scene.answers;
+const COMMANDS = [
+  { name: 'memory', description: 'What Meccha remembers here', kind: 'command' },
+  { name: 'context', description: 'What fills the context window', kind: 'command' },
+  { name: 'compact', description: 'Summarize the chat to make room', kind: 'command', argument_hint: '[what to keep]' },
+  { name: 'model', description: 'Choose the model', kind: 'command', argument_hint: '[name]' },
+  { name: 'settings', description: 'All settings', kind: 'command' },
+  { name: 'release-notes', description: 'Writes release notes from the merged changes', kind: 'skill' },
+];
+
+const live = {
+  liveOpen: async (opts) => (given('liveOpen') ? scene.answers.liveOpen : { ok: true, run: open(opts).run, full: true }),
+  liveSend: async (opts) => {
+    if (given('liveSend')) return scene.answers.liveSend;
+    const c = open(opts);
+    await wait(0);
+    if (c.turn) {
+      c.waiting.push(opts);
+      queue$(opts.chat);
+    } else play(opts.chat, opts);
+    return { ok: true, run: c.run, full: true };
+  },
+  liveCommand: async (opts) => {
+    if (given('liveCommand')) return scene.answers.liveCommand;
+    const c = open(opts);
+    const name = Object.keys(scene.commands || {}).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
+    const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? scene.commands[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
+    (async () => {
+      if (question) await ask(opts.chat, question);
+      for (const piece of pieces) {
+        await wait(ms / speed);
+        say(opts.chat, { type: 'output', id: opts.id, markdown: piece, done: false });
+      }
+      await wait(ms / speed);
+      say(opts.chat, { type: 'output', id: opts.id, markdown, ...(data === null ? {} : { data }), done: true, ok });
+    })();
+    return { ok: true, run: c.run, full: true };
+  },
+  liveUnqueue: async ({ chat, id }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    c.waiting = c.waiting.filter((m) => m.id !== id);
+    queue$(chat);
+    return { ok: true };
+  },
+  liveInterrupt: async ({ chat }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    if (c.turn) c.turn.stopped = true;
+    for (const [id, resolve] of c.asks) {
+      say(chat, { type: 'ask_closed', id, why: 'stopped' });
+      resolve({ choice: 'deny' });
+    }
+    c.asks.clear();
+    return { ok: true };
+  },
+  liveAnswer: async (opts) => {
+    if (given('liveAnswer')) return later(scene.answers.liveAnswer);
+    const c = chats.get(opts.chat);
+    if (!c || c.run !== opts.run) return { error: 'This question is no longer open.' };
+    await wait(120 / speed);
+    say(opts.chat, { type: 'ask_closed', id: opts.id, why: 'answered' });
+    const resolve = c.asks.get(opts.id);
+    c.asks.delete(opts.id);
+    if (opts.choice === 'stop' && c.turn) c.turn.stopped = true;
+    if (resolve) resolve(opts);
+    return { ok: true };
+  },
+  liveSet: async ({ chat, mode, model, effort }) => {
+    if (!chats.has(chat)) return { error: 'Nothing is running in this chat.' };
+    state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}) });
+    return { ok: true };
+  },
+  liveGet: async ({ chat, what }) => {
+    if (given(`get:${what}`)) return later(scene.answers[`get:${what}`]);
+    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
+    return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
+  },
+  liveStopTask: async ({ chat, id }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    state$(chat, { tasks: c.state.tasks.map((t) => (t.id === id ? { ...t, status: 'stopped' } : t)) });
+    return { ok: true };
+  },
+  liveClose: async ({ chat }) => {
+    const c = chats.get(chat);
+    if (!c) return { ok: true };
+    if (c.turn) c.turn.stopped = true;
+    chats.delete(chat);
+    fire('live:closed', { chat, run: c.run, why: 'stopped', code: 0, signal: null, error: null });
+    return { ok: true };
+  },
+  onLiveEvent: (cb) => {
+    // The scene's own lines, once everybody listens.
+    if (scene.live) {
+      const ready = setInterval(() => {
+        if (!('ready' in document.documentElement.dataset)) return;
+        clearInterval(ready);
+        for (const [chat, lines] of Object.entries(scene.live)) {
+          const c = open({ chat, mode: (state && state.permissionMode) || 'acceptEdits' });
+          for (const line of lines) if (line.type === 'state') Object.assign(c.state, line);
+          setTimeout(() => say(chat, ...lines), 10);
+        }
+      }, 20);
+    }
+    return on('live:event')(cb);
+  },
+  onLiveStderr: on('live:stderr'),
+  onLiveClosed: on('live:closed'),
+};
 
 const defaultScript = [
   { think: 'The person wants the date bug fixed. I should look at how dates are read first, then the test.', wait: 300 },
@@ -91,7 +266,7 @@ const defaultScript = [
 contextBridge.exposeInMainWorld('meccha', {
   initial: { platform, prefs: (state && state.prefs) || scene.prefs || {} },
 
-  info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', pty: true, ptyError: null, isPackaged: true, userName: 'Robin' }),
+  info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', isPackaged: true, userName: 'Robin' }),
   setTitle: answer('setTitle', true),
   windowTheme: (opts) => ipcRenderer.invoke('mock:theme', opts),
   onWindowState: on('window:state'),
@@ -138,26 +313,7 @@ contextBridge.exposeInMainWorld('meccha', {
   sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
 
-  termCreate: async () => {
-    if (scene.answers && scene.answers.termCreate) return later(scene.answers.termCreate);
-    setTimeout(() => fire('term:data', { id: 'mock-term', data: scene.terminal || '\x1b[38;2;98;205;189m●\x1b[0m Meccha 0.23.0  \x1b[2msonata-large · C:\\code\\atlas\x1b[0m\r\n\r\n\x1b[2m────────────────────────────────────────\x1b[0m\r\n\x1b[38;2;98;205;189m❯\x1b[0m ' }), 60);
-    return later({ id: 'mock-term', mode: 'acceptEdits' });
-  },
-  termWrite: async (id, data) => { fire('term:data', { id, data }); return true; },
-  termResize: answer('termResize', true),
-  termKill: async (id) => { fire('term:exit', { id, exitCode: 0 }); return true; },
-  onTermData: on('term:data'),
-  onTermExit: on('term:exit'),
-
-  chatSend: async ({ id, sessionId }) => {
-    if (scene.answers && scene.answers.chatSend) return scene.answers.chatSend;
-    play(id, scene.script || defaultScript, sessionId);
-    return { ok: true };
-  },
-  chatAbort: async (id) => { const r = running.get(id); if (r) r.stopped = true; return true; },
-  onChatEvent: on('chat:event'),
-  onChatStderr: on('chat:stderr'),
-  onChatDone: on('chat:done'),
+  ...live,
 
   updateCheck: answer('updateCheck', { current: '0.23.0', latest: '0.23.0', updateAvailable: false, versionIsNewer: false }),
   updateDownload: async () => {

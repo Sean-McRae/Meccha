@@ -2,7 +2,8 @@
 //! Windows and their controls are read as short lines with an [index], acted
 //! on by index, description or point, and every act is answered with what
 //! changed. How that is done is the crate `meccha-desk`; here is the tool:
-//! what the model is told, who may do what, and where its answers go.
+//! what the model is told, who may do what, and where its answers go. Offered
+//! wherever there is a desktop (`registry::desktop_here`).
 
 use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
@@ -493,10 +494,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tool_is_off_until_enabled() {
+    async fn without_a_desktop_the_tool_says_what_else_there_is() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::tests::test_context(dir.path());
         let out = crate::tools::execute_tool(&ctx, "Computer", &json!({"action": "screenshot"})).await;
-        assert!(out.is_error && out.output.contains("opt-in"), "{}", out.output);
+        assert!(out.is_error && out.output.contains("needs a desktop"), "{}", out.output);
     }
 }

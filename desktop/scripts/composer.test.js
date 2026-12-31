@@ -41,34 +41,6 @@ test('a chosen file is written the way the CLI reads it', async () => {
   assert.equal(mentionText('my notes', { folder: true, into: true }), '@"my notes/');
 });
 
-test('"/" is completed as the first word of a message only', async () => {
-  const { slashAt } = await words;
-  assert.deepEqual(slashAt('/', 1), { start: 0, end: 1, query: '' });
-  assert.deepEqual(slashAt('/rel march', 3), { start: 0, end: 4, query: 're' });
-  for (const [text, caret] of [['see /rel', 8], ['/rel march', 10], ['/usr/bin', 8], ['/usr/bin', 3], ['', 0]]) assert.equal(slashAt(text, caret), null);
-});
-
-test('a skill is asked for in words, everything else is sent as typed', async () => {
-  const { skillCall, skillText } = await words;
-  const skills = [{ name: 'release-notes' }, { name: 'office:slides' }];
-  assert.equal(skillCall('/release-notes for March\nand April', skills), 'Use the release-notes skill: for March\nand April');
-  assert.equal(skillCall('/Release-Notes', skills), 'Use the release-notes skill.');
-  assert.equal(skillCall('/office:slides', skills), 'Use the office:slides skill.');
-  for (const text of ['/release', '/something else', '/usr/bin is full', 'see /release-notes', '/', ' two  lines ']) assert.equal(skillCall(text, skills), text);
-  assert.equal(skillText('expert'), 'Use the expert skill: ');
-  assert.equal(skillText('expert', { after: ' on dates' }), 'Use the expert skill:');
-});
-
-test('skills are found by name first, then by what they do', async () => {
-  const { findSkills } = await words;
-  const skills = [{ name: 'deploy', description: 'Writes no notes' }, { name: 'release-notes', description: '' }, { name: 'notes', description: '' }];
-  const found = (q) => findSkills(skills, q).map((s) => s.name);
-  assert.deepEqual(found(''), ['deploy', 'release-notes', 'notes']);
-  assert.deepEqual(found('notes'), ['notes', 'release-notes', 'deploy']);
-  assert.deepEqual(found('no'), ['notes', 'release-notes']);
-  assert.deepEqual(found('xyz'), []);
-});
-
 test('files to go with a text come as a list or as { attachments }', async () => {
   const { filesGiven } = await words;
   const list = [{ path: 'C:\\a\\b.png' }];

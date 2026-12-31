@@ -475,7 +475,7 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => state.view === 'chat' && !!page.chat() && page.chat().messages.length > 0,
+    when: () => !!page.chat() && page.chat().messages.length > 0,
     run: open,
   });
   on('chat', () => bar && page.chat() !== chat && close(false));

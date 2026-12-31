@@ -38,7 +38,6 @@ export function installClipboardShortcuts() {
     'keydown',
     (ev) => {
       if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
-      if (ev.target && ev.target.closest && ev.target.closest('#terminal-host')) return;
       const active = document.activeElement;
       const field = isEditableElement(active) ? active : null;
       const key = String(ev.key || '').toLowerCase();

@@ -7,8 +7,7 @@ const actions = new Map();
 /**
  * action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon, keys:
  * 'mod+n', run, when }) `when` hides and blocks it while it returns false;
- * `hidden: true` keeps it out of the palette; `inTerminal: true` lets the
- * shortcut work while the terminal has the keyboard.
+ * `hidden: true` keeps it out of the palette.
  */
 export function action(spec) {
   actions.set(spec.id, spec);
@@ -36,11 +35,9 @@ export function installShortcuts() {
     'keydown',
     (ev) => {
       if (ev.isComposing || ev.defaultPrevented) return;
-      const inTerminal = ev.target instanceof Element && !!ev.target.closest('.xterm');
       const inDialog = !!document.querySelector('dialog[open]');
       for (const a of actions.values()) {
         if (!a.keys || !matches(ev, a.keys)) continue;
-        if (inTerminal && !a.inTerminal) continue;
         if (inDialog && !a.inDialog) continue;
         if (a.when && !a.when()) continue;
         ev.preventDefault();

@@ -562,3 +562,120 @@ export function sourcesOf(calls) {
   for (const [key, p] of pages) if (!p.title && titles.has(key)) p.title = titles.get(key);
   return [...pages.values(), ...searches.values()].sort((a, b) => b.at - a.at);
 }
+
+// ── What a live session says of itself ───────────────────────────────────
+
+const USES_COMPUTER = /^(Computer(Use)?|Screen|Desktop)$/i;
+const lastReply = (chat) => [...((chat && chat.messages) || [])].reverse().find((m) => m.role === 'assistant') || null;
+const viewsIn = (msg) => ((msg && msg.blocks) || []).flatMap((b) => (b.type === 'tool' && Array.isArray(b.views) ? b.views.map((view) => ({ view, block: b })) : []));
+
+/** What Meccha saw last of the computer or a page: { view, live } or null. */
+export function screenOf(chat) {
+  const messages = (chat && chat.messages) || [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const views = viewsIn(messages[i]);
+    if (views.length) return { view: views[views.length - 1].view, live: !messages[i].done && i === messages.length - 1 };
+  }
+  return null;
+}
+
+/** While the running reply moves the mouse and types on this computer: { what }, else null. */
+export function controlOf(chat) {
+  const msg = lastReply(chat);
+  if (!msg || msg.done) return null;
+  const at = msg.blocks.findLastIndex((b) => b.type === 'tool' && (USES_COMPUTER.test(b.name) || (b.views || []).some((v) => v.source === 'computer')));
+  if (at < 0) return null;
+  // Three steps of something else, and the computer is the person's again.
+  if (msg.blocks[at].status !== 'running' && msg.blocks.slice(at + 1).filter((b) => b.type === 'tool').length > 2) return null;
+  const views = (msg.blocks[at].views || []).filter((v) => v.source === 'computer');
+  const last = views[views.length - 1];
+  return { what: oneLine(last && last.what) };
+}
+
+/** { share: 0..1, used, window } or null. */
+export function contextOf(live) {
+  const c = live && live.context;
+  if (!c || !(c.window > 0) || !(c.used >= 0)) return null;
+  return { used: c.used, window: c.window, share: Math.min(1, c.used / c.window) };
+}
+
+/** 950 → '950', 12400 → '12k', 1250000 → '1.3M' */
+export function tokens(n) {
+  if (!(n >= 1000)) return String(Math.round(n || 0));
+  if (n < 999500) return `${n < 9950 ? (n / 1000).toFixed(1).replace(/\.0$/, '') : Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
+const GOING = /^(running|started|starting|active)$/i;
+
+/** Commands that go on in the background: running ones first. */
+export function tasksOf(live) {
+  const tasks = ((live && live.tasks) || []).map((t) => {
+    const state = str(t.status) || 'running';
+    const exit = /(-?\d+)/.exec(state);
+    return {
+      id: str(t.id),
+      code: str(t.command),
+      title: oneLine(t.command) || 'Command',
+      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || (exit && +exit[1] !== 0) ? 'error' : 'ok',
+      tail: (Array.isArray(t.tail) ? t.tail : str(t.tail).split('\n')).filter((l) => typeof l === 'string'),
+    };
+  });
+  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running'));
+}
+
+/** Helpers as the session knows them, with what the messages tell of those it no longer lists. */
+export function helpersOf(live, fromMessages) {
+  const now = ((live && live.agents) || []).map((a) => ({
+    id: str(a.id),
+    session: str(a.id),
+    title: oneLine(a.description) || oneLine(a.type) || 'Helper',
+    type: str(a.type),
+    model: str(a.model),
+    depth: a.parentId ? 1 : 0,
+    doing: oneLine(a.doing),
+    tokens: a.tokens || 0,
+    task: '',
+    report: str(a.summary),
+    status: a.running ? 'running' : a.ok === false ? 'error' : 'ok',
+    startedAt: a.startedAt || 0,
+    ms: a.durationMs || null,
+  }));
+  if (!now.length) return fromMessages;
+  const rest = [];
+  for (const old of fromMessages) {
+    const same = now.find((a) => !a.task && a.title === old.title);
+    if (!same) rest.push(old);
+    else {
+      same.task = old.task || ' ';
+      same.report = old.report || same.report;
+      if (old.status === 'error' || old.status === 'stopped') same.status = old.status;
+    }
+  }
+  for (const a of now) a.task = a.task.trim();
+  return [...now.sort((a, b) => (b.status === 'running') - (a.status === 'running')), ...rest];
+}
+
+const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;
+const FAILED = /^(failed|fail|unmet|broken)$/i;
+
+/** The mission in the panel's words, or null. */
+export function missionOf(live) {
+  const m = live && live.mission;
+  if (!m || !oneLine(m.goal)) return null;
+  const line = (v) => oneLine(typeof v === 'string' ? v : v && (v.text || v.description || v.title || v.criterion || v.question));
+  const criteria = (m.criteria || []).map((c) => {
+    const state = String((c && (c.state ?? c.status ?? c.met)) ?? '');
+    return { text: line(c), status: DONE.test(state) ? 'completed' : FAILED.test(state) ? 'stopped' : /progress|active|working|checking/i.test(state) ? 'in_progress' : 'pending' };
+  }).filter((c) => c.text);
+  const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(line).filter(Boolean);
+  return { goal: oneLine(m.goal), phase: oneLine(m.phase).replace(/_/g, ' '), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers: list(m.blockers) };
+}
+
+/** The plan the session keeps itself, in the same shape as planOf. */
+export function livePlan(live) {
+  const todos = (live && live.todos) || [];
+  if (!todos.length) return null;
+  const steps = todos.map((t) => ({ text: oneLine(t.content || t.subject || t.text), active: oneLine(t.activeForm || t.active), status: STEP.has(t.status) ? t.status : 'pending' })).filter((t) => t.text);
+  return steps.length ? { steps, done: steps.filter((s) => s.status === 'completed').length, total: steps.length } : null;
+}

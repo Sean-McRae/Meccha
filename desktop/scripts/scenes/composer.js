@@ -22,12 +22,14 @@ const middle = '900x700';
 
 const manyModels = Array.from({ length: 64 }, (_, i) => ({ id: `${['etude', 'sonata', 'nocturne', 'prelude'][i % 4]}/${['chat', 'code', 'long-context-instruct'][i % 3]}-${(i + 1) * 2}b` }));
 
-const manySkills = [
-  { name: 'release-notes', description: 'Writes release notes from the merged changes', builtin: false },
-  { name: 'review-imports', description: 'Reads a new import file, compares it with the format in docs/import-format.md and lists every row that would be refused, with the reason and a proposal', builtin: false },
-  { name: 'office:slides', description: 'Makes slides\nfrom notes, tables and pictures', builtin: false },
-  { name: 'expert', description: 'Playbook for expert work in any field', builtin: true },
-  { name: 'research', description: 'Playbook for deep research', builtin: true },
+const manyCommands = [
+  { name: 'compact', description: 'Sum up the chat so far to make room', kind: 'command', argument_hint: '[what to keep]' },
+  { name: 'review', description: 'Read the changes and look for mistakes', kind: 'command' },
+  { name: 'release-notes', description: 'Writes release notes from the merged changes', kind: 'skill' },
+  { name: 'review-imports', description: 'Reads a new import file, compares it with the format in docs/import-format.md and lists every row that would be refused, with the reason and a proposal', kind: 'skill' },
+  { name: 'office:slides', description: 'Makes slides\nfrom notes, tables and pictures', kind: 'skill' },
+  { name: 'expert', description: 'Playbook for expert work in any field', kind: 'skill' },
+  { name: 'research', description: 'Playbook for deep research', kind: 'skill' },
 ];
 
 module.exports = [
@@ -102,9 +104,9 @@ module.exports = [
     },
   },
   {
-    name: 'cx-skills',
+    name: 'cx-slash',
     state: chat(),
-    answers: { skillsList: { ok: true, items: manySkills } },
+    answers: { 'get:commands': { ok: true, data: manyCommands } },
     async run({ js, shot, type, key, wait }) {
       await js(`document.getElementById('input').focus()`);
       await type('/');
@@ -123,8 +125,8 @@ module.exports = [
       await shot('4-none');
     },
   },
-  { name: 'cx-skills-home', size: small, state: base(), answers: { skillsList: { ok: true, items: manySkills } }, async run({ shot, type, wait }) { await type('/'); await wait(250); await shot(); } },
-  { name: 'cx-skills-failed', state: chat(), answers: { skillsList: { ok: false, items: [], error: 'Meccha took longer than 20 seconds to answer.' } }, async run({ js, shot, type, wait }) { await js(`document.getElementById('input').focus()`); await type('/'); await wait(250); await shot(); } },
+  { name: 'cx-slash-home', size: small, state: base(), answers: { 'get:commands': { ok: true, data: manyCommands } }, async run({ shot, type, wait }) { await type('/'); await wait(250); await shot(); } },
+  { name: 'cx-slash-failed', state: chat(), answers: { 'get:commands': { ok: false, error: 'Meccha took longer than 20 seconds to answer.' } }, async run({ js, shot, type, wait }) { await js(`document.getElementById('input').focus()`); await type('/'); await wait(250); await shot(); } },
   { name: 'cx-mention-home', size: small, state: base(), async run({ shot, type, wait }) { await type('Look at @'); await wait(250); await shot(); } },
   {
     name: 'cx-mode',
@@ -272,32 +274,35 @@ module.exports = [
       await key('Down');
       await check('ArrowDown empties the box again', `${value} === ''`);
       await type('next one');
-      await js(`document.querySelector('.send').click()`);
+      await js(`document.querySelector('.after').click()`);
       await wait(100);
       await check('queued while a reply runs', `(m.currentChat().queue || []).length === 1`);
       await key('Escape');
       await waitFor('m.idle()');
-      await check('Esc stopped it and kept the waiting message', `m.currentChat().messages[1].stopped && m.currentChat().queue.length === 1 && !document.querySelector('.queue-head').classList.contains('hidden')`);
-      // "/": Esc closes, Enter takes, a full name is put in words, the rest stays.
+      await check('Esc stopped it and the waiting message is there once', `m.currentChat().messages[1].stopped && [...m.currentChat().queue, ...m.currentChat().messages.filter((x) => x.role === 'user')].filter((x) => x.text === 'next one').length === 1`);
+      // "/": Esc closes, Enter fills a skill in and runs a command, the rest stays.
       await js(`m.startNewChat(); document.getElementById('input').focus()`);
-      await type('/exp');
+      await type('/rele');
       await wait(150);
       await key('Escape');
-      await check('Esc closes the list and keeps the text', `!document.querySelector('.mention') && ${value} === '/exp'`);
+      await check('Esc closes the list and keeps the text', `!document.querySelector('.mention') && ${value} === '/rele'`);
       await js(`c.fillComposer('')`);
-      await type('/exp');
+      await type('/rele');
       await wait(150);
       await js(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
-      await check('Enter takes the skill and sends nothing', `${value} === 'Use the expert skill: ' && !m.currentChat()`);
-      const sends = async (typed, sent) => {
+      await check('Enter takes the skill and sends nothing', `${value} === '/release-notes ' && !m.currentChat()`);
+      const sends = async (typed, role) => {
         await js(`m.startNewChat(); c.fillComposer(${JSON.stringify(typed)}); document.querySelector('.send').click(); document.querySelector('.send').click()`);
         await wait(200);
-        await check(`${typed} is sent once, as: ${sent}`, `m.currentChat().messages.filter((x) => x.role === 'user').map((x) => x.text).join('|') === ${JSON.stringify(sent)} && !(m.currentChat().queue || []).length`);
+        await check(`${typed} goes out once, as a ${role}`, `(m.currentChat().messages.find((x) => x.role === '${role}') || {})[${JSON.stringify(role === 'command' ? 'line' : 'text')}] === ${JSON.stringify(typed)} && m.currentChat().messages.filter((x) => x.role === 'user' || x.role === 'command').length === 1`);
         await js(`m.engine.stop()`);
         await waitFor('m.idle()');
       };
-      await sends('/research tides', 'Use the research skill: tides');
-      await sends('/something tides', '/something tides');
+      await sends('/context', 'command');
+      await sends('!git status', 'command');
+      await sends('#Dates here are local time', 'command');
+      await sends('/something tides', 'user');
+      await sends('# A heading\nand its text', 'user');
       // "Edit and send again" beside a draft, twice, and all the way back.
       await js(`m.openChat('x1'); m.engine.stop(); c.fillComposer('mine', [{ path: 'C:\\\\a.txt', name: 'a.txt', kind: 'file' }])`);
       await js(`document.getElementById('toasts').replaceChildren()`);

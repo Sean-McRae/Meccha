@@ -353,7 +353,7 @@ pub const DRAG_NATIVE_PARAMS: &[ParamSpec] = &[
     p("selector2", ParamKind::Str, true, Some("null")),
 ];
 
-pub const MOUSE_HOLD_DESCRIPTION: &str = "Press and HOLD a mouse button for N seconds in ONE atomic call, then release — approaching on the same human-like curved path as mouse_click/mouse_down (see straight), with human-like micro-jitter while held. Target an indexed element (index), a cross-origin frame element (frame_id+selector), or raw coords (x,y). button: left|right|middle. seconds capped at 30. For Press & Hold human challenges and held-button canvas targets. Reports actual held duration. modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held.";
+pub const MOUSE_HOLD_DESCRIPTION: &str = "Press and HOLD a mouse button for N seconds in ONE atomic call, then release — approaching on the same human-like curved path as mouse_click/mouse_down (see straight), with human-like micro-jitter while held. Target an indexed element (index), a cross-origin frame element (frame_id+selector), or raw coords (x,y). button: left|right|middle. seconds capped at 30. For controls and canvas targets that want holding. Reports actual held duration. modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held.";
 pub const MOUSE_HOLD_PARAMS: &[ParamSpec] = &[
     p("seconds", ParamKind::Float, false, Some("1.0")),
     p("index", ParamKind::Int, true, Some("null")),

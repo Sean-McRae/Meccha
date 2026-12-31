@@ -2840,8 +2840,10 @@ that survives the terminal closing (`src/daemon/`). No systemd: `start`
 spawns `meccha daemon supervise` in its own session (setsid), output to
 `daemon.log`; the supervisor is a watchdog that holds `daemon.lock`
 (flock), writes `daemon.pid` (PID + start time), and runs `meccha daemon
-serve` as its child, restarting it with backoff (1 s doubling to 60 s; more
-than 5 restarts in 10 minutes and it stops and notifies). Everything lives
+serve` as its child, restarting it with backoff (1 s doubling to 60 s; after
+5 restarts in 10 minutes it notifies and tries every 10 minutes). A daemon
+that was cut off with missions left (the computer was restarted) is started
+again when Meccha next opens; one the person stopped is not. Everything lives
 under `<config dir>/daemon` (`MECCHA_CONFIG_DIR` honoured). `stop` asks over
 the socket; a running mission is resumed warm on the next start, not
 counted as a crash.
@@ -2859,7 +2861,7 @@ Command line (command-line output grammar):
 
   ID        STATUS    WORKED  GOAL                         DETAIL
   3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends
-  a81b07d2  needs you 40m     Port the renderer            it crashed 3 times within 1h…
+  a81b07d2  needs you 40m     Port the renderer            only you can settle what is…
 ```
 
 `meccha mission "<goal>"` starts the daemon if needed and submits the goal
@@ -2924,18 +2926,16 @@ A new digest prints one muted line under the welcome:
 - Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
   turn that failed for a reason other than an outage) restarts from the
   journal; the second within the window restarts from the brief in a fresh
-  session; the third escalates (needs you + notification). A mission that
-  merely stops short (goal open, an audit gap, no more turns, a server that
+  session; after the third it pauses as a stalled one does, then starts
+  again from the brief, and the person is told once. A mission that merely stops short (goal open, an audit gap, no more turns, a server that
   is up but fails every request) does not call the user: it parks and tries
   another way after 1, 4, 16, 64 minutes and so on up to six hours
   (`daemon.stallPauseSecs` sets the first), so a goal that cannot be met
   costs a few turns a day. Each try is told how the last one ended; from the
   second on independent advisers say what they would try. A newly proven goal
   or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything; after eight it ends as
-  stopped with its goal not reached, listing what was tried, and a word from
-  the user sets it going again (a server that is down never counts to
-  eight). It needs them only for
+  user is told, without being asked for anything, and again after every eight
+  more; it goes on until it is done or they stop it. It needs them only for
   what is theirs: a held action, a decision that cannot be undone, a budget.
   Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
@@ -2948,8 +2948,8 @@ A new digest prints one muted line under the welcome:
   under 500 is up). The model is pinned per mission and changes only at a
   wake-up, recorded as a model swap.
 - Budgets (`daemon.budget.{agent,mission,day}` with `tokens`, `hours`,
-  `usd`; `missionDays`, default 7): local servers default to agent 20 h/day,
-  mission 100 h, day 40 h; hosted with pricing to $10 / $50 / $25; hosted
+  `usd`; `missionDays`, default 7): local servers have none unless the
+  person sets one; hosted with pricing defaults to $10 / $50 / $25; hosted
   without pricing to 20M / 100M / 50M tokens. Hours are working time, not
   sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
   budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
@@ -4440,7 +4440,7 @@ prompt bytes or requests until it is used.
   cached prompt prefix before the tool list.
 - A native tool registers in one place: an `ExtTool` entry in
   `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
-  may run in a parallel batch, whether it is opt-in). Dispatch, validation,
+  may run in a parallel batch). Dispatch, validation,
   the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
   `Access::Ask`), ToolSearch and the tool list read it from there. A call
   checked as another (`Access::Like`) is also shown as that call in the
@@ -4466,9 +4466,13 @@ prompt bytes or requests until it is used.
   user's `"tools"` settings, then the user's `"tools": {"models":
   {"<pattern>": {…}}}` entries (`*` wildcards, case-insensitive). A `load`
   always beats a `deferred`; ToolSearch, Read and Bash are never deferred.
-- Opt-in tools (Computer) are not offered or listed until `"tools":
-  {"enable": ["Computer"]}`; a call anyway is refused with that setting
-  named.
+- Computer is offered, behind ToolSearch, wherever there is a desktop
+  (`registry::desktop_here`: Windows and macOS outside an SSH session, a
+  Linux session with `DISPLAY` or `WAYLAND_DISPLAY`, WSL with Windows
+  around it). Elsewhere it is not listed, and a call says what to use
+  instead; `"tools": {"enable": ["Computer"]}` offers it all the same.
+  Whether it may act is the permission engine's to say, not the list's. A
+  helper that only looks may look at the desktop, not act on it.
 
 ### Terminal (`src/tools/terminal.rs`)
 
@@ -4620,7 +4624,7 @@ command to run; never ask for secrets in chat.
 
 ### Computer (`src/tools/computer.rs`, `crates/desk`)
 
-- Opt-in desktop control. `state` and `find` read windows and controls as
+- Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
   short lines with an `[index]`; `click`, `double`, `right`, `hover`,
   `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
   `clipboard` act by index, by words or by a point of the latest picture;
@@ -4788,6 +4792,19 @@ up to 2 s. Covered, disabled or gone is an error with the facts (what covers
 it, and the buttons that has); nothing was clicked. The engine used to click
 through a cover by script, which no person can do and which reported success;
 `click {force: true}` still does it.
+
+**Files a page asks for** (`chooser.rs`). An upload button opens the system's
+file dialog, where no agent can go. While a call acts, Chrome hands over the
+file field behind the dialog instead of opening it
+(`Page.setInterceptFileChooserDialog`), also one that was never put into the
+page or lies in a frame. The reply says the page asks for a file, and
+`upload_file {path}` without a target fills that field. Between calls the
+dialogs open as ever: the person may be clicking.
+
+**What is the person's.** Signing in, codes, robot checks and payments: the
+page stays open, they are asked, and the work goes on from there. A robot
+check or a site that turns programs away is never got round; the guide and
+the contract say so and name the other ways.
 
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What

@@ -665,3 +665,120 @@
   margin: 4px 0;
   background: var(--hover);
 }
+
+/* ── The last lines of what runs ──────────────────────────────────────── */
+
+.work-tail {
+  margin: 1px 0 4px 8px;
+  padding: 1px 0 1px 17px;
+  border-left: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+  overflow: hidden;
+}
+
+.work-tail[hidden] {
+  display: none;
+}
+
+/* ── What Meccha sees ─────────────────────────────────────────────────── */
+
+.view-small {
+  display: block;
+  width: 100%;
+  max-width: 460px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.view-small:hover {
+  border-color: var(--line-strong);
+}
+
+.view-picture {
+  position: relative;
+  aspect-ratio: 16 / 10;
+}
+
+.view-picture > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.view-picture > img:not([src]),
+.view-picture.gone > img {
+  visibility: hidden;
+}
+
+.view-picture.gone::after {
+  content: 'The picture is no longer there';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* Seen on any picture: the accent between two rings of light and dark. */
+.view-mark {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  outline: 1.5px solid #fff;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1.5px #fff;
+  transition: left var(--t-slow) var(--ease), top var(--t-slow) var(--ease);
+}
+
+.view-mark[hidden] {
+  display: none;
+}
+
+.dialog.view-large {
+  width: min(1280px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.view-large .dialog-body {
+  padding: 12px 12px 0;
+}
+
+.view-large .view-picture {
+  max-width: 100%;
+  max-height: calc(100vh - 150px);
+  margin: 0 auto;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.view-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 4px 12px 6px;
+}
+
+.view-foot > .grow {
+  flex: 1;
+}
+
+.view-words {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+/* Large enough here to stand around what it acts on. */
+.view-large .view-mark {
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+}
