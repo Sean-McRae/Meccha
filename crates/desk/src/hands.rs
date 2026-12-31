@@ -2414,11 +2414,10 @@ impl Hands {
         if !run.shared && self.desk.grabs(&line.node)? {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
         }
-        if run.shared {
-            // Without the keyboard in it an opened list takes no choice.
-            self.desk.act(&line.node, &Act::Focus)?;
-        }
-        if !self.desk.act(&line.node, &Act::Open(true))? {
+        // Without the keyboard in it an opened list takes no choice. One that
+        // does not take it when asked gets it with a click.
+        let has_keys = !run.shared || self.desk.act(&line.node, &Act::Focus)?;
+        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
             let (x, y) = self.reach(run, place)?;
             self.click_at(run, x, y, Button::Left, 1, &[])?;
         }
@@ -2477,7 +2476,10 @@ impl Hands {
                             return Ok(());
                         }
                         run.field = Some(line.node.clone());
-                        self.desk.act(&line.node, &Act::Open(true))?;
+                        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
+                            let (x, y) = self.reach(run, place)?;
+                            self.click_at(run, x, y, Button::Left, 1, &[])?;
+                        }
                         self.pause(run, 80)?;
                         self.send(run, &[Step::Text { text: hit.name.clone() }])?;
                         self.press(run, &["enter".into()], 5)?;
