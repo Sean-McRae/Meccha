@@ -277,7 +277,7 @@ async fn a_press_that_opens_a_tab_leads_there() {
         "/",
         "<style>*{margin:0}a,button{position:absolute;left:20px;width:200px;height:40px}</style><a href=/two target=_blank style='top:20px'>More</a>\
          <button style='top:80px' onclick=\"open('/two')\">Open</button><button style='top:140px' onclick=\"open('/ask')\">Ask</button>",
-    ), ("/two", "<h1>Second page</h1>"), ("/ask", "<h1>Sign in</h1><button onclick='close()'>Done</button>")])
+    ), ("/two", "<h1>Second page</h1>"), ("/ask", "<h1>Sign in</h1><button onclick='window.close()'>Done</button>")])
     .await
     else {
         return;
