@@ -137,6 +137,9 @@ jobs:
           MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
+        # Chrome itself hangs on this machine and answers nobody; Electron below
+        # is the same engine, and decides.
+        continue-on-error: true
         env:
           MECCHA_DESK_TEST: "1"
         run: |
@@ -144,8 +147,6 @@ jobs:
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 browser
       - name: A form in Electron
         if: ${{ !cancelled() }}
-        # On trial: what it finds is told, and does not decide the run yet.
-        continue-on-error: true
         env:
           MECCHA_DESK_TEST: "1"
         run: |
