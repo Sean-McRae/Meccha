@@ -50,10 +50,17 @@ const changed = new Set();
 /** Tell the window when a session was written: by a terminal, a script, another window. */
 function watch() {
   if (watcher) return;
+  const projects = path.join(configDir(), 'projects');
+  const first = !fs.existsSync(projects); // no session was ever saved: wait for the folder
   try {
-    watcher = fs.watch(path.join(configDir(), 'projects'), { recursive: true, persistent: false }, (_kind, name) => {
+    watcher = fs.watch(first ? configDir() : projects, { recursive: !first, persistent: false }, (_kind, name) => {
       const file = path.parse(String(name || ''));
-      if (file.ext !== '.jsonl') return;
+      if (first ? file.base !== 'projects' : file.ext !== '.jsonl') return;
+      if (first) {
+        watcher.close();
+        watcher = null;
+        watch();
+      }
       changed.add(file.name);
       const now = Date.now();
       since = since || now;
@@ -65,7 +72,7 @@ function watch() {
       watcher = null; // tried again with the next reading
     });
   } catch {
-    watcher = null; // no session was ever saved
+    watcher = null; // Meccha was never used here
   }
 }
 
