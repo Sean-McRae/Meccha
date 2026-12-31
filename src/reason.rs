@@ -91,7 +91,7 @@ fn pieces<'a>(name: &str, input: &'a Value) -> Vec<(&'a str, &'a str)> {
 /// Seen before the call runs, for afterwards the file is another one.
 pub fn before(ctx: &ToolContext, name: &str, input: &Value) -> Option<TakenOut> {
     let pieces = pieces(name, input);
-    if pieces.is_empty() {
+    if pieces.is_empty() || crate::again::left_out("reason") {
         return None;
     }
     let file = crate::tools::resolve(ctx, input["file_path"].as_str()?);

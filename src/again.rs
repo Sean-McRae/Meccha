@@ -33,6 +33,12 @@ struct Ran {
     acts: u64,
 }
 
+/// Whether a remark is left out, to measure what it is good for
+/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=reason,stuck`.
+pub fn left_out(remark: &str) -> bool {
+    std::env::var("MECCHA_NO_REMARK").is_ok_and(|all| all.split(',').any(|one| one.trim() == remark))
+}
+
 #[derive(Default)]
 struct Inner {
     /// The last run of each command.
@@ -254,7 +260,7 @@ impl Stuck {
         self.outlasted += 1;
         self.places.extend(changed);
         let (steady, line) = found.into_iter().find(|f| self.faults.contains(&f.0))?;
-        if self.outlasted < OUTLASTED || !self.told.insert(steady) {
+        if self.outlasted < OUTLASTED || !self.told.insert(steady) || left_out("stuck") {
             return None;
         }
         let line: String = line.chars().take(160).collect();
