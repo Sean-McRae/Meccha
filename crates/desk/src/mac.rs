@@ -1198,9 +1198,11 @@ impl Desk for Mac {
             let ago = kinds.iter().map(|k| unsafe { CGEventSourceSecondsSinceLastEventType(1, *k) }).fold(1e6, f64::min);
             Instant::now().checked_sub(Duration::from_secs_f64(ago.max(0.0)))
         };
-        let near = Duration::from_millis(30);
+        // It is counted when the program gets it, which may be a while later.
+        // Whoever goes on typing or pointing is heard right after that.
+        let (near, late) = (Duration::from_millis(30), Duration::from_millis(500));
         for (heard, at) in self.heard.iter_mut().zip([last(&[u32::MAX]), last(&[1, 3])]) {
-            let ours = at.zip(self.posted.get()).is_some_and(|(at, (began, ended))| at + near >= began && at <= ended + near);
+            let ours = at.zip(self.posted.get()).is_some_and(|(at, (began, ended))| at + near >= began && at <= ended + late);
             if !ours {
                 *heard = at;
             }
