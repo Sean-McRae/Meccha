@@ -3,7 +3,7 @@
 //! asks is put to the person as an `ask` of the kind `input`.
 
 use super::prompter::{type_in, Typed};
-use crate::tools::terminal::{clean_log, encode_key, hidden, keep_secret, program_of};
+use crate::tools::terminal::{clean_log, encode_key, hidden, keep_secret};
 use crate::tools::ToolContext;
 use meccha_sys::keyboard::{self, Echo, Look};
 use std::future::Future;
@@ -24,6 +24,9 @@ pub(crate) struct Ran {
 /// less often, as a command that works in silence is the usual one.
 const QUIET: Duration = Duration::from_millis(250);
 const SELDOM: Duration = Duration::from_secs(2);
+/// While it prints, its last lines are told at most this often.
+const APART: Duration = Duration::from_millis(200);
+const LINES: usize = 5;
 /// The end of its output, shown beside a question.
 const SHOWN: usize = 4_000;
 
@@ -70,6 +73,14 @@ fn asked(look: &Look, looked: Option<u64>, out: &Stream, err: &Stream) -> Option
     rows.into_iter().find(|row| is_question(row))
 }
 
+/// The last lines of what came, one that is being written included.
+fn tail(stream: &Stream, secrets: &[String]) -> Vec<String> {
+    let from = stream.bytes.len().saturating_sub(SHOWN);
+    let text = masked(clean_log(&meccha_sys::term::decode(&stream.bytes[from..])), secrets);
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    lines[lines.len().saturating_sub(LINES)..].iter().map(|line| line.to_string()).collect()
+}
+
 /// The end of both streams.
 fn shown(out: &Stream, err: &Stream) -> String {
     let end = |stream: &Stream| {
@@ -92,10 +103,10 @@ struct Answered {
 }
 
 /// Put `prompt` to the person and type what they answer.
-async fn ask(ctx: ToolContext, keys: Arc<keyboard::Keyboard>, program: String, prompt: String, screen: String, echo: Echo) -> io::Result<Answered> {
+async fn ask(ctx: ToolContext, keys: Arc<keyboard::Keyboard>, prompt: String, screen: String, echo: Echo) -> io::Result<Answered> {
     let stopped = Ok(Answered { stopped: true, secret: None });
     let secret = hidden(echo, &prompt);
-    let (typed, kept) = match type_in(&ctx, &program, &prompt, &screen, secret).await {
+    let (typed, kept) = match type_in(&ctx, "Your command", &prompt, &screen, secret).await {
         Typed::Stopped | Typed::Closed => return stopped,
         Typed::Keys(named) if named.iter().any(|key| key == "ctrl+c") => return stopped,
         Typed::Keys(named) => (named.iter().filter_map(|key| encode_key(key, false)).flatten().map(char::from).collect::<String>(), None),
@@ -125,10 +136,17 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
     let (mut looked, mut at_ask) = (None, 0);
     let mut open: Option<Pin<Box<dyn Future<Output = io::Result<Answered>> + Send>>> = None;
     let (mut pause, mut next) = (QUIET, Instant::now() + QUIET);
+    // What is still to be told, from which stream, and when.
+    let (mut told, mut tell): (Instant, Option<(bool, Instant)>) = (Instant::now(), None);
     while status.is_none() || out.open || err.open {
         for stream in [&mut out, &mut err] {
             stream.bytes.reserve(16 << 10);
         }
+        if let Some((from_err, _)) = tell.take_if(|(_, at)| *at <= Instant::now()) {
+            super::command_prints(&tail(if from_err { &err } else { &out }, &secrets));
+            told = Instant::now();
+        }
+        let due = tell.map(|(_, at)| at);
         let news = tokio::select! {
             biased;
             // First, so that no answer is lost to output that comes with it.
@@ -143,9 +161,18 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
                 (out.before, err.before) = (out.bytes.len(), err.bytes.len());
                 true
             }
-            got = from_out.read_buf(&mut out.bytes), if out.open => { out.open = got? > 0; true }
-            got = from_err.read_buf(&mut err.bytes), if err.open => { err.open = got? > 0; true }
+            got = from_out.read_buf(&mut out.bytes), if out.open => {
+                out.open = got? > 0;
+                tell = out.open.then(|| (false, due.unwrap_or(told + APART))).or(tell);
+                true
+            }
+            got = from_err.read_buf(&mut err.bytes), if err.open => {
+                err.open = got? > 0;
+                tell = err.open.then(|| (true, due.unwrap_or(told + APART))).or(tell);
+                true
+            }
             ended = child.wait(), if status.is_none() => { status = Some(ended?); true }
+            _ = tokio::time::sleep_until(due.unwrap_or(next)), if due.is_some() => continue,
             _ = tokio::time::sleep_until(next), if open.is_none() && status.is_none() => false,
         };
         if news {
@@ -161,7 +188,7 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
                 at_ask = look.at;
                 let prompt = if prompt.is_empty() { command.to_string() } else { masked(prompt, &secrets) };
                 let screen = masked(shown(&out, &err), &secrets);
-                open = Some(Box::pin(ask(ctx.clone(), keys.clone(), program_of(command), prompt, screen, look.echo)));
+                open = Some(Box::pin(ask(ctx.clone(), keys.clone(), prompt, screen, look.echo)));
             }
             None => {
                 pause = (pause * 2).min(SELDOM);

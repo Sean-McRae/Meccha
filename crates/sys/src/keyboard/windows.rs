@@ -1,6 +1,7 @@
-//! Windows: the program gets a hidden console of its own. A process is in one
-//! console at a time, so Meccha looks into that one, and types there, through
-//! a second Meccha that joins it for the moment it takes.
+//! Windows: the program gets a console of its own, whose window is never
+//! shown. A process is in one console at a time, so Meccha looks into that
+//! one, and types there, through a second Meccha that joins it for the moment
+//! it takes.
 
 use super::{Echo, Look};
 use std::io::{self, Read as _, Write as _};
@@ -13,7 +14,10 @@ use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GetConsoleMode, GetConsoleScreenBufferInfo, ReadConsoleOutputCharacterW, WriteConsoleInputW, CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
     INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Environment::GetCommandLineW;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
+};
 
 /// The argument with which Meccha runs as one of the helpers here.
 const ARG: &str = "__console";
@@ -91,6 +95,9 @@ pub fn run_helper() {
     }
     let what = args.next().unwrap_or_default();
     if what == "run" {
+        std::process::exit(open_console().unwrap_or(1));
+    }
+    if what == "in" {
         std::process::exit(run(&args.collect::<Vec<_>>()));
     }
     let pid = args.next().and_then(|pid| pid.to_str()?.parse::<u32>().ok()).unwrap_or(0);
@@ -110,6 +117,47 @@ pub fn run_helper() {
 
 fn console(name: &str) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new().read(true).write(true).open(name)
+}
+
+/// Start this program once more, in a new console, and end as it does. That
+/// console has a window, though never a visible one: the programs of Git Bash
+/// refuse one without. This process joins it, so that its own number stands
+/// for the console.
+fn open_console() -> Option<i32> {
+    // SAFETY: the text of the command line stays as long as the process.
+    let line = unsafe {
+        let line = GetCommandLineW();
+        let len = (0..).take_while(|at| *line.add(*at) != 0).count();
+        std::slice::from_raw_parts(line, len)
+    };
+    let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let (from, to) = (units(&format!(" {ARG} run ")), units(&format!(" {ARG} in ")));
+    let at = line.windows(from.len()).position(|part| part == from)?;
+    let mut line = [&line[..at], &to, &line[at + from.len()..], &[0]].concat();
+    // SAFETY: plain numbers, and null for what is not given.
+    let (mut start, mut started): (STARTUPINFOW, PROCESS_INFORMATION) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    start.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // The window's state stays 0, which is hidden.
+    start.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    start.hStdOutput = io::stdout().as_raw_handle() as HANDLE;
+    start.hStdError = io::stderr().as_raw_handle() as HANDLE;
+    use std::ptr::null;
+    // SAFETY: a command line that ends in 0 and may be written to, and two
+    // structures of our own.
+    if unsafe { CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 1, CREATE_NEW_CONSOLE, null(), null(), &start, &mut started) } == 0 {
+        eprintln!("Could not open a console: {}", io::Error::last_os_error());
+        return None;
+    }
+    let mut code = 1;
+    // SAFETY: the process that was just started; its handle is ours.
+    unsafe {
+        FreeConsole();
+        // Its console is there a moment after it began.
+        while AttachConsole(started.dwProcessId) == 0 && WaitForSingleObject(started.hProcess, 5) != 0 {}
+        WaitForSingleObject(started.hProcess, INFINITE);
+        GetExitCodeProcess(started.hProcess, &mut code);
+    }
+    Some(code as i32)
 }
 
 /// The first program in the console: it starts the command there, with the

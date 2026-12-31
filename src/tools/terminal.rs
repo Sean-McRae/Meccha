@@ -110,7 +110,7 @@ fn default_shell() -> &'static str {
     }
 }
 
-pub(crate) fn program_of(command: &str) -> String {
+fn program_of(command: &str) -> String {
     let first = command.split_whitespace().find(|w| !w.contains('=')).unwrap_or("bash");
     let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
     name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
