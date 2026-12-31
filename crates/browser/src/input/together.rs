@@ -539,7 +539,14 @@ addEventListener('mousemove',e=>{if(down.has('mouse'))said.push('drag '+e.client
         b(&d, "mouse_down", json!({"x": 300, "y": 300})).await;
         assert_eq!(down(&page).await, "ArrowUp KeyL KeyW mouse");
         page.cdp().let_go("b");
-        assert_eq!(down(&page).await, "KeyW");
+        // Nobody waits for the answers: the page hears it a moment later.
+        let from = Instant::now();
+        while down(&page).await != "KeyW" {
+            assert!(from.elapsed() < Duration::from_secs(10), "{}", down(&page).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let said = says(&page, "said.filter(s=>s.includes('up')).sort().join(', ')").await;
+        assert_eq!(said, "mouseup 300, up ArrowUp, up KeyL");
         // The mouse is free again.
         a(&d, "mouse_click", json!({"x": 550, "y": 40})).await;
         assert_eq!(page.evaluate("clicks").await.unwrap(), json!(1));
