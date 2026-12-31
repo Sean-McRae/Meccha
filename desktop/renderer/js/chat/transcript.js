@@ -93,7 +93,7 @@ function userView(msg) {
         const bubble = h('div.bubble', words);
         if (text.length > FOLD_CHARS || text.split('\n').length > FOLD_LINES) {
           bubble.classList.add('folded');
-          const more = h('button.show-all', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
+          const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
           more.addEventListener('click', () => {
             const folded = bubble.classList.toggle('folded');
             more.textContent = folded ? 'Show all' : 'Show less';
@@ -314,7 +314,7 @@ function* endingEls(msg, chat, last) {
 }
 
 function disclosure(label, build) {
-  const button = h('button.disclosure', { type: 'button', 'aria-expanded': 'false' }, h('span', label), h('span.step-chevron', icon('chevron-right', 14)));
+  const button = h('button.disclosure', { type: 'button', 'aria-expanded': 'false' }, h('span', label), h('span.work-step-chevron', icon('chevron-right', 14)));
   let content = null;
   button.addEventListener('click', () => {
     const open = button.getAttribute('aria-expanded') !== 'true';
@@ -378,7 +378,7 @@ function denialsEl(denials, chat) {
   const hint = h('p.refusal-hint');
   const list = h('ul.selectable', denials.slice(0, 6).map(row));
   if (denials.length > 6) {
-    const more = h('button.show-all', { type: 'button' }, `Show all ${denials.length}`);
+    const more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
     more.addEventListener('click', () => {
       list.append(...denials.slice(6).map(row));
       more.remove();
@@ -731,7 +731,7 @@ export function installTranscript() {
   column.addEventListener(
     'click',
     (ev) => {
-      if (!(ev.target instanceof Element) || !ev.target.closest('[aria-expanded], .show-all, .diff-fold')) return;
+      if (!(ev.target instanceof Element) || !ev.target.closest('[aria-expanded], .unfold, .diff-fold')) return;
       holdUntil = performance.now() + 250;
       setTimeout(() => {
         following = distance() <= 4;

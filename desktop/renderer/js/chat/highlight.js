@@ -131,7 +131,7 @@ export function codeBlock() {
     const on = el.classList.toggle('wrapped');
     wrap.setAttribute('aria-pressed', String(on));
   });
-  const el = h('div.code', { dir: 'ltr' }, h('div.code-head', label, h('div.code-tools', wrap, copyButton(() => state.text || '', { tip: 'Copy code' }))), pre);
+  const el = h('div.code-block', { dir: 'ltr' }, h('div.code-head', label, h('div.code-tools', wrap, copyButton(() => state.text || '', { tip: 'Copy code' }))), pre);
 
   const draw = (lines) => {
     lines.forEach((tokens, i) => {

@@ -282,7 +282,7 @@ function fileLink(path, root, line) {
   return el;
 }
 
-const label = (text) => h('div.step-label', text);
+const label = (text) => h('div.work-step-label', text);
 const cleanOutput = (text) =>
   String(text || '')
     // eslint-disable-next-line no-control-regex
@@ -301,7 +301,7 @@ function lineBox(lines, { max = 12, from = 'start', row = (line) => h('span', li
   }
   const at = from === 'end' ? lines.length - max : 0;
   body.append(...lines.slice(at, at + max).map((line, i) => row(line, at + i)));
-  const more = h('button.show-all', { type: 'button' }, `Show all ${lines.length.toLocaleString()} ${what}`);
+  const more = h('button.unfold', { type: 'button' }, `Show all ${lines.length.toLocaleString()} ${what}`);
   more.addEventListener('click', () => {
     if (from === 'end') body.prepend(...lines.slice(0, at).map(row));
     else body.append(...lines.slice(max).map((line, i) => row(line, max + i)));
@@ -319,7 +319,7 @@ function listing(text, path, first = 1, max = 16) {
   const lines = String(text).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
   const tokens = highlightLines(lines.join('\n'), languageOf(path));
   const digits = String(first + lines.length - 1).length;
-  const el = lineBox(tokens, { max, cls: 'numbered', row: (line, i) => h('span.line', h('span.no', { 'aria-hidden': 'true' }, String(first + i)), h('span', tokenNodes(line), '\n')) });
+  const el = lineBox(tokens, { max, cls: 'numbered', row: (line, i) => h('span.line', h('span.line-no', { 'aria-hidden': 'true' }, String(first + i)), h('span', tokenNodes(line), '\n')) });
   el.style.setProperty('--digits', digits);
   return el;
 }
@@ -454,7 +454,7 @@ function resultEl(text, { md = false } = {}) {
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 function picture(path) {
-  const img = h('img.step-picture', { alt: fileName(path) });
+  const img = h('img.work-step-picture', { alt: fileName(path) });
   window.meccha
     .thumbnail({ path, size: 480 })
     .then((res) => (res && res.ok ? (img.src = res.dataUrl) : img.remove()))
@@ -467,21 +467,21 @@ function picture(path) {
 export function stepDetail(block, root) {
   const input = block.input && typeof block.input === 'object' ? block.input : {};
   const step = describeStep(block, root);
-  const el = h('div.step-detail');
+  const el = h('div.work-step-detail');
   const bad = block.status === 'error' || block.status === 'denied';
   const add = (...nodes) => el.append(...nodes.flat().filter(Boolean));
-  const file = step.path ? h('div.step-file', fileLink(step.path, root), copyButton(() => step.path, { tip: 'Copy path' }), revealButton(step.path)) : null;
+  const file = step.path ? h('div.work-step-file', fileLink(step.path, root), copyButton(() => step.path, { tip: 'Copy path' }), revealButton(step.path)) : null;
 
   if (step.kind === 'command') {
     const command = commandOf(input, root) || input.code || input.script || '';
-    if (input.description) add(h('div.step-note', flat(input.description)));
+    if (input.description) add(h('div.work-step-note', flat(input.description)));
     const { out, err, code: exit } = shellResult(block.result);
     const box = h('div.shell', h('div.shell-command', h('span.prompt', { 'aria-hidden': 'true' }, '$'), h('code.selectable', { dir: 'ltr' }, highlightLines(command, 'bash').flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)])), copyButton(() => command, { tip: 'Copy command' })));
     if (out.trim()) box.append(textBox(out, { max: 14, from: 'end' }));
     if (err.trim()) box.append(out.trim() ? label('Errors') : '', textBox(err, { max: 14, from: 'end' }));
     if (!out.trim() && !err.trim()) box.append(h('div.shell-empty', block.status === 'running' ? 'No output yet' : 'No output'));
     add(box);
-    if (exit) add(h('div.step-note.bad', `Ended with exit code ${exit}`));
+    if (exit) add(h('div.work-step-note.bad', `Ended with exit code ${exit}`));
     return el;
   }
   if (step.kind === 'edit' || step.kind === 'create') {
@@ -498,42 +498,42 @@ export function stepDetail(block, root) {
     if (IMAGE.test(step.path) && !bad) add(picture(step.path));
     else if (found) {
       add(listing(found.lines.join('\n'), step.path, found.first));
-      if (found.more) add(h('div.step-note', `${plural(found.more, 'more line')} in the file`));
-    } else add(resultEl(block.result) || h('div.step-note', block.status === 'running' ? 'Reading' : 'The file is empty'));
+      if (found.more) add(h('div.work-step-note', `${plural(found.more, 'more line')} in the file`));
+    } else add(resultEl(block.result) || h('div.work-step-note', block.status === 'running' ? 'Reading' : 'The file is empty'));
     return el;
   }
   if ((step.kind === 'search' || step.kind === 'find') && !bad) {
     const { files, note } = searchHits(block.result, step.kind === 'find' ? 'files_with_matches' : input.output_mode);
-    if (input.glob && step.kind === 'search') add(h('div.step-note', `Only in files like ${input.glob}`));
+    if (input.glob && step.kind === 'search') add(h('div.work-step-note', `Only in files like ${input.glob}`));
     if (files.length) {
       const max = files.some((f) => f.hits.length) ? 8 : 12;
-      const row = (f) => h('li', h('div.hit-file', fileLink(f.path, root), f.count ? h('span.dir', plural(f.count, 'match', 'matches')) : null), f.hits.slice(0, 5).map((x) => h('div.hit', h('span.no', String(x.line)), h('code', cut(x.text, 300)))), f.hits.length > 5 ? h('div.hit', h('span.no'), h('span.dir', `${f.hits.length - 5} more`)) : null);
+      const row = (f) => h('li', h('div.search-file', fileLink(f.path, root), f.count ? h('span.dir', plural(f.count, 'match', 'matches')) : null), f.hits.slice(0, 5).map((x) => h('div.search-hit', h('span.line-no', String(x.line)), h('code', cut(x.text, 300)))), f.hits.length > 5 ? h('div.search-hit', h('span.line-no'), h('span.dir', `${f.hits.length - 5} more`)) : null);
       const ul = h('ul.hits.selectable', files.slice(0, max).map(row));
       add(ul);
       if (files.length > max) {
-        const more = h('button.show-all', { type: 'button' }, `Show all ${files.length.toLocaleString()} files`);
+        const more = h('button.unfold', { type: 'button' }, `Show all ${files.length.toLocaleString()} files`);
         more.addEventListener('click', () => {
           ul.append(...files.slice(max).map(row));
           more.remove();
         });
         add(more);
       }
-    } else add(h('div.step-note', block.status === 'running' ? 'Searching' : 'Nothing found'));
-    if (files.length && note) add(h('div.step-note', upper(note)));
+    } else add(h('div.work-step-note', block.status === 'running' ? 'Searching' : 'Nothing found'));
+    if (files.length && note) add(h('div.work-step-note', upper(note)));
     return el;
   }
   if (step.kind === 'web' && !bad) {
     const hits = webHits(block.result);
     if (hits.length) add(h('ul.web-hits.selectable', hits.map((x) => h('li', link(x.url, x.title), h('div.dir', hostOf(x.url)), x.text ? h('p', cut(x.text, 220)) : null))));
-    else add(resultEl(block.result) || h('div.step-note', block.status === 'running' ? 'Searching' : 'Nothing found'));
+    else add(resultEl(block.result) || h('div.work-step-note', block.status === 'running' ? 'Searching' : 'Nothing found'));
     return el;
   }
   if (step.kind === 'page' && !bad) {
     const url = String(input.url || '');
     const title = (/^Title: (.+)$/m.exec(block.result || '') || [])[1];
-    add(h('div.step-file.selectable', link(url, title || url)));
-    if (title) add(h('div.step-note.selectable', url));
-    if (input.prompt) add(h('div.step-note.selectable', `Looking for: ${flat(input.prompt)}`));
+    add(h('div.work-step-file.selectable', link(url, title || url)));
+    if (title) add(h('div.work-step-note.selectable', url));
+    if (input.prompt) add(h('div.work-step-note.selectable', `Looking for: ${flat(input.prompt)}`));
     add(textBox(String(block.result || '').replace(/^(URL|Content-Type|Title): .*\n/gm, '').trim() || (block.status === 'running' ? 'Loading' : 'Empty page'), { max: 10, cls: 'wrap prose' }));
     return el;
   }
@@ -544,7 +544,7 @@ export function stepDetail(block, root) {
   }
   if (step.kind === 'agent') {
     const type = flat(input.subagent_type || input.subagentType);
-    if (type || input.run_in_background) add(h('div.step-note', [type && `${upper(spaced(type))} agent`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
+    if (type || input.run_in_background) add(h('div.work-step-note', [type && `${upper(spaced(type))} agent`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
     if (input.prompt) add(label('Task'), textBox(input.prompt, { max: 5, cls: 'wrap prose' }));
     if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(block.result, { md: true }));
     return el;
@@ -563,7 +563,7 @@ export function stepDetail(block, root) {
   if (given) add(given);
   const result = bad ? textBox(block.result || 'No reason given', { cls: 'wrap bad' }) : resultEl(block.result);
   if (result) add(given ? label(bad ? 'What went wrong' : 'Result') : null, result);
-  if (!given && !result) add(h('div.step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
+  if (!given && !result) add(h('div.work-step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
   return el;
 }
 
@@ -615,13 +615,13 @@ function thoughtBody() {
 }
 
 function stepRow(root) {
-  const mark = h('span.step-mark');
-  const words = h('span.step-words');
-  const side = h('span.step-side');
-  const time = h('span.step-time.tnum');
-  const main = h('button.step-main', { type: 'button', 'aria-expanded': 'false' }, mark, words, side, time, h('span.step-chevron', icon('chevron-right', 14)));
-  const body = h('div.step-body', { hidden: true });
-  const el = h('li.step', main, body);
+  const mark = h('span.work-step-mark');
+  const words = h('span.work-step-words');
+  const side = h('span.work-step-side');
+  const time = h('span.work-step-time.tnum');
+  const main = h('button.work-step-main', { type: 'button', 'aria-expanded': 'false' }, mark, words, side, time, h('span.work-step-chevron', icon('chevron-right', 14)));
+  const body = h('div.work-step-body', { hidden: true });
+  const el = h('li.work-step', main, body);
   let block = null;
   let key = '';
   let drawn = '';
@@ -726,7 +726,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
       single = null;
       steps = [];
       body.className = 'work-body';
-      clear(body).append(h('ul.steps'));
+      clear(body).append(h('ul.work-steps'));
     }
     const ul = body.firstChild;
     while (steps.length > blocks.length) steps.pop().el.remove();

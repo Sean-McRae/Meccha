@@ -157,9 +157,9 @@ module.exports = [
   scene('code', [user('Show me the change.'), reply([text(codes)])], {
     async run({ js, shot, hover, click, wait }) {
       await top(js);
-      await hover('.code');
+      await hover('.code-block');
       await shot();
-      await click('.code .code-wrap');
+      await click('.code-block .code-wrap');
       await wait(100);
       await shot('wrapped');
     },
@@ -193,7 +193,7 @@ module.exports = [
       await top(js);
       await wait(150);
       await shot();
-      await press(js, '.bubble .show-all');
+      await press(js, '.bubble .unfold');
       await hover('.bubble');
       await wait(100);
       await shot('unfolded');
@@ -206,10 +206,10 @@ module.exports = [
       await press(js, '.work-line');
       await wait(200);
       await top(js);
-      await hover('.step:nth-child(4) .step-main');
+      await hover('.work-step:nth-child(4) .work-step-main');
       await shot('2-steps');
-      const steps = await js(`document.querySelectorAll('.step-main').length`);
-      for (let i = 0; i < steps; i += 1) await press(js, '.step-main', i);
+      const steps = await js(`document.querySelectorAll('.work-step-main').length`);
+      for (let i = 0; i < steps; i += 1) await press(js, '.work-step-main', i);
       await wait(250);
       const height = await js(`document.querySelector('.transcript-scroll').scrollHeight`);
       for (let y = 0, page = 1; y < height && page < 9; y += 700, page += 1) {
@@ -357,9 +357,9 @@ module.exports = [
     await shot('2-table');
   }),
   streaming('live-code', [{ text: codes }, { wait: hang }], async ({ shot, waitFor }) => {
-    await waitFor(`/plain\\[1\\]/.test(document.querySelector('.code code')?.textContent)`);
+    await waitFor(`/plain\\[1\\]/.test(document.querySelector('.code-block code')?.textContent)`);
     await shot('1-open');
-    await waitFor(`document.querySelectorAll('.code').length > 2`);
+    await waitFor(`document.querySelectorAll('.code-block').length > 2`);
     await shot('2-later');
   }),
 ];

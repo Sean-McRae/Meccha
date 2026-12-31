@@ -267,7 +267,7 @@ export function diffView(oldText, newText, { path = '', rows = null, max = 24 } 
   const el = h('div.diff.selectable', { dir: 'ltr', style: { '--digits': String(digits) } }, h('div.diff-scroll', body));
   if (parts.length > max + 4) {
     body.append(...parts.slice(0, max).map(draw));
-    const more = h('button.show-all', { type: 'button' }, `Show all ${all.filter((r) => r.type !== 'gap').length.toLocaleString()} lines`);
+    const more = h('button.unfold', { type: 'button' }, `Show all ${all.filter((r) => r.type !== 'gap').length.toLocaleString()} lines`);
     more.addEventListener('click', () => {
       body.append(...parts.slice(max).map(draw));
       more.remove();

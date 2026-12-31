@@ -64,27 +64,27 @@
 
 .work-flags:empty,
 .work-time:empty,
-.step-side:empty,
-.step-time:empty {
+.work-step-side:empty,
+.work-step-time:empty {
   display: none;
 }
 
 .work-time,
-.step-time {
+.work-step-time {
   color: var(--text-3);
   font-size: var(--fs-small);
   flex: none;
 }
 
 .work-chevron,
-.step-chevron {
+.work-step-chevron {
   color: var(--text-3);
   flex: none;
   transition: transform var(--t-base) var(--ease);
 }
 
 [aria-expanded='true'] > .work-chevron,
-[aria-expanded='true'] > .step-chevron {
+[aria-expanded='true'] > .work-step-chevron {
   transform: rotate(90deg);
 }
 
@@ -143,13 +143,13 @@
   padding-block: 4px;
 }
 
-.steps {
+.work-steps {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.step-main {
+.work-step-main {
   display: flex;
   align-items: center;
   gap: var(--s2);
@@ -164,16 +164,16 @@
   text-align: start;
 }
 
-.step-main:hover {
+.work-step-main:hover {
   background: var(--hover);
 }
 
-.step-mark {
+.work-step-mark {
   color: var(--text-3);
   flex: none;
 }
 
-.step-words {
+.work-step-words {
   display: flex;
   align-items: baseline;
   gap: 5px;
@@ -182,7 +182,7 @@
   white-space: nowrap;
 }
 
-.step-words .verb {
+.work-step-words .verb {
   color: var(--text-3);
   flex: none;
 }
@@ -192,60 +192,60 @@
   flex: none;
 }
 
-.step-side {
+.work-step-side {
   display: flex;
   flex: none;
   gap: var(--s2);
 }
 
-.step-side .fact {
+.work-step-side .fact {
   color: var(--text-3);
   font-size: var(--fs-small);
 }
 
-.step-main > .step-chevron {
+.work-step-main > .work-step-chevron {
   margin-left: auto;
   opacity: 0;
 }
 
-.step-main:hover > .step-chevron,
-.step-main:focus-visible > .step-chevron,
-.step-main[aria-expanded='true'] > .step-chevron {
+.work-step-main:hover > .work-step-chevron,
+.work-step-main:focus-visible > .work-step-chevron,
+.work-step-main[aria-expanded='true'] > .work-step-chevron {
   opacity: 1;
 }
 
-.step-body {
+.work-step-body {
   padding: 4px 6px 12px 28px;
 }
 
-.step-detail {
+.work-step-detail {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
 
-.work-body.lone .step-detail {
+.work-body.lone .work-step-detail {
   padding: 0 0 0 6px;
 }
 
-.step-note,
-.step-label {
+.work-step-note,
+.work-step-label {
   color: var(--text-3);
   font-size: var(--fs-small);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
-.step-label {
+.work-step-label {
   margin-top: 4px;
 }
 
-.step-note.bad {
+.work-step-note.bad {
   color: var(--danger);
 }
 
-.step-file {
+.work-step-file {
   display: flex;
   align-items: center;
   min-height: 26px;
@@ -253,11 +253,11 @@
   font-size: var(--fs-small);
 }
 
-.step-file > .file-link {
+.work-step-file > .file-link {
   margin-right: 4px;
 }
 
-.step-file .icon-btn {
+.work-step-file .icon-btn {
   color: var(--text-3);
 }
 
@@ -307,7 +307,7 @@
   line-height: 1.6;
 }
 
-.step-picture {
+.work-step-picture {
   max-width: min(100%, 420px);
   max-height: 300px;
   border: 1px solid var(--line);
@@ -354,7 +354,7 @@
   overflow-y: auto;
 }
 
-.show-all {
+.unfold {
   display: block;
   width: 100%;
   height: 28px;
@@ -367,12 +367,12 @@
   text-align: start;
 }
 
-.show-all:hover {
+.unfold:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.show-all:focus-visible,
+.unfold:focus-visible,
 .diff-fold:focus-visible {
   outline-offset: -2px;
 }
@@ -381,7 +381,7 @@
   display: block;
 }
 
-.no {
+.line-no {
   display: inline-block;
   width: calc(var(--digits, 2) * 1ch);
   margin-right: 14px;
@@ -424,13 +424,13 @@
   border-radius: 0;
 }
 
-.shell > .step-label {
+.shell > .work-step-label {
   margin: 0;
   padding: 7px 12px 0;
   border-top: 1px solid var(--line);
 }
 
-.shell > .step-label + .box {
+.shell > .work-step-label + .box {
   border-top: none;
 }
 
@@ -460,25 +460,25 @@
   min-width: 0;
 }
 
-.hit-file {
+.search-file {
   display: flex;
   align-items: baseline;
   gap: var(--s2);
 }
 
-.hit {
+.search-hit {
   display: flex;
   line-height: 1.65;
 }
 
-.hit .no {
+.search-hit .line-no {
   width: 4ch;
   margin-right: 10px;
   font-family: var(--mono);
   flex: none;
 }
 
-.hit code {
+.search-hit code {
   min-width: 0;
   color: var(--text-2);
   overflow: hidden;
@@ -491,7 +491,7 @@
 }
 
 .web-hits a,
-.step-file > a {
+.work-step-file > a {
   color: var(--text);
   font-size: var(--fs-ui);
   font-weight: 500;
@@ -499,7 +499,7 @@
 }
 
 .web-hits a:hover,
-.step-file > a:hover {
+.work-step-file > a:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }

@@ -75,7 +75,7 @@
   mask-image: linear-gradient(#000 60%, transparent 97%);
 }
 
-.bubble > .show-all {
+.bubble > .unfold {
   padding-inline: 14px;
 }
 
@@ -416,7 +416,7 @@
   line-height: 1.5;
 }
 
-.refusal > .show-all {
+.refusal > .unfold {
   margin-left: 25px;
   width: auto;
 }
