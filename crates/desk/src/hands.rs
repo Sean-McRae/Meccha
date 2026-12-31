@@ -1710,7 +1710,7 @@ impl Hands {
                     let near = if close.is_empty() { format!("The window has:\n{}", view.show(0, CHANGED)) } else { format!("Close to it:\n{}", close.join("\n")) };
                     let near = if view.mute > 0 { format!("{}{near}", view.mutes()) } else { near };
                     run.missed = true;
-                    return Err(format!("nothing in {} matches \"{q}\", and nothing was done. {near}", self.label(&session, &w)));
+                    return Err(format!("nothing in {} matches \"{q}\", and nothing was done. Look for it with find, or scroll to it and use its [index]. {near}", self.label(&session, &w)));
                 }
                 Picked::None => {
                     if self.unfolded(run, step, &w, &view, &q, &mut unfolded)? {
