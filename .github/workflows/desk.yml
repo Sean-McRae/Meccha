@@ -114,6 +114,8 @@ jobs:
 
   macos:
     name: macOS
+    # A second branch (try/x-2) is for what must not wait for this one.
+    if: ${{ !(startsWith(github.ref, 'refs/heads/try/') && endsWith(github.ref, '-2')) }}
     runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
