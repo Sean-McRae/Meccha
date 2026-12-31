@@ -116,3 +116,26 @@ The person's own "keep this picture" saves one (`keep`): the picture of when
 they said it, in the file they want, once for each time they ask.
 
 A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.
+
+## A film of a window
+
+`crates/watch/src/record.rs` writes the pictures of any `Views` as an MP4 with
+chapters and spoken sentences; `shown::find` gives a window at its full size.
+An installed ffmpeg is given one picture after the other.
+
+- **The film's clock.** A standstill is shown for two seconds, then left out;
+  all of it if asked. Time in which nothing can be seen is not in the film. The
+  last picture stays until a sentence is over. How long each of them was is in
+  `Done`, and every second given there is one of the finished film.
+- **A sudden end.** The pictures go into `NAME.part.mkv`, each at once: ended by
+  force, it can be played up to there. With an encoder's usual settings nothing
+  at all could be. Only a proper end makes the MP4 of it and takes the part away.
+- **Pace.** 15 pictures a second up to about 1920 by 1200 points, fewer for
+  larger ones, 5 at least: a slow computer must not fall behind what happens.
+- **The pointer** is drawn into the pictures where the hands say it is, with a
+  ring where it presses, since the pictures of a window have none.
+- **Covering.** `cover` writes a second film with solid boxes at the places and
+  times it is told. The first stays, and shows them still. A box that would
+  cover nothing is refused: somebody would rely on it.
+- **Files.** Nothing is written over, neither a film nor what is left of one.
+  No title of a window and no path is in its data.

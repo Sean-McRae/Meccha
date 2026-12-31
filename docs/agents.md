@@ -15,6 +15,20 @@ What the `Agent` tool can do:
 
 - **Background agents:** `run_in_background: true` returns the agent id immediately and the parent keeps working. The report arrives in the parent's conversation at its next step as an `<agent-report id=… description=… status=…>` message; `AgentWait` blocks for reports and `TaskStop` cancels one. A turn never ends while its background agents still run: if the model answers with agents outstanding, Meccha waits for the next report, delivers it, and continues. Esc stops all of them.
 
+## Agents that talk to each other
+
+The main agent, its helpers and theirs are one team while they work. Each is told who else is at work and on what, by a short name: `main`, `h1`, `h2` and so on. With the `Tell` tool any of them writes to any other, or to all around it. You see every word in the chat, on both sides.
+
+- **When it is read:** before the reader's next step. With `now` it also interrupts what the reader is thinking.
+- **Nothing is lost.** If the reader ends without having read it, whoever wrote it is told; if that one has ended too, the agent that started the reader is.
+- **Whoever waits gets its turn back.** The main agent that waits for a helper goes on when a word comes, and the helper keeps working. A helper that waits for a helper of its own reads when that one has ended.
+- **Waiting for an answer** (`answer`) lends the agent's slot to others. It ends with the answer, when the one that was asked ends, waits for helpers itself or gives no sign for ten minutes, and when you write.
+- **First views** (`first`): agents that share a question each write down what they think before they know what the others do. Meccha holds the views back until all are there and then hands them out together. One that has ended, or stands still, is not waited for; the others are told whose view is missing.
+- **A word from an agent is not yours.** It is marked as an agent's, allows nothing, and is not remembered as something you said.
+- **Agents that judge alone hear nothing:** the reviewers and the critic, also when an agent sent them, auditors, and agents that work on the same task side by side to be compared. What they found comes to whoever sent them, as their report.
+
+Missions have a lasting record beside this, with threads that are acknowledged: `/inbox` shows it.
+
 ## Swarm scheduling
 
 The model may spawn as many subagents as are useful; only N agents work at once and the rest wait in a first-come, first-served queue, taking a slot as one frees up or as those at work take turns (1000 queued agents cost almost nothing). Every agent holds one slot while it works, the main agent included. An agent that waits on its own subagents (a synchronous `Agent` call, `AgentWait`, or the end of a turn with background agents running) lends its slot to them and takes it back, ahead of fresh agents, when they report. A subagent whose command, page or download takes a while lends its slot too, so one agent's test run does not keep the model idle; it holds on for about as long as the server would need to read again what it forgets in a switch, so short commands cause no switching. Nested trees therefore never deadlock, even with N = 1.

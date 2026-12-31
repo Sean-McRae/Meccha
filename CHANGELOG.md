@@ -19,8 +19,9 @@ All notable changes to Meccha, newest first.
 
 ### Pictures as evidence
 - **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
-- **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
+- **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. They keep off the text around them, and Meccha is told when one hides something. The original stays as it is.
 - **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
+- **It films what it does.** Ask for a walkthrough and you get an .mp4 of the one window or page it works in, with chapters and, if you like, captions and spoken sentences; the time it thinks is not in it. You see that it records for as long as it does, and Stop or "stop recording" ends it with a film that plays. The pointer goes from place to place so that you can follow it, a step is shown after the sentence that announces it, and a chapter can go close to one place, with its name in the picture, or have it circled, boxed or labelled. A token that was on the screen can be covered afterwards, in a second film. It needs ffmpeg, and a Wayland desktop does not allow it for windows.
 - **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
 - **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
 - **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
@@ -53,6 +54,9 @@ All notable changes to Meccha, newest first.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **What Meccha learned in one folder is there in every other.** A way of working it wrote down while it learned is found, offered and opened from any folder, with where it comes from and how it was tried. One that speaks of a single project stays in that project. Learned from the web, it counts as information until you confirm it, in every folder.
+- **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
 ### Desktop app

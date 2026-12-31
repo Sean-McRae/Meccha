@@ -174,15 +174,21 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     // Cut off in the middle, and gone on with after a moment.
     let text = "I looked at both reports, and the second one counts the visitors twice.";
     let mut cut = Vec::new();
-    let began = Instant::now();
-    let mut ended = began;
-    own.say(text, "en", &mut |_, sound| {
-        cut.extend_from_slice(sound);
-        ended = Instant::now();
-        cut.len() < 24_000 * 3 / 2
-    })
-    .unwrap();
-    println!("| told to stop, it is free for the next sentence after {} ms |", ended.elapsed().as_millis());
+    let (mut free, mut next) = (Vec::new(), Vec::new());
+    for part in 2..7 {
+        cut.clear();
+        let mut ended = Instant::now();
+        own.say(text, "en", &mut |_, sound| {
+            cut.extend_from_slice(sound);
+            ended = Instant::now();
+            cut.len() < 24_000 * part / 3
+        })
+        .unwrap();
+        free.push(ended.elapsed().as_secs_f64() * 1000.0);
+        next.extend(say(&mut own, "All right.").first);
+    }
+    let (free, next) = (middle_and_worst(free), middle_and_worst(next));
+    println!("| told to stop, it is free after {:.0} ms, worst {:.0} | first sound of what it says then {:.0} ms, worst {:.0} |", free.0, free.1, next.0, next.1);
     cut.extend(vec![0.0; 24_000]);
     cut.extend(say(&mut own, "As I was saying, the second one counts the visitors twice.").sound);
     std::fs::write(folder.join("Everly-cut.wav"), as_wave(24_000, &cut)).unwrap();
@@ -207,17 +213,22 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
         // Somebody listens to the long one from its first sound on: how long
         // is it silent where it should go on?
         for _ in 0..3 {
-            let (mut began, mut given, mut gap) = (None::<Instant>, 0.0, 0f64);
+            let (mut began, mut given, mut gaps) = (None::<Instant>, 0.0, Vec::new());
             for sentence in aloud::sentences(&aloud::markdown::blocks(TEXTS[9].1), Some("en"), false) {
+                let mut of_it = 0.0;
                 own.say(&sentence.say, "en", &mut |rate, sound| {
                     let late = began.get_or_insert_with(Instant::now).elapsed().as_secs_f64() - given;
-                    gap = gap.max(late);
-                    given += sound.len() as f64 / f64::from(rate) + late.max(0.0);
+                    if late > 0.01 {
+                        gaps.push(format!("{:.0} ms after {of_it:.2} s of a sentence", late * 1000.0));
+                    }
+                    let long = sound.len() as f64 / f64::from(rate);
+                    of_it += long;
+                    given += long + late.max(0.0);
                     true
                 })
                 .unwrap();
             }
-            println!("| a paragraph of {given:.0} s beside the recognizer | longest gap {:.0} ms |", gap * 1000.0);
+            println!("| a paragraph of {given:.0} s beside the recognizer | gaps: {gaps:?} |");
         }
         for (_, text, _) in TEXTS.iter().chain(TEXTS) {
             let said = say(&mut own, text);

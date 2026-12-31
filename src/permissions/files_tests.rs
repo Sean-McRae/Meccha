@@ -168,6 +168,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("CodeMap", "focus", "ranks what the rules let into the map"),
     ("Board", "result", "a text"),
     ("Talk", "to", "somebody"),
+    ("Tell", "to", "somebody"),
     ("Monitor", "socket", "a connection"),
     ("Handoff", "summary", "the text itself"),
     ("Handoff", "keep_files", "the model is told to read them, with Read"),

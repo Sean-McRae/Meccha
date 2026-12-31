@@ -8,7 +8,7 @@ use image::RgbImage;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,33 +81,53 @@ impl Place {
     }
 
     fn start(&self, out: &[&str]) -> Result<Running, String> {
-        let mut command = Command::new("ffmpeg");
+        let mut command = ffmpeg();
         // Not `nobuffer`: that throws away what was read to know the film, and
         // with it the first whole picture. Nothing is seen until the next one
         // then, which may be many seconds later or never.
         command.args(["-nostdin", "-hide_banner", "-v", "error", "-max_alloc", "1073741824", "-max_pixels", "110000000", "-flags", "low_delay"]);
         command.args(self.opened()?).args(out).arg("pipe:1");
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("FFREPORT");
-        // Beside the app, which has no console, none is opened for it.
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "ffmpeg is not installed, and this needs it. A film that is open in a window can be watched without it: name the window.".to_string(),
-            _ => format!("ffmpeg could not be started: {e}."),
+            _ => not_started(&e, "this"),
         })?;
         let (from, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-        let said = Arc::new(Mutex::new(String::new()));
-        let kept = said.clone();
-        let words = std::thread::Builder::new().name("watch-words".into()).spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let line: String = line.trim().chars().filter(|c| !c.is_control()).take(300).collect();
-                if !line.is_empty() {
-                    *kept.lock().unwrap_or_else(|p| p.into_inner()) = line;
-                }
-            }
-        });
-        Ok(Running { child, from: Some(from), said, words: words.ok() })
+        let (said, words) = last_words(err);
+        Ok(Running { child, from: Some(from), said, words })
     }
+}
+
+/// An installed ffmpeg, to be told what to do.
+pub(crate) fn ffmpeg() -> Command {
+    let mut command = Command::new("ffmpeg");
+    command.env_remove("FFREPORT");
+    // Beside the app, which has no console, none is opened for it.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
+}
+
+pub(crate) fn not_started(e: &std::io::Error, what: &str) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!("ffmpeg is not installed, and {what} needs it."),
+        _ => format!("ffmpeg could not be started: {e}."),
+    }
+}
+
+/// The last thing a program says: why it ended, if it was not the end.
+pub(crate) fn last_words(err: ChildStderr) -> (Arc<Mutex<String>>, Option<std::thread::JoinHandle<()>>) {
+    let said = Arc::new(Mutex::new(String::new()));
+    let kept = said.clone();
+    let words = std::thread::Builder::new().name("watch-words".into()).spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let line: String = line.trim().chars().filter(|c| !c.is_control()).take(300).collect();
+            if !line.is_empty() {
+                *kept.lock().unwrap_or_else(|p| p.into_inner()) = line;
+            }
+        }
+    });
+    (said, words.ok())
 }
 
 /// An ffmpeg at work. It ends with this.

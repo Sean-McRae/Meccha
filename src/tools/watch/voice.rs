@@ -61,7 +61,7 @@ static WAIT: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
 
 /// A line to the person in the chat. In a terminal that is at work just then
 /// it comes as soon as there is room for it.
-pub(super) fn chat(text: String) {
+pub(in crate::tools) fn chat(text: String) {
     if cfg!(test) {
         SAID.lock().unwrap_or_else(|p| p.into_inner()).push(text);
         return;

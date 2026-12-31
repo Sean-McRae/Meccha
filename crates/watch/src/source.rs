@@ -255,7 +255,7 @@ impl Source {
         Ok(())
     }
 
-    fn named(&self) -> OsString {
+    pub(crate) fn named(&self) -> OsString {
         // "file:" so that no name is taken for an option or another protocol.
         let mut name = OsString::from("file:");
         name.push(&self.path);
