@@ -1301,18 +1301,43 @@ fn plays(file: &Path) -> std::process::Child {
     }
 }
 
+/// The rate and the samples of a WAV file with one voice.
+fn samples(path: &Path) -> (u32, Vec<i16>) {
+    let bytes = std::fs::read(path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    let (channels, rate, bits) = (u16::from_le_bytes([bytes[22], bytes[23]]), u32::from_le_bytes(bytes[24..28].try_into().unwrap()), u16::from_le_bytes([bytes[34], bytes[35]]));
+    assert_eq!((channels, bits), (1, 16), "{}", path.display());
+    (rate, bytes[at..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect())
+}
+
+/// What one pass over so much speech costs on this machine.
+fn what_a_pass_costs(speech: &str) -> String {
+    use meccha_voice::vad::FRAME;
+    let (rate, sound) = samples(Path::new(speech));
+    let sound: Vec<f32> = sound.iter().map(|s| f32::from(*s) / 32_768.0).collect();
+    let sound = meccha_voice::sound::Resampler::between(rate, meccha_voice::features::RATE as u32).push(&sound);
+    let Ok(mut scribe) = meccha_voice::Voice::new().scribe(None) else { panic!("the speech model is here") };
+    let mut table = String::from("| seconds of speech | one pass, typical ms | worst ms |\n|---|---|---|\n");
+    for seconds in [1, 2, 4, 8] {
+        let frames = (seconds * meccha_voice::features::RATE).min(sound.len()) / FRAME;
+        let (part, speech) = (&sound[..frames * FRAME], vec![true; frames]);
+        let mut took: Vec<f64> = (0..5)
+            .map(|_| {
+                let began = Instant::now();
+                scribe.listener.transcribe(part, &speech).unwrap();
+                began.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        table += &format!("| {seconds} | {:.0} | {:.0} |\n", took[2], took[4]);
+    }
+    table
+}
+
 /// Two sound files as one, with so much silence between the last sound of the
 /// first and the first of the second.
 fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
-    let read = |path: &Path| {
-        let bytes = std::fs::read(path).unwrap();
-        let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-        let (channels, rate, bits) = (u16::from_le_bytes([bytes[22], bytes[23]]), u32::from_le_bytes(bytes[24..28].try_into().unwrap()), u16::from_le_bytes([bytes[34], bytes[35]]));
-        assert_eq!((channels, bits), (1, 16), "{}", path.display());
-        let sound: Vec<i16> = bytes[at..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
-        (rate, sound)
-    };
-    let ((rate, mut sound), (_, second)) = (read(one), read(two));
+    let ((rate, mut sound), (_, second)) = (samples(one), samples(two));
     let loud = |s: &i16| s.unsigned_abs() > 200;
     sound.truncate(sound.iter().rposition(loud).unwrap() + 1);
     sound.extend(std::iter::repeat_n(0, (rate as f64 * halt.as_secs_f64()) as usize));
@@ -1439,6 +1464,8 @@ fn a_spoken_question_is_answered_aloud_soon() {
         all.push(answered);
         rows.push(all);
     }
+    let passes = std::env::var("MECCHA_EARS_SPEECH").map(|whole| what_a_pass_costs(&whole)).unwrap_or_default();
+    println!("{passes}");
     let mut table = String::from("| what | typical ms | worst ms |\n|---|---|---|\n");
     let mut line = |what: &str, from: usize, to: usize| {
         let mut all: Vec<f64> = rows.iter().map(|r| r[to] - r[from]).collect();
@@ -1457,7 +1484,7 @@ fn a_spoken_question_is_answered_aloud_soon() {
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-        writeln!(file, "### A spoken question, {}\n\n{table}", std::env::consts::OS).unwrap();
+        writeln!(file, "### A spoken question, {}\n\n{table}\n{passes}", std::env::consts::OS).unwrap();
     }
     assert!(whole < 10_000.0);
 }
