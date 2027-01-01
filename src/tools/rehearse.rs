@@ -119,8 +119,15 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let reached = if watched { look(true).await.unwrap_or(0) } else { 0 };
     out.output = copy.take_out(&out.output, &root);
+    // Only what is known: a look at a large folder does not see everything.
+    let real = match (&policy, watched, reached) {
+        (Some(_), ..) => " The real folder is as it was.",
+        (None, true, 0) => " No change was seen in the real folder.",
+        (None, true, _) => "",
+        (None, false, _) => " Whether anything changed in the real folder was not looked at: undoing commands is switched off.",
+    };
     let (ctx2, root2) = (ctx.clone(), root.clone());
-    let head = format!("Rehearsed on a copy of {} ({} files, {}, copied in {:.1} s).{}", meccha_sys::path::shown(&root), super::thousands(copy.files), rewind::size(copy.bytes), copy.took.as_secs_f32(), if reached == 0 { " The real folder is as it was." } else { "" });
+    let head = format!("Rehearsed on a copy of {} ({} files, {}, copied in {:.1} s).{}", meccha_sys::path::shown(&root), super::thousands(copy.files), rewind::size(copy.bytes), copy.took.as_secs_f32(), real);
     let found = tokio::task::spawn_blocking(move || copy.take_out(&copy.changes(&ctx2, &root2), &root2)).await.unwrap_or_else(|why| format!("What it changed could not be seen: {why}"));
     let mut text = format!("{head}\n\n{}\n\n{found}", out.output.trim_end());
     if reached > 0 {

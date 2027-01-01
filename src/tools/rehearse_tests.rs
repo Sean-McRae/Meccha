@@ -50,10 +50,13 @@ async fn a_rehearsal_shows_what_would_change_and_changes_nothing() {
     assert!(!out.is_error, "{said}");
     for part in [
         "Deleted (31)", "old/ (the folder, with 30 files", "b.txt (1 KB)", "Changed (2)", "a.txt (+1 −1)", "-one\n+two", "data.db (1 KB, was 1 KB)", "Created (1)", "made/ (the folder, with 1 file, 1 KB)",
-        "branch main moved from", "1 commit no longer on it, 0 new", "branch side deleted (it was at ", "what is staged", "The real folder is as it was.", "What this does not show",
+        "branch main moved from", "1 commit no longer on it, 0 new", "branch side deleted (it was at ", "what is staged", "What this does not show",
     ] {
         assert!(said.contains(part), "`{part}` is missing:\n{said}");
     }
+    // It claims no more than it knows: without a sandbox it only looked.
+    let real = if said.contains("a sandbox kept it") { "The real folder is as it was." } else { "No change was seen in the real folder." };
+    assert!(said.contains(real), "{said}");
     // It reads as if it had run here.
     assert!(!said.contains("rehearse-") || said.contains("Every file by name"), "{said}");
     assert!(said.contains("Every file by name: "), "{said}");
