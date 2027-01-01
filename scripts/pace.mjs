@@ -52,7 +52,7 @@ const withoutMarks = (value) => JSON.stringify(value, (key, v) => (key === 'cach
 class Model {
   constructor(script, { protocol = 'anthropic', slot = false } = {}) {
     Object.assign(this, { script, protocol, slot, line: Promise.resolve(), known: '', spoke: [], read: [], warmed: 0, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, changed: [], before: null });
-    this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
+    this.server = http.createServer((q, r) => this.answer(q, r).catch((e) => { console.error(`The stand-in for the model could not answer: ${e.stack}`); r.destroy(); }));
     this.server.keepAliveTimeout = 60_000;
   }
 
@@ -357,8 +357,10 @@ function newest(body) {
     if (Array.isArray(v)) return v.forEach(walk);
     if (v?.type === 'text') out.text += `${v.text}\n`;
     if (v?.type === 'image') {
-      out.png = Buffer.from(v.source.data, 'base64');
-      out.picture = pixels(out.png);
+      // One that is smaller as a photograph comes as a JPEG: that is not read.
+      const png = v.source.media_type === 'image/png' && Buffer.from(v.source.data, 'base64');
+      if (png) [out.png, out.picture] = [png, pixels(png)];
+      else console.error(`A picture came as ${v.source.media_type}`);
     }
     if (typeof v?.content === 'string') out.text += `${v.content}\n`;
     else if (v?.content) walk(v.content);
