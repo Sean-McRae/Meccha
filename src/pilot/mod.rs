@@ -76,7 +76,7 @@ const REFUSED_JS: &str = r#"(() => {
     }
   };
   visit(document);
-  return out.slice(0, 20);
+  return out;
 })()"#;
 
 /// Characters of a whole page (`state`) and of a page an action opened.
@@ -278,7 +278,7 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
         order::other(d.state, &d.inst, who).await;
     }
     let mut reply = match call.action.as_str() {
-        "state" => d.state_reply().await,
+        "state" => d.state_reply(&call).await,
         "find" => d.find_reply(&call).await,
         "read" => d.read_reply(&call).await,
         _ => d.act(call).await,
@@ -499,7 +499,8 @@ impl Drive<'_> {
     }
 
     /// `state`: the page, whole.
-    async fn state_reply(&self) -> Reply {
+    async fn state_reply(&self, call: &Call) -> Reply {
+        let line = call.params.get("from").and_then(aim::as_index).unwrap_or(1) as usize;
         if let Some(why) = crate::browser::input::dialogs::blocked_by(self.state, &self.inst) {
             return self.reply(Outcome::failed(why), String::new());
         }
@@ -540,7 +541,7 @@ impl Drive<'_> {
         if !frames.is_empty() {
             head.insert("frames".into(), json!(frames));
         }
-        let mut below = format!("--- page ---\n{}", v.show(STATE_BUDGET));
+        let mut below = format!("--- page ---\n{}", v.show_from(line, STATE_BUDGET));
         if v.lines.is_empty() {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
@@ -939,8 +940,8 @@ fn near(v: &View, text: &str) -> Option<String> {
     let low = |s: &str| page::squash(s).to_lowercase();
     let want: String = low(text).chars().take(80).collect();
     let at = v.lines.iter().position(|l| low(&l.text).contains(&want))?;
-    let part = View { lines: v.lines[at.saturating_sub(4)..(at + 9).min(v.lines.len())].to_vec(), covered: Vec::new(), ..v.clone() };
-    Some(format!("--- around it ---\n{}", part.show(CHANGE_BUDGET)))
+    let part = View { lines: v.lines[..(at + 9).min(v.lines.len())].to_vec(), covered: Vec::new(), ..v.clone() };
+    Some(format!("--- around it ---\n{}", part.show_from(at.saturating_sub(4) + 1, CHANGE_BUDGET)))
 }
 
 /// What the agent is told about the page after an action.

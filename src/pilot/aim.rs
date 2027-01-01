@@ -440,8 +440,8 @@ impl Drive<'_> {
             [one] => Ok(one.index.unwrap_or(0)),
             [] => Err("the page has not asked for a file: click its upload button first, then upload_file{path}".into()),
             many => {
-                let list: Vec<String> = many.iter().take(8).map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
-                Err(format!("{} fields take a file; say which with index or target:\n{}", many.len(), list.join("\n")))
+                let list: Vec<String> = many.iter().map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
+                Err(format!("{} fields take a file; say which with index or target:\n{}", many.len(), first(&list, 8, list.len(), "state")))
             }
         }
     }
@@ -484,7 +484,6 @@ impl Drive<'_> {
                 Picked::Many(ls) => {
                     let list: Vec<String> = ls
                         .iter()
-                        .take(8)
                         .map(|l| {
                             let near = view.beside(l.index.unwrap_or(0));
                             let near = match (near.is_empty(), l.cell) {
@@ -495,17 +494,17 @@ impl Drive<'_> {
                             format!("{}{near}", Line { depth: 0, ..l.clone() }.show())
                         })
                         .collect();
-                    return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", ls.len(), list.join("\n")));
+                    return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", ls.len(), first(&list, 8, list.len(), "state")));
                 }
                 Picked::None => {}
             }
             let w = wanted(q);
-            let mut unread = Vec::new();
+            let (mut unread, mut total) = (Vec::new(), 0);
             for words in [&w.full, &w.bare] {
                 let words = if q.starts_with(['#', '.', '[']) { q } else { words };
                 let hits = match self.search(words, 12).await {
                     Ok(found) => {
-                        unread = found.unread;
+                        (unread, total) = (found.unread, found.total);
                         found.hits
                     }
                     Err(e) => {
@@ -513,9 +512,13 @@ impl Drive<'_> {
                         Vec::new()
                     }
                 };
+                // Those behind the last one shown may be as good.
+                let behind = total.saturating_sub(hits.len());
                 let mut hits: Vec<&Hit> = hits.iter().filter(|h| want.takes(&h.node)).collect();
                 let Some(top) = hits.first().map(|h| (h.rank, h.control)) else { continue };
+                let few = hits.len();
                 hits.retain(|h| (h.rank, h.control) == top);
+                let all = hits.len() + if hits.len() == few { behind } else { 0 };
                 if let [one] = hits.as_slice() {
                     return self.adopt(one).await;
                 }
@@ -524,7 +527,8 @@ impl Drive<'_> {
                 for h in hits.iter().take(8) {
                     list.push(self.label(h, 160));
                 }
-                return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", hits.len(), list.join("\n")));
+                let call = format!("find{}", json!({"query": words, "limit": all}));
+                return Err(format!("{all} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", first(&list, 8, all, &call)));
             }
             if t0.elapsed() >= APPEAR {
                 return Err(format!("{}{}{}", self.nothing(q, &view, want), self.more_below(q).await, unseen(&unread, view.pictures)));
@@ -543,13 +547,12 @@ impl Drive<'_> {
         let controls = || view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && !l.name.is_empty() && (want == Want::Any || l.is_field()));
         let mut near: Vec<String> = controls()
             .filter(|l| words.iter().any(|x| low(&format!("{} {}", l.name, l.also.join(" "))).contains(x)))
-            .take(6)
             .map(|l| Line { depth: 0, ..l.clone() }.show())
             .collect();
         if near.is_empty() {
-            near = controls().take(12).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+            near = controls().map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
         }
-        let near = if near.is_empty() { String::new() } else { format!(". Closest here:\n{}", near.join("\n")) };
+        let near = if near.is_empty() { String::new() } else { format!(". Closest here:\n{}", first(&near, 12, near.len(), "state")) };
         format!("nothing on the page matches \"{q}\"{near}")
     }
 
@@ -659,8 +662,8 @@ impl Drive<'_> {
             };
             let most = now.iter().map(|l| shared(l)).max().unwrap_or_default();
             if most.0 == 0 && !now.is_empty() {
-                let list: Vec<String> = now.iter().take(8).map(|l| { let b = view.beside(l.index.unwrap_or(0)); format!("{} (after \"{b}\")", Line { depth: 0, ..(*l).clone() }.show()) }).collect();
-                return Err(format!("[{index}] {} stood with \"{}\", and none does now; nothing done. If one of these is meant, name it:\n{}", cap(&was.text, 100), cap(texts.lines().last().unwrap_or(""), 60), list.join("\n")));
+                let list: Vec<String> = now.iter().map(|l| { let b = view.beside(l.index.unwrap_or(0)); format!("{} (after \"{b}\")", Line { depth: 0, ..(*l).clone() }.show()) }).collect();
+                return Err(format!("[{index}] {} stood with \"{}\", and none does now; nothing done. If one of these is meant, name it:\n{}", cap(&was.text, 100), cap(texts.lines().last().unwrap_or(""), 60), first(&list, 8, list.len(), "state")));
             }
             now.retain(|l| shared(l) == most);
         }
@@ -678,8 +681,8 @@ impl Drive<'_> {
             }
             [] => Err(format!("[{index}] {} is no longer on the page; nothing done{}", cap(&was.text, 100), unseen(&view.unread, false))),
             many => {
-                let list: Vec<String> = many.iter().take(8).map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
-                Err(format!("[{index}] {} is gone and {} elements look like it; nothing done:\n{}", cap(&was.text, 100), many.len(), list.join("\n")))
+                let list: Vec<String> = many.iter().map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
+                Err(format!("[{index}] {} is gone and {} elements look like it; nothing done:\n{}", cap(&was.text, 100), many.len(), first(&list, 8, list.len(), "state")))
             }
         }
     }
@@ -950,7 +953,7 @@ impl Drive<'_> {
         if q.is_empty() {
             return self.reply(Outcome::failed("find needs a query: words of the control's name or of the text"), String::new());
         }
-        let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(12).clamp(1, 50) as usize;
+        let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(12).clamp(1, FOUND_MOST) as usize;
         let mut got = self.search(&q, limit).await;
         let bare = wanted(&q).bare;
         if bare != low(&q) && got.as_ref().is_ok_and(|f| f.total == 0) {
@@ -974,7 +977,7 @@ impl Drive<'_> {
         if lines.is_empty() {
             return self.reply(self.missing(&format!("\"{q}\""), &q, &found.unread).await, String::new());
         }
-        let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it, limit shows up to 50)", total - lines.len()) } else { String::new() };
+        let more = if total > lines.len() { format!("\n… {} more (find{} shows them; a longer query narrows it)", total - lines.len(), json!({"query": q, "limit": (total as u64).min(FOUND_MOST)})) } else { String::new() };
         let output = format!("{}\n{}{more}{}", json!({"ok": true, "matches": total}), lines.join("\n"), unseen(&found.unread, false));
         crate::tools::browser::Reply { output, ..Default::default() }
     }
@@ -1006,6 +1009,20 @@ fn written_in(n: &EnhancedNode) -> bool {
         "input" => matches!(of("type").as_str(), "" | "text" | "search" | "email" | "url" | "tel" | "number" | "password") && of("role").is_empty() && of("list").is_empty(),
         _ => false,
     }
+}
+
+/// As many are ranked in one document (find.js).
+const FOUND_MOST: u64 = 400;
+
+/// The first `shown` of `list`, how many of `all` are missing, and the call
+/// that gives them.
+fn first(list: &[String], shown: usize, all: usize, call: &str) -> String {
+    let mut out = list.iter().take(shown).cloned().collect::<Vec<_>>().join("\n");
+    let left = all.saturating_sub(shown.min(list.len()));
+    if left > 0 {
+        out.push_str(&format!("\n… {left} more ({call} shows them)"));
+    }
+    out
 }
 
 /// A document of the page.

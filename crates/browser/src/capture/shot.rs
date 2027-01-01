@@ -28,7 +28,7 @@ pub fn state_substep_timeout() -> Duration {
 }
 
 /// `req.query.get(k, '').lower() in ('1', 'true', 'yes')`.
-fn query_flag(req: &Request, k: &str) -> bool {
+pub(super) fn query_flag(req: &Request, k: &str) -> bool {
     matches!(
         req.query_get(k).unwrap_or("").to_lowercase().as_str(),
         "1" | "true" | "yes"
@@ -285,7 +285,8 @@ pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
 ///
 /// Query: `fresh` (1/true/yes), `clip=x,y,w,h` (viewport CSS px),
 /// `clip_index=N`, `scale=F` (1-8, nearest-neighbour), `quality=N` (1-100,
-/// JPEG for direct captures), `marks` (1/true/yes), `timeout` (bounded_read),
+/// JPEG for direct captures), `full` (1/true/yes: the page beyond the view,
+/// where `clip` counts from its top left), `marks` (1/true/yes), `timeout` (bounded_read),
 /// `at` (seconds after opening, or `now`: the page itself; see [`still`]).
 pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
     if state.instance().is_none() {
@@ -343,11 +344,13 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     // to pack; `fresh` still asks for one without loss, and a part
     // of the page is small and wanted for its detail.
     let mut req = req.clone();
-    let part = ["clip", "clip_index"].iter().any(|k| req.query_get(k).is_some());
+    // The copy a moving page is shown in has only what is in view.
+    let full = query_flag(&req, "full");
+    let part = full || ["clip", "clip_index"].iter().any(|k| req.query_get(k).is_some());
     if draws && !part && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
         req.query.push(("quality".into(), "90".into()));
     }
-    let look = if open { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
+    let look = if open || full { Look::Rests } else { still::look(&state, p, &links, &req, draws, since).await };
     let taken = if let Look::Held(region, at, ran, rough) = look {
         coarse = rough.filter(|_| !part);
         moves = Some(Some(at));

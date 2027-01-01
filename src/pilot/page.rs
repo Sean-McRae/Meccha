@@ -24,6 +24,8 @@ const TEXT_CAP: usize = 1_500;
 const COVERED_SHOWN: usize = 20;
 /// Options of a select printed in the page (dropdown_options has all).
 const OPTIONS_SHOWN: usize = 12;
+/// Characters of what is gone, in an answer.
+const GONE: usize = 1_000;
 /// Elements looked at to read one part of the page as a grid.
 const GRID_SEARCH: usize = 1_500;
 /// What a line that holds a whole grid calls itself.
@@ -158,7 +160,8 @@ impl Render<'_> {
         if matches!((c.next(), c.next()), (None, _)) || matches!((t.chars().next(), t.chars().nth(1)), (Some(x), None) if !x.is_alphanumeric()) {
             return;
         }
-        self.out.push(Line::plain(depth, format!("{prefix}{}", cap(&t, TEXT_CAP))));
+        let whole = if t.chars().count() > TEXT_CAP { " (cut: read shows it whole)" } else { "" };
+        self.out.push(Line::plain(depth, format!("{prefix}{}{whole}", cap(&t, TEXT_CAP))));
     }
 
     fn shown_text(&self, s: SimpIdx) -> Option<&str> {
@@ -439,7 +442,7 @@ impl Render<'_> {
                 let shown: Vec<String> = opts.iter().take(OPTIONS_SHOWN).map(|o| cap(o, 40)).collect();
                 t.push_str(&format!(" options {}", shown.join(" | ")));
                 if more > 0 {
-                    t.push_str(&format!(" | …{more} more"));
+                    t.push_str(&format!(" | … {more} more (dropdown_options shows them)"));
                 }
             }
         }
@@ -763,46 +766,52 @@ impl View {
         std::iter::once(self.title.clone()).chain(lines).collect::<Vec<_>>().join("\n")
     }
 
-    /// The whole view within `budget` characters.
+    /// The whole view within `budget` characters, and the call that shows the
+    /// rest.
     pub fn show(&self, budget: usize) -> String {
-        let mut out = String::new();
-        let mut left = 0;
-        for l in &self.lines {
-            let s = l.show();
-            if left > 0 || out.len() + s.len() + 1 > budget {
-                left += 1;
-                continue;
-            }
-            out.push_str(&s);
-            out.push('\n');
-        }
-        if left > 0 {
-            out.push_str(&format!("… {left} more lines not shown\n"));
-        }
-        out.push_str(&self.footer());
-        out.trim_end().to_string()
+        self.show_from(1, budget)
     }
 
-    /// Where on the page this is, and what is hidden behind what.
-    fn footer(&self) -> String {
+    /// The same from its `from`th line on. What is hidden behind something
+    /// comes after the lines of the page, and is counted on.
+    pub fn show_from(&self, from: usize, budget: usize) -> String {
+        let (first, all) = (from.max(1) - 1, self.lines.len());
         let mut out = String::new();
+        let mut next = first.min(all);
+        while let Some(s) = self.lines.get(next).map(Line::show).filter(|s| out.is_empty() || out.len() + s.len() < budget) {
+            out.push_str(&s);
+            out.push('\n');
+            next += 1;
+        }
+        let more = |out: &mut String, left: usize, next: usize| {
+            if left > 0 {
+                out.push_str(&format!("… {left} more lines (state{{from:{}}} shows them)\n", next + 1));
+            }
+        };
+        more(&mut out, all - next, next);
         if self.takes_keys {
             out.push_str("(the page takes the keyboard: send_keys)\n");
         }
         if self.pages_above > 0.05 || self.pages_below > 0.05 {
             out.push_str(&format!("({:.1} pages above, {:.1} below)\n", self.pages_above, self.pages_below));
         }
-        if !self.covered.is_empty() {
+        // Asked for what comes after the page's own lines, all that fits.
+        let begin = first.saturating_sub(all);
+        let shown = if first == 0 { COVERED_SHOWN } else if next < all { 0 } else { usize::MAX };
+        if shown > 0 && begin < self.covered.len() {
             out.push_str("behind what is on top of the page:\n");
-            for l in self.covered.iter().take(COVERED_SHOWN) {
-                out.push_str(&l.show());
+            let mut at = begin;
+            while let Some(s) = self.covered.get(at).map(Line::show).filter(|s| at - begin < shown && (first == 0 || at == begin || out.len() + s.len() < budget)) {
+                out.push_str(&s);
                 out.push('\n');
+                at += 1;
             }
-            if self.covered.len() > COVERED_SHOWN {
-                out.push_str(&format!("  … {} more\n", self.covered.len() - COVERED_SHOWN));
-            }
+            more(&mut out, self.covered.len() - at, all + at);
         }
-        out
+        if first > 0 && first >= all + self.covered.len() {
+            out.push_str(&format!("(the page has {} lines now)\n", all + self.covered.len()));
+        }
+        out.trim_end().to_string()
     }
 }
 
@@ -827,7 +836,9 @@ fn tail_lines(tail: &str) -> Vec<Line> {
     });
     let mut out = Vec::new();
     for l in tail.lines() {
-        if let Some(c) = frame.captures(l) {
+        if l.starts_with("… ") {
+            out.push(Line::plain(0, l.to_string()));
+        } else if let Some(c) = frame.captures(l) {
             out.push(Line::plain(0, format!("iframe {}:", cap(&c[1], 100))));
         } else if let Some(c) = item.captures(l) {
             let attrs: HashMap<&str, &str> = c[4].split(' ').filter_map(|a| a.split_once('=')).collect();
@@ -943,13 +954,17 @@ impl Change {
             out.push('\n');
         }
         if left > 0 {
-            out.push_str(&format!("… {left} more changed lines\n"));
+            out.push_str(&format!("… {left} more changed lines (state shows the page)\n"));
         }
         if !self.gone.is_empty() {
-            let more = self.gone.len().saturating_sub(4);
-            let mut shown = self.gone.iter().take(4).map(|g| cap(g, 60)).collect::<Vec<_>>().join("; ");
-            if more > 0 {
-                shown.push_str(&format!("; and {more} more lines"));
+            let (mut shown, mut n) = (String::new(), 0);
+            while let Some(g) = self.gone.get(n).map(|g| cap(g, 120)).filter(|g| n == 0 || shown.len() + g.len() < GONE) {
+                shown.push_str(if n > 0 { "; " } else { "" });
+                shown.push_str(&g);
+                n += 1;
+            }
+            if n < self.gone.len() {
+                shown.push_str(&format!("; … {} more lines that stood there before", self.gone.len() - n));
             }
             out.push_str(&format!("gone: {shown}\n"));
         }

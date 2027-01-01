@@ -548,7 +548,7 @@ impl Drive<'_> {
                 "batch" => (Outcome::failed("a batch inside a batch: put its steps in this one"), None),
                 "state" | "find" | "read" => {
                     let r = match name.as_str() {
-                        "state" => self.state_reply().await,
+                        "state" => self.state_reply(s).await,
                         "find" => self.find_reply(s).await,
                         _ => self.read_reply(s).await,
                     };

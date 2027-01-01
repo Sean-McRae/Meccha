@@ -111,7 +111,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "clip?,clip_index?,scale?,marks?,full?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A"),
@@ -659,6 +659,16 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let own = match (self.other_tab(&call), self.state().instance()) {
+            (Some(Err(why)), _) => return Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": why}).to_string()) },
+            (Some(Ok(tab)), Some(inst)) => {
+                call.params.shift_remove("tab_id");
+                let own = self.tab_of(&client.id);
+                inst.set_focus(&tab);
+                own
+            }
+            _ => None,
+        };
         if let Some(inst) = self.state().instance() {
             inst.cdp().together().turn(&client.id);
             let asked = inner(&call).filter(|_| call.action == "act");
@@ -684,6 +694,10 @@ impl Hub {
         } else {
             self.answer(client, &call, had_session).await
         };
+        if let (Some(own), Some(inst)) = (own, self.state().instance()) {
+            self.set_tab(&client.id, own.clone());
+            inst.set_focus(&own);
+        }
         // What nobody asked for but everybody has to know, whatever the call.
         let mut told: Vec<String> = reopened.into_iter().collect();
         if hands.held() {
@@ -782,11 +796,21 @@ impl Hub {
         Reply::from_response(&resp)
     }
 
-    /// The address this client's tab is on.
-    fn address(&self, client: &str) -> Option<String> {
+    /// The address of the tab this client's call is for.
+    fn address(&self, client: &str, call: &Call) -> Option<String> {
         let inst = self.state().instance().filter(|i| i.is_alive())?;
-        let tab = self.tab_of(client)?;
+        let tab = self.other_tab(call).and_then(Result::ok).or_else(|| self.tab_of(client))?;
         inst.registry().get(&tab).map(|t| t.url.clone())
+    }
+
+    /// The tab a call that only looks names with `tab_id`: it is looked at,
+    /// and the client stays in its own.
+    fn other_tab(&self, call: &Call) -> Option<Result<String, String>> {
+        let id = call.params.get("tab_id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+        let looks = crate::pilot::press::does(&call.action) == Some(crate::pilot::press::Does::Looks) && crate::browser::beside::leaves_alone(&call.action);
+        let inst = self.state().instance().filter(|_| looks)?;
+        let tab = inst.registry().snapshot_in_order().into_iter().find(|t| t.is_page() && !t.crashed && t.target_id.ends_with(id));
+        Some(tab.map(|t| t.target_id).ok_or_else(|| format!("no open tab is {id} (tabs lists them); nothing was looked at")))
     }
 
     /// `placed` with the page's own names for the elements it points at.
@@ -1076,7 +1100,7 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
 /// presses there.
 fn page_of(hub: Option<&Arc<Hub>>, client: &str, input: &Value) -> Option<Value> {
     let call = parse_call(input).ok()?;
-    let here = hub.and_then(|h| h.address(client)).as_deref().and_then(site_of);
+    let here = hub.and_then(|h| h.address(client, &call)).as_deref().and_then(site_of);
     let sites = sites_of(&call, here.clone());
     if sites.is_empty() {
         return None;
@@ -1534,7 +1558,13 @@ impl Reply {
                     out.output.push_str(&note);
                     out.image = Some(block);
                 }
-                Err(why) => out.output.push_str(&format!("\n\n({why})")),
+                Err(why) => match smaller(&p) {
+                    Some((bytes, (w, h), (width, height))) => {
+                        out.output.push_str(&format!("\n\n{IMAGE_ATTACHED} (Shown at {w}x{h}, the file has {width}x{height}: a point seen here times {:.2} is the point there. shot with clip shows a part in full size.)", f64::from(width) / f64::from(w)));
+                        out.image = Some(super::picture::block(&bytes, "image/png", p.display().to_string(), w, h));
+                    }
+                    None => out.output.push_str(&format!("\n\n({why})")),
+                },
             }
         }
         out
@@ -1608,6 +1638,23 @@ pub fn image_path_in(v: &Value) -> Option<PathBuf> {
 /// The picture block for `path`, or why it was not attached.
 pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
     read_image(path).map(|(bytes, media_type, width, height)| super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
+}
+
+/// A picture too large to show, as large as it may be: its bytes, its size
+/// now, and that of the file.
+#[allow(clippy::type_complexity)]
+fn smaller(path: &Path) -> Option<(Vec<u8>, (u32, u32), (u32, u32))> {
+    let file = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
+    let mut side = MAX_IMAGE_SIDE.min(file.width().max(file.height()));
+    loop {
+        let shown = file.resize(side, side, image::imageops::FilterType::Triangle);
+        let mut out = std::io::Cursor::new(Vec::new());
+        shown.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        if out.get_ref().len() <= MAX_IMAGE_BYTES {
+            return Some((out.into_inner(), (shown.width(), shown.height()), (file.width(), file.height())));
+        }
+        side = side * 3 / 4;
+    }
 }
 
 fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
@@ -2231,6 +2278,16 @@ mod tests {
         }
         assert!(help(reg.as_ref(), "frobnicate").contains("no action, endpoint or section"));
         assert!(description(reg.as_ref()).len() < 1500);
+    }
+
+    // A picture is never refused for its size.
+    #[test]
+    fn a_picture_too_large_is_shown_smaller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.png");
+        image::RgbImage::from_fn(300, 6_000, |x, y| image::Rgb([x as u8, (y / 32) as u8, 90])).save(&path).unwrap();
+        let out = Reply { output: "{}".into(), image_path: Some(path), ..Default::default() }.into_outcome();
+        assert!(out.image.is_some() && out.output.contains("Shown at 102x2048, the file has 300x6000"), "{}", out.output);
     }
 
     #[test]

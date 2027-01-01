@@ -674,7 +674,7 @@ fn change_rows(call: &Call, changes: &[&str], width: usize, more: bool, color: b
             items.push((2, false, Shown::Grid(cells)));
             continue;
         }
-        if let Some(n) = l.strip_prefix("… ").and_then(|r| r.strip_suffix(" more changed lines")) {
+        if let Some(n) = l.strip_prefix("… ").and_then(|r| r.split_once(" more changed lines")).map(|(n, _)| n) {
             hidden += n.parse().unwrap_or(0);
             continue;
         }

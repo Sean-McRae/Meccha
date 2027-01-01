@@ -208,7 +208,7 @@ pub async fn state_lite(st: &Arc<DaemonState>, inst: &Arc<BrowserInstance>) -> R
         .await
         .unwrap_or_default();
     for it in extra {
-        if elements.len() >= max {
+        if elements.len() >= max || it.get("tag").is_none() {
             break;
         }
         let num = |k: &str| it.get(k).and_then(pyfmt::py_float).unwrap_or(0.0);
@@ -237,13 +237,9 @@ pub async fn state_lite(st: &Arc<DaemonState>, inst: &Arc<BrowserInstance>) -> R
     d.insert("ok".into(), Value::Bool(true));
     d.insert("lite".into(), Value::Bool(true));
     d.insert("count".into(), json!(count));
-    d.insert(
-        "note".into(),
-        Value::String(
-            "main frame only; coordinates are viewport px for mouse_click{x,y}; use the full GET /state for [index] targets and cross-origin frame contents"
-                .into(),
-        ),
-    );
+    let cut = if count >= max { format!("only the first {max} elements, state shows all; ") } else { String::new() };
+    let note = format!("{cut}main frame only; coordinates are viewport px for mouse_click{{x,y}}; use the full GET /state for [index] targets and cross-origin frame contents");
+    d.insert("note".into(), Value::String(note));
     if let Some(u) = d.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http")) {
         st.session.lock().unwrap().last_url = Some(u.to_string());
     }

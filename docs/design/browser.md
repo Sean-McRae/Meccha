@@ -168,6 +168,15 @@ script errors of other tabs until their console was asked for, and
 notifications of service workers. A player a script has silenced may count as
 sound. There is no way yet to pass the person's yes on to what a page asked.
 
+**Nothing is left out in silence** (`src/pilot/page.rs`, `aim.rs`). A list that
+is shortened says how many are missing and the call that gives them: `… 212
+more lines (state{from:188} shows them)`. What could not be looked into, a frame
+that does not answer say, is named with the reason, also where something was not
+found. `shot {full}` takes the whole page, smaller where it is long, and a part
+of it in full size with `clip`; a picture too large to show is shown smaller,
+with the way to its parts. Whatever only looks takes `tab_id` and shows another
+tab, judged by the site that is open there; the agent stays in its own.
+
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What
 is typed into one is dots of a fixed length in the reply, the history and

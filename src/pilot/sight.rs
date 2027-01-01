@@ -160,3 +160,64 @@ async fn twenty_tabs_do_not_slow_an_answer() {
     let _ = writeln!(std::io::stderr(), "an answer takes, typical and worst in ms: 1 tab: js {:.1?} state {:.1?}; 20 tabs: js {:.1?} state {:.1?}", one.0, one.1, twenty.0, twenty.1);
     a.stop().await;
 }
+
+// A list that is too long for one answer says how many are missing and the
+// call that gives them, down to the last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_page_is_seen_to_its_end() {
+    let page = "<title>Long</title><style>i{display:inline-block;width:20px;height:20px;cursor:pointer}p{margin:0;height:.5px;font-size:1px;line-height:.5px;overflow:hidden}</style><div id=b></div><script>\
+b.innerHTML=Array.from({length:200},(_,i)=>`<i title=\"Tile ${i}\"></i>`).join('')+Array.from({length:900},(_,i)=>`<p>Line number ${i} of the long page, which goes on for a while</p>`).join('')</script>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    let (mut from, mut all, mut calls) = (1, String::new(), 0);
+    loop {
+        let out = a.ok("state", json!({"from": from})).await;
+        calls += 1;
+        all.push_str(&out);
+        let Some(next) = out.split("more lines (state{from:").nth(1) else { break };
+        let next: u64 = next.split('}').next().unwrap().parse().unwrap();
+        assert!(next > from && calls < 20, "{from}: {out}");
+        from = next;
+    }
+    assert!(calls > 1, "{all}");
+    for i in 0..900 {
+        assert_eq!(all.matches(&format!("Line number {i} of")).count(), 1, "line {i}");
+    }
+    for i in 0..200 {
+        assert!(all.contains(&format!("Tile {i}\"")), "tile {i}: {all}");
+    }
+    a.stop().await;
+}
+
+// The whole page as a picture, and another tab without going there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beyond_the_view_and_in_another_tab() {
+    let long = "<title>Tower</title><style>body{margin:0}div{height:1000px}</style><div style=background:#a00></div><div style=background:#0a0></div><div style=background:#00a></div><div style=background:#aa0></div><div style=background:#0aa></div>";
+    let Some(a) = Agent::on(&[("/", DESK), ("/mail", MAIL), ("/long", long)]).await else { return };
+    a.go("/long").await;
+    a.js("scrollTo(0,1500);1").await;
+    let picture = |path: Option<std::path::PathBuf>| image::open(path.unwrap()).unwrap().to_rgb8();
+    let r = a.call("shot", json!({"full": true})).await;
+    assert!(r.output.contains("the whole page, ") && r.output.contains("x5000, at 0.40 of its size"), "{}", r.output);
+    let seen = picture(r.image_path);
+    let colour = |p: &image::RgbImage, y: u32| p[(p.width() / 2, y)].0.map(|c| c > 80);
+    assert_eq!(seen.height(), 2000);
+    assert_eq!([200, 600, 1000, 1400, 1800].map(|y| colour(&seen, y)), [[true, false, false], [false, true, false], [false, false, true], [true, true, false], [false, true, true]]);
+    let r = a.call("shot", json!({"full": true, "clip": "0,3900,300,200"})).await;
+    let part = picture(r.image_path);
+    assert!((part.width(), part.height()) == (300, 200) && colour(&part, 50) == [true, true, false] && colour(&part, 150) == [false, true, true], "{}", r.output);
+    assert_eq!(a.js("scrollY").await.contains("1500"), true, "the page stands where it stood");
+
+    desk_and_mail(&a).await;
+    let tabs = a.ok("tabs", json!({})).await;
+    let mail = tabs.split("\"tab_id\":").find(|t| t.contains("Inbox")).and_then(|t| t.split('"').nth(1)).unwrap_or_else(|| panic!("{tabs}")).to_string();
+    for action in ["state", "read"] {
+        let out = a.ok(action, json!({"tab_id": mail})).await;
+        assert!(out.contains("Mail") && !out.contains("# Desk"), "{action}: {out}");
+    }
+    assert!(a.call("shot", json!({"tab_id": mail})).await.image_path.is_some());
+    assert!(a.no("state", json!({"tab_id": "0000"})).await.contains("tabs lists them"));
+    let out = a.ok("state", json!({})).await;
+    assert!(out.contains("# Desk"), "it is still in its own: {out}");
+    a.stop().await;
+}
