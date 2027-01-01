@@ -5464,7 +5464,7 @@ impl Agent {
                     turns += usize::from(ran);
                     continue;
                 }
-                if self.keep_begun(tx, ahead.take(), "Not finished: the reply this call belongs to was cut off here.") {
+                if self.keep_begun(tx, ahead.take(), "Not finished: the reply this call belongs to was cut off here. Some of it may have happened by then, and that stands: look before you do it again.") {
                     turns += 1;
                 }
                 continue;

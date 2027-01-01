@@ -9,6 +9,7 @@ All notable changes to Meccha, newest first.
 - **Back in a chat that is still writing, at once.** What was already there is kept while you look at another chat, and what is far from the screen costs nothing.
 - **The brain opens without a hitch.** The first time, the whole window stood still for up to a third of a second while its picture was prepared. Now the graphics card does that beside it.
 - **The app stays light however long it is open.** Each chat you left was held in memory with everything in it, because the fox beside its reply never quite stopped moving. Now it is let go.
+- **What a message of yours cuts short is not done twice.** Meccha is told that a step it had begun may have had its effect already, and looks first.
 - **What you write while a command runs reaches Meccha sooner.** It waits half as long for the command to end by itself.
 - **A click in the search right after it opened counts.** A moment later the saved chats had been read once more, and every row was drawn anew, though nothing in it had changed: a press that had begun on one was lost. Rows that are the same stay now.
 

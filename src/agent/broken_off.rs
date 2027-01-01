@@ -167,7 +167,7 @@ impl Agent {
         if why == Why::MadeWay {
             swarm::order::note_broken_off(streamed.len() + unsaid.thought.len() + unsaid.args.len().max(held.len()));
         }
-        let ran = self.keep_begun(tx, ahead, if circles { "Not finished: your reply ended here." } else { "Not finished: the person wrote to you while this call ran." });
+        let ran = self.keep_begun(tx, ahead, if circles { "Not finished: your reply ended here. Some of it may have happened by then, and that stands: look before you do it again." } else { "Not finished: the person wrote to you while this call ran. Some of it may have happened by then, and that stands: look before you do it again." });
         // Behind the calls that ran there is seldom more than a word.
         let text = if ran { streamed.get(before..).unwrap_or("") } else { streamed.as_str() };
         let shown = !text.trim().is_empty();
