@@ -1,9 +1,11 @@
 //! What went wrong on a page, for whoever drives it.
 //!
 //! A page whose shader does not compile, or whose script threw, still loads,
-//! still answers and still gives a picture. Its uncaught exceptions and
-//! console errors are therefore kept by tab until the next result goes back,
-//! and stand in it. Warnings and the rest are `GET /console`'s.
+//! still answers and still gives a picture. Uncaught exceptions and console
+//! errors of a page of this computer are therefore kept until the next result
+//! goes back, and stand in it whole. Those of any other page, or of a tab in
+//! the background, are noted in the record of all tabs ([`crate::sight`]).
+//! Warnings and the rest are `GET /console`'s.
 
 use super::super::cdp::Event;
 use super::super::daemon_state::DaemonState;
@@ -96,6 +98,10 @@ pub(super) fn note(state: &DaemonState, event: &Event) {
         return;
     }
     let Some(said) = words(&event.method, &event.params) else { return };
+    let target = state.instance().and_then(|i| i.registry().get(&tab.target).map(|t| (i.focused_target() == Some(t.target_id), t.url)));
+    if !target.is_some_and(|(here, url)| here && super::super::capture::still::local(&url).is_some()) {
+        state.ext::<crate::sight::Record>().error(&tab.target, same(&said));
+    }
     match tab.new.iter().position(|(known, _)| same(known) == same(&said)) {
         Some(at) => tab.new[at].1 += 1,
         None if tab.new.len() < KEPT => tab.new.push((said, 1)),
@@ -103,8 +109,8 @@ pub(super) fn note(state: &DaemonState, event: &Event) {
     }
 }
 
-/// The errors the focused page reported since they were last asked for.
-/// Those of a page of this computer in its words, of any other their number.
+/// The errors the focused page reported since they were last asked for, in
+/// its words, where it is a page of this computer.
 pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
     let inst = state.instance().filter(|i| i.is_alive())?;
     let page = inst.focused_page().await.ok()?;
@@ -146,12 +152,11 @@ pub async fn since(state: &Arc<DaemonState>) -> Option<String> {
     if new.is_empty() {
         return None;
     }
-    let first = tab.told.is_empty();
+    if !ours {
+        return None;
+    }
     let said = tell(&new, &mut tab.told);
     drop(tabs);
-    if !ours {
-        return first.then(|| format!("(this page reported {}; `console` shows what)", if new.len() == 1 { "an error".into() } else { format!("{} errors", new.len()) }));
-    }
     super::report_provenance(state, "GET /console", vec![url]);
     Some(said)
 }

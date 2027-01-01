@@ -97,6 +97,7 @@ pub mod dom; // The dom package
 pub mod input; // The input package
 pub mod net; // The net package
 pub mod pages; // The net package
+pub mod sight; // What happens in all tabs
 pub mod stream; // The stream package
 
 pub use cdp::{CdpClient, CdpError, Event, EventFilter, EventStream, SessionId, SessionScope};

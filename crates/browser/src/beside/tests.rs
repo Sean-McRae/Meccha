@@ -29,12 +29,17 @@ impl Person {
         let (tell, from) = channel();
         std::thread::spawn(move || out.lines().map_while(Result::ok).try_for_each(|line| tell.send(line)));
         let mut person = Person { child, to, from };
-        assert_eq!(person.line()["ready"], true);
+        // The first window of a machine that has only just started takes long.
+        assert_eq!(person.line_within(180)["ready"], true);
         person
     }
 
     fn line(&mut self) -> Value {
-        let line = self.from.recv_timeout(Duration::from_secs(40)).expect("the person's window answers");
+        self.line_within(40)
+    }
+
+    fn line_within(&mut self, seconds: u64) -> Value {
+        let line = self.from.recv_timeout(Duration::from_secs(seconds)).expect("the person's window answers");
         serde_json::from_str(&line).unwrap_or(Value::Null)
     }
 

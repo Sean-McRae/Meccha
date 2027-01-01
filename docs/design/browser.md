@@ -148,6 +148,26 @@ other agent gets the mouse of that page, and each may have one standing, in a
 page of its own. Whoever is stopped or leaves lets go of the keys at once, and
 its drag is put back, not dropped where it is.
 
+**What happened meanwhile** (`crates/browser/src/sight`). An answer says how
+the page is; what happened in all tabs since the last one stands before it:
+"Since the last answer:", then one line per thing, `- this tab: …` or `- tab
+3F2A "Inbox": …`. Tabs that open, close, crash, go elsewhere or change their
+title, dialogs and what was answered, downloads, sound, texts that came and went
+before anybody looked, notifications and what they say, and what a page asks
+for (camera, microphone, place, clipboard, notifications), which stays refused
+until the person says yes. What only goes on is told once and again when it
+ends, the same several times as one with its number, and when nothing happened
+nothing is said. It is one record per browser; each agent has its own place in
+it, `events` lists all of it, and it stands in memory alone. Chrome tells of
+tabs, dialogs, downloads and sound; the rest is heard by a script in a world the
+page cannot see (`sees.js`) and by one in the page's own (`asks.js`), which wraps
+what a page asks for and which a page can find by looking at those functions.
+The record never acts and asks no page anything when an answer is due. What
+stands in quotes are a page's words, marked as such like its text. Not heard:
+script errors of other tabs until their console was asked for, and
+notifications of service workers. A player a script has silenced may count as
+sound. There is no way yet to pass the person's yes on to what a page asked.
+
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What
 is typed into one is dots of a fixed length in the reply, the history and

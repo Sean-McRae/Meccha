@@ -122,6 +122,7 @@ pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("apis", "", "XHR/fetch calls the page made (HAR), plus failed ones"),
     ("downloads", "", "files the browser downloaded, with paths"),
     ("console", "", "console output and uncaught exceptions from the page"),
+    ("events", "n?", "what happened in all tabs, oldest first; each answer begins with what is new in it"),
     ("fetch", "url", "GET a URL with the session cookies; the tab never moves"),
     ("memory", "key?, value|append|delete", "persisted JSON store that survives restarts; reads without value/append/delete"),
     ("history", "n?", "your last actions + the repetition (loop) signal"),
@@ -690,7 +691,6 @@ impl Hub {
         }
         told.extend(hands.told(&client.id));
         if let Some(inst) = self.state().instance() {
-            told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
             told.extend(inst.cdp().together().news(&client.id));
         }
         if let Some(site) = guard.as_ref().and_then(|(_, g)| g.unnamed()) {
@@ -706,6 +706,9 @@ impl Hub {
         if call.action != "stop" {
             // Who asked for the console has them.
             told.extend(net::errors::since(self.state()).await.filter(|_| call.action != "console"));
+            let others: std::collections::HashSet<String> = self.tabs.lock().unwrap().iter().filter(|(who, _)| **who != client.id).map(|(_, (_, tab))| tab.clone()).collect();
+            let said = if call.action == "events" { None } else { Some(format!("{}\n{}", reply.output, told.join("\n"))) };
+            told.extend(said.and_then(|said| crate::browser::sight::since(self.state(), &client.id, &others, &said)));
         }
         if !told.is_empty() {
             // After the line that answers, before what the page says.
@@ -920,6 +923,7 @@ impl Hub {
             inst.cdp().leaves(client_id);
         }
         let mine = self.tabs.lock().unwrap().remove(client_id);
+        self.state().ext::<crate::browser::sight::Record>().forget(client_id);
         let owner = self.state().owner.lock().unwrap().owner.clone();
         if let (Some((pid, target)), Some(inst)) = (mine, self.state().instance()) {
             let shared = self.tabs.lock().unwrap().values().any(|(p, t)| *p == pid && *t == target);
@@ -1184,7 +1188,7 @@ pub fn acts_on(session_id: &str, tool: &str, input: &Value) -> Value {
 /// asked at all.
 fn leaves_asleep(call: &Call) -> bool {
     match call.action.as_str() {
-        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "history" | "memory" | "fetch" | "stop" => true,
+        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "events" | "history" | "memory" | "fetch" | "stop" => true,
         "batch" => !call.params.get("film").is_some_and(|f| f != false)
             && call.params.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().all(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && leaves_asleep(&c)))),
         _ => false,
@@ -2075,7 +2079,7 @@ pub fn is_read_only(input: &Value) -> bool {
 pub(crate) fn looks_only(call: &Call) -> bool {
     match call.action.as_str() {
         "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads"
-        | "console" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
+        | "console" | "events" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
         | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read"
         | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),

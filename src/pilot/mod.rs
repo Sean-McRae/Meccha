@@ -533,9 +533,7 @@ impl Drive<'_> {
         if !frames.is_empty() {
             head.insert("frames".into(), json!(frames));
         }
-        let mut told = watch::answered_dialogs(self.state, &self.inst);
-        told.push(format!("--- page ---\n{}", v.show(STATE_BUDGET)));
-        let mut below = told.join("\n");
+        let mut below = format!("--- page ---\n{}", v.show(STATE_BUDGET));
         if v.lines.is_empty() {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
@@ -983,6 +981,8 @@ mod hard;
 mod held;
 #[cfg(test)]
 mod moving;
+#[cfg(test)]
+mod sight;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

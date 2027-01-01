@@ -39,6 +39,7 @@ All notable changes to Meccha, newest first.
 
 ### In the browser
 - **What you write while it works in the browser stops its hands at once.** A list of steps ends between two of them, a long text in the middle, a wait on the spot, and a drag stands still with the button down. The agent reads what you wrote and decides: go on, put it back, or let go there. If you stop it instead, what it was dragging goes back to where it was.
+- **It sees what happens in every tab, also while it thinks.** Each answer begins with what came since the last one: tabs that opened or closed, new titles, dialogs, downloads, sound, messages that were gone again, and what a page asked for.
 
 ### Agents that work together
 - **Others join by themselves.** You no longer have to ask for it: early in a piece of work Meccha looks at it once from outside, and who would bring something the first agent cannot joins. That is nobody for a small task, one where a rule or a place wants a second person or a wrong result would not show, and as many as your model server takes at once where the work has many parts. In long work it looks again, each time after twice as many steps.

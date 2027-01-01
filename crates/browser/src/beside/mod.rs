@@ -393,7 +393,7 @@ pub(crate) fn forward(pid: u32) {
 
 /// What leaves a tab as it is, or goes on in another.
 const LEAVES_ALONE: &[&str] = &[
-    "state", "shot", "decode", "diff", "align", "frames", "focus", "tabs", "apis", "downloads", "console", "fetch", "memory", "history",
+    "state", "shot", "decode", "diff", "align", "frames", "focus", "tabs", "apis", "downloads", "console", "events", "fetch", "memory", "history",
     "handoff", "heartbeat", "observer_note", "help", "find", "read", "wait", "switch", "screenshot", "save_as_pdf", "find_elements",
     "search_page", "dropdown_options", "element_bounds", "wait_for_visual_change", "read_file", "write_file", "replace_file", "dialog_mode",
     "done", "show_window",

@@ -130,6 +130,8 @@ Eyes:
   captured passively the whole session (not an on-demand query) — `js` can evaluate anything but
   can't show you what the page itself already logged. A second tab's output starts with the first
   `console` call there (which also returns what it had logged so far).
+- `events` (GET /events) `{n?}` — what happened in all tabs, oldest first. Every answer begins with what is new
+  in it since the last one ("Since the last answer:"); words in quotes there are the page's.
 - `fetch` (GET /fetch) `{url: ...}` — background HTTP GET with the browser's cookie jar
   (httpOnly included), server-side so CORS never applies: returns {status, url (after
   redirects), content_type, body (truncated at 200 KB), truncated}. The tab NEVER moves — poll

@@ -3,6 +3,7 @@
 //! page answered, a grid standing as it does on the page.
 
 use crate::browser::input::secret::DOTS;
+use crate::browser::sight::HEAD;
 use crate::pilot::page::FILLED;
 use crate::pilot::watch::{fact, Answer, Fact};
 use crate::theme;
@@ -172,6 +173,7 @@ pub fn action_phrase(input: &Value) -> String {
         "apis" => "List the page's requests".into(),
         "console" => "Read the page's console".into(),
         "downloads" => "List the downloads".into(),
+        "events" => "See what happened in all tabs".into(),
         "history" => "Look at the last steps".into(),
         "fetch" => with("Fetch", s("url").map(place)),
         "handoff" => with("Hand the browser to", s("to").map(str::to_string)),
@@ -212,6 +214,8 @@ struct Told<'a> {
     /// The browser itself was opened anew.
     reopened: Option<&'a str>,
     facts: Vec<Fact>,
+    /// What happened besides, in this tab or another ([`HEAD`]).
+    besides: Vec<&'a str>,
     /// The page put something else into a field than was typed.
     differs: Vec<String>,
     options: Option<&'a str>,
@@ -273,8 +277,12 @@ impl<'a> Told<'a> {
                 t.shown.push(l);
             } else if !head {
                 t.rest.push(l);
-            } else if let Some(f) = fact(l) {
+            } else if l == HEAD || l.starts_with("… ") && l.ends_with(" shows them)") {
+                // Its lines follow, or are the agent's to ask for.
+            } else if let Some(f) = fact(l.strip_prefix("- this tab: ").unwrap_or(l)) {
                 t.facts.push(f);
+            } else if let Some(what) = l.strip_prefix("- ") {
+                t.besides.push(what);
             } else if let Some(at) = l.strip_prefix("now at ") {
                 t.moved = Some(at);
             } else if l.starts_with(crate::tools::browser::REOPENED) {
@@ -431,6 +439,11 @@ fn came_to(call: &Call, named: bool, t: &Told, width: usize, more: bool) -> (Vec
             let files = t.answer.get("downloads").and_then(Value::as_array).cloned().unwrap_or_default();
             (list(files.iter().filter_map(|f| f.get("path")?.as_str()).map(|p| file_name(p).to_string()).collect(), "No downloads"), true)
         }
+        "events" => {
+            let all = t.answer.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+            let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            (list(all.iter().rev().map(|v| format!("{} · {}", s(v, "where"), s(v, "what"))).collect(), "Nothing happened"), true)
+        }
         "console" => {
             let lines = t.answer.get("console").and_then(Value::as_array).map_or(0, Vec::len);
             (one(if lines == 0 { "Nothing logged".into() } else { count(lines, "line") }), true)
@@ -582,6 +595,10 @@ pub fn result_rows(input: &Value, output: &str, is_error: bool, width: usize, mo
         rows.push(muted(&format!("{} failed", count(failed - FAILED, "more request"))));
     }
     rows.extend(t.differs.iter().map(|d| muted(d)));
+    rows.extend(t.besides.iter().take(if more { 24 } else { 2 }).map(|b| muted(&capital(b.strip_prefix("this tab: ").unwrap_or(b)))));
+    if t.besides.len() > 2 && !more {
+        rows.push(muted(&theme::more_lines(t.besides.len() - 2)));
+    }
     if t.page.is_some_and(|(_, at)| at == EMPTY) {
         rows.push(muted("An empty tab"));
     } else if let Some((title, at)) = t.page {
@@ -810,6 +827,14 @@ mod tests {
         let rows = rows(fill, out, false);
         assert_eq!(rows[0], "⚠ The site asked \"Pay $67?\" · answered OK");
         assert_eq!(rows[1..], ["Card declined", "Email: a@ · invalid", "Thank you"], "what the call set itself is no news");
+    }
+
+    #[test]
+    fn what_happened_besides_is_shown_by_its_tab() {
+        let out = "{\"ok\":true}\n\
+            Since the last answer:\n- this tab: alert dialog \"Saved\", answered OK (4 s ago)\n- tab 3F2A \"Inbox\": opened\n- this tab: came and went: \"One\"\n- this tab: came and went: \"Two\"\n\
+            no visible change";
+        assert_eq!(rows(json!({"action": "send_keys", "keys": "Tab"}), out, false), ["⚠ The site said \"Saved\"", "Tab 3F2A \"Inbox\": opened", "Came and went: \"One\"", crate::theme::more_lines(1).as_str()]);
     }
 
     #[test]

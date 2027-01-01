@@ -36,6 +36,7 @@ pub fn endpoint_doc(key: &str) -> &'static str {
         "GET /apis" => "HTTPS requests recorded in the session HAR (API calls the page made)",
         "GET /downloads" => "files the browser downloaded this session, with paths",
         "GET /console" => "console.log/warn/error and uncaught exceptions captured from the page",
+        "GET /events" => "what happened in all tabs, oldest first: tabs, titles, dialogs, downloads, sound, texts that came and went; ?n= the last ones",
         "POST /js" => {
             "{code, frame_id?} -> evaluate JS in the main document or inside that frame (isolated world; DOM \
              yes, page globals no)"

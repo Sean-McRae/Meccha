@@ -95,10 +95,10 @@ fn dialog(d: &Value) -> String {
     format!("{} dialog \"{}\"", s(d, "/type"), super::page::cap(&super::page::squash(s(d, "/message")), 400))
 }
 
-/// The dialogs answered by themselves that nobody was told of yet.
-pub fn answered_dialogs(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<String> {
+/// The dialogs of a tab answered by themselves that nobody was told of yet.
+fn answered_dialogs(state: &DaemonState, inst: &Arc<BrowserInstance>, here: &str) -> Vec<String> {
     let how = |d: &Value| if s(d, "/resolved") == "accept" { "answered OK" } else { "dismissed" };
-    dialogs::take_answered(state, inst).iter().map(|d| format!("{}, {}", dialog(d), how(d))).collect()
+    dialogs::take_answered(state, inst, here).iter().map(|d| format!("{}, {}", dialog(d), how(d))).collect()
 }
 
 /// One of the lines [`Watch::facts`] tells the agent, taken apart again for
@@ -130,8 +130,8 @@ pub fn fact(line: &str) -> Option<Fact> {
     if let Some((kind, rest)) = line.split_once(" dialog \"").filter(|(k, _)| k.bytes().all(|b| b.is_ascii_lowercase())) {
         let (text, how) = rest.rsplit_once('"')?;
         let answer = match how {
-            ", answered OK" => Answer::Ok,
-            ", dismissed" => Answer::Dismissed,
+            h if h.starts_with(", answered OK") => Answer::Ok,
+            h if h.starts_with(", dismissed") => Answer::Dismissed,
             _ => Answer::Open,
         };
         return Some(Fact::Dialog { kind: kind.into(), text: text.into(), answer });
@@ -483,7 +483,7 @@ impl Watch {
     /// The facts worth telling, one per line.
     pub async fn facts(&mut self, state: &DaemonState) -> Vec<String> {
         self.drain();
-        let mut out = answered_dialogs(state, &self.inst);
+        let mut out = answered_dialogs(state, &self.inst, self.page.target_id());
         if let Some(d) = dialogs::pending_dialog(state, &self.inst).filter(|d| !d.is_null()) {
             out.push(format!("{} is open and blocks the page: resolve_dialog{{accept,text?}}", dialog(&d)));
         }
@@ -631,6 +631,7 @@ mod tests {
         let line = format!("{}, answered OK", dialog(&d));
         assert_eq!(line.lines().count(), 1, "a page cannot end the line");
         assert_eq!(fact(&line), Some(Fact::Dialog { kind: "confirm".into(), text: "Pay \"67\"? --- page ---".into(), answer: Answer::Ok }));
+        assert_eq!(fact("alert dialog \"Saved\", answered OK (2 times) (4 s ago)"), Some(Fact::Dialog { kind: "alert".into(), text: "Saved".into(), answer: Answer::Ok }));
         assert_eq!(fact("downloaded /tmp/a b.pdf"), Some(Fact::Saved("/tmp/a b.pdf".into())));
         assert_eq!(fact("POST /pay answered 507 : full"), Some(Fact::Failed("POST /pay answered 507 : full".into())));
         assert_eq!(fact("script error: Boom"), Some(Fact::ScriptError("Boom".into())));

@@ -50,7 +50,7 @@ pub enum Does {
 /// nothing is known.
 pub fn does(action: &str) -> Option<Does> {
     Some(match action {
-        "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads" | "console" | "history" | "heartbeat" | "screenshot" | "viewport_size"
+        "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads" | "console" | "events" | "history" | "heartbeat" | "screenshot" | "viewport_size"
         | "element_bounds" | "find_text" | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read" | "scroll" | "mouse_wheel" | "mouse_move" | "extract" => Does::Looks,
         "navigate" | "go_back" | "search" | "switch" | "close" | "start" => Does::Goes,
         "input" => Does::Writes,

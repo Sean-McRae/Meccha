@@ -207,6 +207,7 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/apis", "apis", true, "net"),
     r("GET", "/downloads", "downloads", true, "net"),
     r("GET", "/console", "console_log", true, "net"),
+    r("GET", "/events", "events", true, "net"),
     r("POST", "/js", "js", true, "net"),
     r("GET", "/tabs", "tabs", true, "net"),
     r("GET", "/frames", "frames", true, "net"),
@@ -365,7 +366,7 @@ mod tests {
         let names = endpoint_names();
         assert_eq!(names.first().unwrap(), "POST /start");
         assert_eq!(names.last().unwrap(), "POST /stop");
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         assert_eq!(Request::new("POST", "/act").json_body().unwrap(), Map::new());
         let mut r = Request::new("POST", "/act");
         r.body = Some(b"null".to_vec());

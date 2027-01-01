@@ -22,7 +22,7 @@ use std::time::Duration;
 pub(super) const WHO_JS: &str = include_str!("who.js");
 const HEARD_JS: &str = include_str!("heard.js");
 /// The isolated world of every document the listener lives in.
-const WORLD: &str = "meccha-ear";
+pub(crate) const WORLD: &str = "meccha-ear";
 /// A page that is busy gets this long to say what it got.
 const PATIENCE: Duration = Duration::from_secs(3);
 
