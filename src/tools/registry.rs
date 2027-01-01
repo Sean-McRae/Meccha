@@ -564,8 +564,10 @@ fn tier_name(raw: &str) -> Option<String> {
     }
 }
 
-/// Never deferred: without them nothing else can be found or used.
-const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
+/// Never deferred: without them nothing else can be found or used, and who
+/// has others at work beside it can write to them (only those are offered
+/// Tell): looked for first, the word comes late or never.
+const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash", super::tell::TOOL];
 /// Extension tools every model has at hand from the start, whatever its
 /// window: they are how it sees and measures its work.
 const AT_HAND: &[&str] = &["Compare"];
@@ -1172,6 +1174,18 @@ mod tests {
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
+    }
+
+    #[test]
+    fn whoever_has_others_beside_it_finds_the_way_to_write_to_them_in_its_list() {
+        // The smallest list there is, and an agent that begins with few tools.
+        let tier = crate::models::tier::TierSpec { keep_tools: vec!["Read".into()], keep_only: true, ..Default::default() };
+        let mut profile = ToolSettings::default().resolve("any-model");
+        profile.starts_with(&["Read".into()], &defs());
+        let waits = |name: &str| profile.deferred(defs().iter().find(|def| def.name == name).unwrap(), &tier, 0);
+        assert!(!waits("Tell") && !waits("Read") && waits("Glob"));
+        // The other way, for long threads, names this one.
+        assert!(defs().iter().find(|def| def.name == "Talk").unwrap().description.contains("Tell is the way"));
     }
 
     #[test]

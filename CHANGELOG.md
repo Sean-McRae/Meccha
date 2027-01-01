@@ -10,6 +10,9 @@ All notable changes to Meccha, newest first.
 - **The brain opens without a hitch.** The first time, the whole window stood still for up to a third of a second while its picture was prepared. Now the graphics card does that beside it.
 - **What you write while a command runs reaches Meccha sooner.** It waits half as long for the command to end by itself.
 
+### Looking things up
+- **No crash when two pages share the answer.** If one page had the name and another the matter, the look beside the work ended without a word. Now both are read.
+
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
@@ -20,6 +23,7 @@ All notable changes to Meccha, newest first.
 - **The lead goes on meanwhile.** With some models it stood behind thousands of helpers in a line that had nothing at its end, for twelve seconds at a time.
 
 ### Agents that work together
+- **Writing to a colleague is always at hand.** With some models the way to do it had to be looked for first, and a second one, meant for long threads, was found in its place. One agent knew what its colleague was waiting for and looked for ten minutes for a way to say it.
 - **Whoever waits for a colleague can call them by name.** Only the long id was known there, so an agent that waited for "h1" was told that nobody of that name was at work.
 
 ### Memory

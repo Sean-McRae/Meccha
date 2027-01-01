@@ -755,6 +755,10 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String]
         // Those that say the most of what was asked, and none that is about
         // something else; of two that say as much, the one named earlier.
         let mut good: Vec<&(usize, [f64; 2], String)> = read.iter().filter(|r| r.0 < given || (r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6)).collect();
+        // One has the name and another the matter: then both are told.
+        if good.is_empty() {
+            good = read.iter().filter(|r| r.1[0] >= most[0] || r.1[1] >= most[1]).collect();
+        }
         good.sort_by(|a, b| b.1[0].total_cmp(&a.1[0]).then(b.1[1].total_cmp(&a.1[1])));
         good.truncate(READ);
         good.sort_by_key(|g| g.0);
@@ -2451,6 +2455,27 @@ pub(crate) mod tests {
         read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &[], false, &at).await;
         let told = board.state.lock().unwrap().parts[0].now.clone().unwrap().0;
         assert!(told.contains("It grinds finer") && !told.contains("latest.release()") && !told.contains("version of a tool"), "{told}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_with_the_name_and_one_with_the_matter_are_both_told() {
+        let dir = tempfile::tempdir().unwrap();
+        set_web(dir.path(), Arc::new(|name, input| {
+            let url = input["url"].as_str().unwrap_or("").to_string();
+            let output = match name {
+                "WebSearch" => "Search results for: x\n\n1. One\n   https://a.example/one\n   Quernstone\n   via x\n\n2. Two\n   https://b.example/two\n   Quernstone\n   via x\n".to_string(),
+                "WebFetch" if url.contains("a.example") => format!("URL: {url}\n\nQuernstone is a mill that stands by the river."),
+                "WebFetch" => format!("URL: {url}\n\nThe latest release version is in the changelog."),
+                _ => return None,
+            };
+            Some(Box::pin(async move { ToolOutcome::ok(output) }))
+        }));
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
+        let board = Board::new("m", false, 200_000, Vec::new(), true);
+        let at = board.part(LOOKS, "", "");
+        read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &[], false, &at).await;
+        let told = board.state.lock().unwrap().parts[0].now.clone().unwrap().0;
+        assert!(told.contains("stands by the river") && told.contains("in the changelog"), "{told}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

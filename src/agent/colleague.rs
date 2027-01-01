@@ -131,10 +131,8 @@ impl Agent {
         let name = crate::tools::tell::name_of(&id).unwrap_or_else(|| "A colleague".into());
         self.emit_tx(tx, AgentEvent::Notice(format!("{name} joins: a second mind on the same work")));
         // At hand from the next step on: looked for first, it costs one.
-        for tool in [crate::tools::tell::TOOL, "AgentWait"] {
-            self.state.loaded_tools.lock().unwrap().insert(tool.into());
-            self.listed_tools.insert(tool.into());
-        }
+        self.state.loaded_tools.lock().unwrap().insert("AgentWait".into());
+        self.listed_tools.insert("AgentWait".into());
         self.push_harness_message(
             tx,
             format!("<a_colleague_joins>\n{name} works on this with you from now on. It knows the task and what you did last, not what you think of it, and sees it with its own eyes. It can be where you cannot, take a part, find your answer again without knowing it, and bring in others. Tell reaches it: say what you would be glad of, and what you find that changes its work. Go on meanwhile; what it finds comes to you. What is closed to one of you may be open to the other by its own rules; neither takes what lies behind it from the keeper's files, program or memory. Hold no answer back for it: what you have and have checked goes to its place at once, and what it finds after that is put right then.\n</a_colleague_joins>"),
