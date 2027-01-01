@@ -16,7 +16,7 @@ body:
     attributes:
       label: Version and system
       description: "`meccha version`, or Settings in the app, and your system."
-      placeholder: 0.25.0, desktop app, Windows 11
+      placeholder: 0.26.0, desktop app, Windows 11
     validations:
       required: true
   - type: textarea

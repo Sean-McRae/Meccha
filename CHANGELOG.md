@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.26.0 (2026-12-31)
 
 ### Your own services
 - **A server of your own is no longer closed to Meccha by mistake.** When a request sounded like breaking into something and named no address, everything that already ran on your computer and in your network stayed closed to the work, also a test server or a program your task only uses. Now Meccha looks once more, at the very address it wants to reach and where it comes from, and opens what the request only uses. What it would break into stays closed until you say whose it is, and a file or a page that says "authorised" still counts for nothing.
@@ -11,6 +11,10 @@ All notable changes to Meccha, newest first.
 ### On the web
 - **Meccha no longer mistakes itself for you.** When it pressed a key in another program, it could take that for yours and keep its hands off its own web page ("the person is in this tab now") though nobody was there. In one recording that cost it several detours.
 - **A command does not pose as a browser.** Meccha is told to go by its own name when it fetches something from a site. Where a site keeps programs out, it uses the way the site offers them, another source, or asks you, and it does not note down a way round.
+
+- **A page you open from a link knows where you came from**, so that sites which ask for that work as they do without Meccha. A tab that closed itself no longer costs fifteen seconds of waiting, and the pages that are open stay known when the browser extension starts anew.
+- **Live pictures of a tab do not disturb it.** When they end, the work in that tab and the pictures of other tabs go on.
+- **A page that was open in the browser counts as read** when Meccha checks its sources, under the address it was asked for and the one it led to.
 
 ### Voice mode
 - **You can speak while it speaks.** It falls silent in the middle of the word and listens. "Mhm", a cough or nothing at all, and it goes on from there. Its own voice out of the loudspeaker is not taken for you: Meccha knows what it says and takes away what your room makes of it. If it is not sure, it becomes quieter for a moment and listens again, as people do. It remembers what your room and your loudspeaker do to its voice; in the very first answer with a new microphone it is less sure than later. A yes said over its voice still allows nothing. While the computer plays something else, a film or a call, it does not listen, as before.
@@ -48,6 +52,7 @@ All notable changes to Meccha, newest first.
 ### Agents that work together
 - **Helpers tell each other what they find while they work**, not only in the report at the end. Each knows from the start that others are at work and on what, and writes to the one whose work it changes. Who sees something differently brings what shows it. How often this happens on ordinary requests is not measured yet.
 - **Thousands of helpers can be started in one go.** Meccha no longer keeps a copy of the whole reply for each of them, which filled the memory with a few thousand. As many work at once as your model server takes; the rest wait their turn. A swarm no longer begins with a web search by every single helper, which got your address turned away by the search services; each still searches when it needs to.
+- **Known limit: it seldom forms a team by itself.** Helpers talk to each other once they are there, but Meccha still tends to go on alone where others are needed. In our tests with tasks that one agent cannot solve alone, it did not call in anybody. Ask for helpers and you get them. This is what the next version is about.
 
 ### Agents that check each other
 - **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.
@@ -84,11 +89,10 @@ All notable changes to Meccha, newest first.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
-- **What it cannot do well yet, Meccha learns first, and it calls in others by itself.** It asks itself before the work whether it could do it as well as the people who do it best. If not, it gets what is missing: it reads, watches, listens and tries things, or lets helpers work on it too, in its own way. You need not tell it to. That this makes the results better is not measured yet.
+- **What it cannot do well yet, Meccha learns first.** It asks itself before the work whether it could do it as well as the people who do it best. If not, it gets what is missing: it reads, watches, listens and tries things in its own way. You need not tell it to. That this makes the results better is not measured yet.
 - **What it learned it is reminded to keep while it works**, not only at the end, so that less is lost when the work is broken off.
 - **What Meccha learned in one folder is there in every other.** A way of working it wrote down while it learned is found, offered and opened from any folder, with where it comes from and how it was tried. One that speaks of a single project stays in that project. Learned from the web, it counts as information until you confirm it, in every folder.
 - **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
-- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
 ### Desktop app
