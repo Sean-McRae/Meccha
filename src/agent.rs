@@ -1016,6 +1016,15 @@ fn waits_first(name: &str, input: &Value) -> bool {
     }
 }
 
+/// The command does nothing but let time pass: nothing is lost when it ends
+/// sooner.
+pub(crate) fn only_waits(command: &str) -> bool {
+    let idle = |part: &crate::shell::Segment| {
+        !part.writes_file() && !part.raw.contains(['$', '`']) && part.assignments.is_empty() && part.words.first().is_some_and(|word| ["sleep", "echo", "true", ":"].contains(&word.as_str()))
+    };
+    waits_first("Bash", &json!({"command": command})) && crate::shell::parse(command).is_some_and(|parts| parts.iter().all(idle))
+}
+
 /// How many of the calls at the front of `calls` run at once. Neighbours that
 /// only read do; any other call runs alone, after what comes before it and
 /// before what comes after. From the first Agent call on everything does:
@@ -7700,7 +7709,7 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
             return Ok(format!("Queued background agent {id} ({description}).\n\n[agent_id: {id}]"));
         }
         return Ok(format!(
-            "Queued background agent {id} ({description}). The model server runs {slots} at a time and every slot is busy (one is yours), so it starts only when a slot frees: at the latest when you call AgentWait, which lends it your slot, or when your turn ends. If you need its result to go on, call AgentWait now; otherwise keep working and expect the report later, as an <agent-report id=\"{id}\"> message. TaskStop cancels it.\n\n[agent_id: {id}]"
+            "Queued background agent {id} ({description}). The model server runs {slots} at a time and every slot is busy (one is yours), so it starts only when a slot frees: at the latest when you call AgentWait, which lends it your slot, or when your turn ends. If you need its result to go on, call AgentWait now; otherwise keep working and expect the report later, as an <agent-report id=\"{id}\"> message. TaskStop cancels it. If you have an answer already, put it where it belongs now: what the report changes is put right then.\n\n[agent_id: {id}]"
         ));
     }
     // Said often enough: thousands of these would fill the talk.
@@ -7708,7 +7717,7 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
         return Ok(format!("Started background agent {id} ({description}).\n\n[agent_id: {id}]"));
     }
     Ok(format!(
-        "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it.\n\n[agent_id: {id}]"
+        "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it. If you have an answer already, put it where it belongs now: what the report changes is put right then.\n\n[agent_id: {id}]"
     ))
 }
 

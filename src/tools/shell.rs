@@ -684,6 +684,11 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let limit = if ctx.long_goes_on { Duration::MAX } else { Duration::from_millis(timeout_ms) };
     let mut progress = crate::clock::Progress::default();
     let mut looked = began;
+    // Who only lets time pass waits for somebody: a word or a report from
+    // them ends it.
+    let others = &ctx.state.background_agents;
+    let (waits, works) = (crate::agent::only_waits(command), others.more_than(&ctx.session_id, 0));
+    let mut heard = false;
     let waited = tokio::time::timeout(limit, async {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut shown: Vec<String> = Vec::new();
@@ -691,6 +696,15 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         loop {
             tokio::select! {
                 exit = child.wait() => break Some(exit),
+                _ = async {
+                    tokio::select! {
+                        _ = super::tell::came(&ctx.session_id) => {}
+                        _ = others.wait_any(&ctx.session_id), if works => {}
+                    }
+                }, if waits => {
+                    heard = true;
+                    break None;
+                }
                 // Something the person wrote goes to the model now, not when
                 // a long command is over.
                 _ = crate::agent::person_wrote(ctx), if written.is_none() => written = Some(tokio::time::Instant::now() + STEER_GRACE),
@@ -732,7 +746,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     if live.is_some() {
         *PARTIAL_OUTPUT.lock().unwrap() = None;
     }
-    if let Ok(None) = waited {
+    if matches!(waited, Ok(None)) && !heard {
         if let Ok((id, log)) = new_task(ctx) {
             group.finished = true;
             let so_far = {
@@ -800,6 +814,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             out
         }
         Ok(Some(Err(err))) => ToolOutcome::err(format!("Command failed to run: {err}")),
+        Ok(None) if heard => ToolOutcome::ok(format!("Waited {} s. The rest was left out: an agent you work with wrote to you or is done, and that follows.", began.elapsed().as_secs())),
         // Nowhere to put a background task's log.
         Ok(None) => ToolOutcome::err("The person wrote to you while the command ran, and it could not go on in the background, so it was stopped."),
         Err(_) => {

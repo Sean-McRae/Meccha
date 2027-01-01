@@ -942,6 +942,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_word_ends_a_command_that_only_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, ids, _at) = some(1);
+        let run = |command: &str| {
+            let (ctx, input) = (context(dir.path(), &main), json!({"command": command}));
+            async move { crate::tools::execute_tool(&ctx, "Bash", &input).await }
+        };
+        let writes = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            say(&ids[0], "main", "the last slip says Bruno").unwrap();
+        };
+        let (got, _) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run("sleep 60; echo waited"), writes) }).await.expect("the word ends it");
+        assert!(!got.is_error && got.output.contains("The rest was left out"), "{}", got.output);
+        // It is still to be read, and work is not cut short by it.
+        let got = run("sleep 1; echo done > made.txt; cat made.txt").await;
+        assert!(got.output.contains("done"), "{}", got.output);
+        assert_eq!(texts(&main), ["the last slip says Bruno"]);
+        for (command, waits) in [("sleep 5", true), ("sleep 5 && echo \"over\"", true), ("sleep 5; cat log", false), ("sleep 5; echo x > y", false), ("echo $(make); sleep 5", false), ("echo x", false)] {
+            assert_eq!(crate::agent::only_waits(command), waits, "{command}");
+        }
+    }
+
+    #[tokio::test]
     async fn nobody_waits_for_a_first_view_that_cannot_come() {
         let dir = tempfile::tempdir().unwrap();
         let (main, ids, mut at) = some(3);
