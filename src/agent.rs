@@ -382,6 +382,10 @@ pub struct Agent {
     colleague: Option<String>,
     /// Whether anybody does: not where a test counts the requests.
     takes_colleagues: bool,
+    /// The look from outside that says whether somebody should join, and the
+    /// step of the last one.
+    colleague_look: tokio::task::JoinSet<Option<String>>,
+    looked_at: usize,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
     /// The mission, todos and tasks as they stood when each prompt was sent,
@@ -1112,6 +1116,8 @@ impl Agent {
             their_words: false,
             colleague: None,
             takes_colleagues: !cfg!(test),
+            colleague_look: Default::default(),
+            looked_at: 0,
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
@@ -4936,6 +4942,8 @@ impl Agent {
         let mut citations_checked = false;
         let turn_start = self.messages.len();
         self.colleague = None;
+        self.colleague_look = Default::default();
+        self.looked_at = 0;
         // What has to be looked up on the way, and what goes on for it.
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
         let mut on_the_way = crate::first_look::moments::Beside::default();
@@ -7678,7 +7686,9 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
         Some(Value::String(one)) if !one.trim().is_empty() => Some(vec![one.trim().to_string()]),
         _ => None,
     }
-    .filter(|ids: &Vec<String>| !ids.is_empty());
+    .filter(|ids: &Vec<String>| !ids.is_empty())
+    // Agents know each other by their names.
+    .map(|ids| ids.into_iter().map(|one| crate::tools::tell::id_of(&parent, &one).unwrap_or(one)).collect());
     let targets: Vec<String> = match &requested {
         Some(ids) => ids.clone(),
         None => background.running(&parent).into_iter().map(|(id, _)| id).collect(),

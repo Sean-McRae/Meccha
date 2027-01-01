@@ -248,6 +248,12 @@ pub fn name_of(id: &str) -> Option<String> {
     team().get(id).map(|m| m.name.clone())
 }
 
+/// Whom `me` means by a name.
+pub fn id_of(me: &str, name: &str) -> Option<String> {
+    let team = team();
+    whom(&team, me, name).ok().filter(|ids| ids.len() == 1).and_then(|ids| ids.into_iter().next())
+}
+
 /// The turn of the agent a person talks to is over, and with it the work.
 pub fn over(id: &str) {
     if top(id) == id {

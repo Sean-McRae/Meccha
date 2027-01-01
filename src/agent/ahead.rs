@@ -303,6 +303,8 @@ impl Agent {
             their_words: false,
             colleague: None,
             takes_colleagues: false,
+            colleague_look: Default::default(),
+            looked_at: 0,
             sent_init: true,
             event_tx,
             prompt_states: Vec::new(),
