@@ -523,6 +523,8 @@ struct SessionInner {
     pub(crate) instructions: Vec<(String, String, String)>,
     /// What this turn's checks last said: label → (passed, episode id).
     outcomes: BTreeMap<String, (bool, String)>,
+    /// One of them passed since [`SessionMemory::proved`] was asked.
+    passed: bool,
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
@@ -629,7 +631,9 @@ impl SessionMemory {
     pub fn note_outcome(&self, label: &str, passed: bool, event: &str) {
         let label = normalize_command(label);
         if !label.is_empty() {
-            self.inner.lock().unwrap().outcomes.insert(label, (passed, event.to_string()));
+            let mut inner = self.inner.lock().unwrap();
+            inner.passed |= passed;
+            inner.outcomes.insert(label, (passed, event.to_string()));
         }
     }
 
@@ -637,8 +641,18 @@ impl SessionMemory {
         std::mem::take(&mut self.inner.lock().unwrap().mended)
     }
 
+    /// What this turn's checks prove so far, once after each that passed:
+    /// nothing while another one fails.
+    pub(crate) fn proved(&self) -> Option<Vec<String>> {
+        let mut inner = self.inner.lock().unwrap();
+        let passed = std::mem::take(&mut inner.passed);
+        (passed && inner.outcomes.values().all(|(passed, _)| *passed)).then(|| credit::proof(&inner.outcomes))
+    }
+
     pub(crate) fn take_outcomes(&self) -> BTreeMap<String, (bool, String)> {
-        std::mem::take(&mut self.inner.lock().unwrap().outcomes)
+        let mut inner = self.inner.lock().unwrap();
+        inner.passed = false;
+        std::mem::take(&mut inner.outcomes)
     }
 
     fn mark_acted(&self) {

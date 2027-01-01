@@ -536,3 +536,80 @@ async fn the_notes_take_a_quarter_of_any_window_and_none_is_lost() {
         assert!(agent.messages[0].text().contains("N1 the ladder"), "{}", agent.messages[0].text());
     }
 }
+
+/// Work with a check that passes (`ctest` counts as one) or fails.
+fn shell(command: &str) -> Reply {
+    Reply::Tool { name: "Bash".into(), input: json!({"command": command}) }
+}
+
+const PASSES: &str = "ctest() { true; }; ctest";
+const FAILS: &str = "ctest() { false; }; ctest";
+const GLAZE: &str = "Glaze the small clay bowl for the market stall.";
+
+/// A run that is killed, or whose time is up, never comes to its end. What a
+/// check proved on the way is kept by then, and the next one that does such
+/// work is given it, and told that the end is not known.
+#[tokio::test]
+async fn what_a_check_proved_is_kept_while_the_work_goes_on() {
+    use crate::memory::methods;
+    let dir = tempfile::tempdir().unwrap();
+    let never = Reply::Paced { open: None, pieces: Vec::new() };
+    let server = MockServer::start(vec![shell("echo ash > glaze.txt"), shell("cat no-recipe.txt"), shell("echo bowl >> glaze.txt"), shell(PASSES), never]).await;
+    let mut agent = session_agent(dir.path(), &server.url, 200_000);
+    let root = methods::root(&agent.runtime.config_dir);
+    let kept = async {
+        while methods::all(&root).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = agent.run_turn(GLAZE, &None) => panic!("its last answer never comes"),
+        done = tokio::time::timeout(std::time::Duration::from_secs(60), kept) => done.expect("nothing is kept until the end of the work"),
+    }
+    drop(agent);
+    let all = methods::all(&root);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let told = methods::block(&all[0]);
+    assert!(told.contains("1. ran `echo ash > glaze.txt`") && told.contains("Did not work: ran `cat no-recipe.txt`") && told.contains("Proved by: tests"), "{told}");
+    assert!(told.contains("how it ended is not known"), "{told}");
+
+    // The next one is told, and its finished work takes the place of the other.
+    let server = MockServer::start(vec![shell("echo ash > a.txt"), shell(PASSES), shell("echo salt > b.txt"), shell(PASSES), shell("echo lime > c.txt"), shell(PASSES), Reply::Text("It shines.".into())]).await;
+    let mut agent = session_agent(dir.path(), &server.url, 200_000);
+    let result = agent.run_turn(GLAZE, &None).await;
+    assert_eq!(result.subtype, "success", "{}", result.result);
+    assert!(server.bodies.lock().unwrap()[0]["messages"].to_string().contains("how it ended is not known"));
+    let all = methods::all(&root);
+    assert_eq!(all.len(), 1, "kept once, not at every check: {all:?}");
+    let told = methods::block(&all[0]);
+    assert!(all[0].steps.len() == 6 && told.contains("lime > c.txt") && !told.contains("is not known"), "{told}");
+}
+
+/// What counts as worth keeping stays: work whose checks fail at its end is
+/// no way that worked, though one of them had passed before.
+#[tokio::test]
+async fn work_that_ends_with_a_failed_check_leaves_no_way_that_worked() {
+    use crate::memory::methods;
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![shell("echo ash > a.txt"), shell("echo salt > b.txt"), shell(PASSES), shell("echo lime > c.txt"), shell(FAILS), Reply::Text("It cracked.".into())]).await;
+    let mut agent = session_agent(dir.path(), &server.url, 200_000);
+    agent.run_turn(GLAZE, &None).await;
+    let all = methods::all(&methods::root(&agent.runtime.config_dir));
+    assert!(all.is_empty(), "{all:?}");
+}
+
+/// What was done before the conversation was summed up is a part of the way.
+#[tokio::test]
+async fn the_way_is_whole_after_the_conversation_was_summed_up() {
+    use crate::memory::methods;
+    let dir = tempfile::tempdir().unwrap();
+    let handoff = Reply::Tool { name: "Handoff".into(), input: json!({"summary": "The ash is on, the lime is not."}) };
+    let server = MockServer::start(vec![shell("echo ash > a.txt"), shell("echo salt > b.txt"), handoff, shell("echo lime > c.txt"), shell("echo fire > d.txt"), shell(PASSES), Reply::Text("It shines.".into())]).await;
+    let mut agent = session_agent(dir.path(), &server.url, 200_000);
+    let result = agent.run_turn(GLAZE, &None).await;
+    assert_eq!(result.result, "It shines.");
+    assert!(agent.messages[0].text().contains("The ash is on, the lime is not."), "it was summed up");
+    let all = methods::all(&methods::root(&agent.runtime.config_dir));
+    let steps = all.iter().flat_map(|m| m.steps.clone()).collect::<Vec<_>>().join("\n");
+    assert!(all.len() == 1 && ["ash", "salt", "lime", "fire"].iter().all(|what| steps.contains(what)), "{steps}");
+}

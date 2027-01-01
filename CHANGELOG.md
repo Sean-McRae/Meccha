@@ -7,6 +7,9 @@ All notable changes to Meccha, newest first.
 ### Speed
 - **Long conversations with pictures are not read again for nothing.** When a server took its time over each new picture, Meccha took that for a slow connection and made the older pictures smaller again and again, and each time the server had to read the whole conversation anew, up to a minute. It now goes by what the connection has been seen to carry, with any model and server, and pictures keep their sharpness there too.
 
+### What it learns
+- **What worked is kept while the work goes on.** Meccha wrote down the way to a proven result only when the work had come to its end, so a run that was stopped, killed or out of time left nothing for the next one. Now it does so as soon as a check has passed, still without asking a model. Who gets such work next is told how far it had come and that its end is not known. When a long conversation was summed up on the way, the steps before that are kept too.
+
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.

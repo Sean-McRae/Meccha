@@ -9,6 +9,10 @@
 //! asked, so nothing is invented and nobody waits. At the start of similar
 //! work the closest one is given with the request, once, as information.
 //!
+//! It is written as soon as a check has passed, not at the end: work that is
+//! broken off has none. Until then it says that its end is not known, and
+//! what comes later in the same work takes its place.
+//!
 //! - Files are `<config dir>/memory/methods/<id>.json`, on this machine only,
 //!   with known secrets replaced; `memory.keepMethods: false` turns it off.
 //! - Each use is settled by the checks of the turn that had it; one that
@@ -42,6 +46,9 @@ pub struct Method {
     pub dead_ends: Vec<String>,
     /// What passed.
     pub proof: Vec<String>,
+    /// Noted on the way: the work went on after it.
+    #[serde(default)]
+    pub unfinished: bool,
     #[serde(default)]
     pub seconds: u64,
     #[serde(default)]
@@ -113,57 +120,70 @@ fn step(name: &str, input: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// The steps of one turn, from its messages: what was said about each and
-/// what was done; failed calls apart.
-fn trace(messages: &[Message]) -> (Vec<String>, Vec<String>) {
-    let errors: HashMap<&str, &str> = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            Block::ToolResult { tool_use_id, content, is_error: true } => Some((tool_use_id.as_str(), content.as_str())),
-            _ => None,
-        })
-        .collect();
-    let (mut steps, mut dead_ends): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for message in messages.iter().filter(|m| m.role == "assistant") {
-        let mut said = String::new();
-        let mut did: Vec<String> = Vec::new();
-        for block in &message.content {
-            match block {
-                Block::Text { text } => said = one_line(text, 200),
-                Block::ToolUse { id, name, input } => {
-                    let Some(step) = step(name, input) else { continue };
-                    match errors.get(id.as_str()) {
-                        Some(error) => {
-                            let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                            dead_ends.push(format!("{step}: {}", one_line(line, 120)));
+/// The steps of one turn: what was said about each and what was done; failed
+/// calls apart. Taken down call by call, so that none is missing when the
+/// conversation is summed up.
+#[derive(Default)]
+pub struct Way {
+    steps: Vec<String>,
+    dead_ends: Vec<String>,
+}
+
+impl Way {
+    /// Calls with their results.
+    pub fn add(&mut self, messages: &[Message]) {
+        let errors: HashMap<&str, &str> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, content, is_error: true } => Some((tool_use_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        for message in messages.iter().filter(|m| m.role == "assistant") {
+            let mut said = String::new();
+            let mut did: Vec<String> = Vec::new();
+            for block in &message.content {
+                match block {
+                    Block::Text { text } => said = one_line(text, 200),
+                    Block::ToolUse { id, name, input } => {
+                        let Some(step) = step(name, input) else { continue };
+                        match errors.get(id.as_str()) {
+                            Some(error) => {
+                                let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                                self.dead_ends.push(format!("{step}: {}", one_line(line, 120)));
+                            }
+                            None if !did.contains(&step) => did.push(step),
+                            None => {}
                         }
-                        None if !did.contains(&step) => did.push(step),
-                        None => {}
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if did.is_empty() {
+                continue;
+            }
+            let line = if said.is_empty() { did.join("; ") } else { format!("{said} ({})", did.join("; ")) };
+            if self.steps.last() != Some(&line) {
+                self.steps.push(line);
             }
         }
-        if did.is_empty() {
-            continue;
-        }
-        let line = if said.is_empty() { did.join("; ") } else { format!("{said} ({})", did.join("; ")) };
-        if steps.last() != Some(&line) {
-            steps.push(line);
-        }
     }
-    // The start says how it was found, the end how it was finished.
-    if steps.len() > MAX_STEPS {
-        let skipped = steps.len() - MAX_STEPS + 1;
-        let tail = steps.split_off(steps.len() - MAX_STEPS / 2);
-        steps.truncate(MAX_STEPS / 2 - 1);
-        steps.push(format!("… {skipped} more steps"));
-        steps.extend(tail);
+
+    fn short(&self) -> (Vec<String>, Vec<String>) {
+        let (mut steps, mut dead_ends) = (self.steps.clone(), self.dead_ends.clone());
+        // The start says how it was found, the end how it was finished.
+        if steps.len() > MAX_STEPS {
+            let skipped = steps.len() - MAX_STEPS + 1;
+            let tail = steps.split_off(steps.len() - MAX_STEPS / 2);
+            steps.truncate(MAX_STEPS / 2 - 1);
+            steps.push(format!("… {skipped} more steps"));
+            steps.extend(tail);
+        }
+        dead_ends.dedup();
+        dead_ends.truncate(MAX_DEAD_ENDS);
+        (steps, dead_ends)
     }
-    dead_ends.dedup();
-    dead_ends.truncate(MAX_DEAD_ENDS);
-    (steps, dead_ends)
 }
 
 pub fn all(root: &Path) -> Vec<Method> {
@@ -183,7 +203,9 @@ fn put(root: &Path, method: &Method) {
 
 pub struct Turn<'a> {
     pub request: &'a str,
-    pub messages: &'a [Message],
+    pub way: &'a Way,
+    /// The work goes on.
+    pub unfinished: bool,
     pub proof: Vec<String>,
     pub seconds: u64,
     pub model: &'a str,
@@ -193,7 +215,7 @@ pub struct Turn<'a> {
 /// Keep how a turn's work was done. `None` when it was too little to be a
 /// method.
 pub fn keep(root: &Path, turn: &Turn<'_>) -> Option<Method> {
-    let (steps, dead_ends) = trace(turn.messages);
+    let (steps, dead_ends) = turn.way.short();
     if steps.len() < MIN_STEPS || turn.proof.is_empty() || subject(turn.request).len() < 2 {
         return None;
     }
@@ -201,9 +223,9 @@ pub fn keep(root: &Path, turn: &Turn<'_>) -> Option<Method> {
     let request = safe(&one_line(turn.request, 400));
     let known = all(root);
     // The same work again: the newer way replaces the older, unless that one
-    // got there in fewer steps.
+    // got there in fewer steps. What is not finished replaces only its like.
     let twin = known.iter().find(|m| alike(&subject(&m.request), &subject(&request)) > 0.9 && alike(&subject(&request), &subject(&m.request)) > 0.9);
-    if twin.is_some_and(|t| t.failed == 0 && t.steps.len() <= steps.len()) {
+    if twin.is_some_and(|t| !t.unfinished && (turn.unfinished || t.failed == 0 && t.steps.len() <= steps.len())) {
         return None;
     }
     let method = Method {
@@ -213,6 +235,7 @@ pub fn keep(root: &Path, turn: &Turn<'_>) -> Option<Method> {
         steps: steps.iter().map(|s| safe(s)).collect(),
         dead_ends: dead_ends.iter().map(|s| safe(s)).collect(),
         proof: turn.proof.iter().take(4).map(|p| safe(&one_line(p, 160))).collect(),
+        unfinished: turn.unfinished,
         seconds: turn.seconds,
         model: turn.model.to_string(),
         trust: turn.trust,
@@ -252,7 +275,8 @@ pub fn find(root: &Path, request: &str) -> Option<Method> {
 
 /// The block a request carries.
 pub fn block(method: &Method) -> String {
-    let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::for_another_chat(&method.request));
+    let before = if method.unfinished { "Similar work was begun here before. This was noted on the way, when a real check had passed; how it ended is not known." } else { "Similar work was done here before, and a real check proved it." };
+    let mut out = format!("{before} Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::for_another_chat(&method.request));
     // The agent may have repeated a code the person said, or typed it.
     for (i, step) in method.steps.iter().enumerate() {
         out.push_str(&format!("{}. {}\n", i + 1, super::codes::for_another_chat(step)));
@@ -315,14 +339,20 @@ mod tests {
         ]
     }
 
-    fn turn<'a>(request: &'a str, messages: &'a [Message]) -> Turn<'a> {
-        Turn { request, messages, proof: vec!["Compare out.png with ref/logo.png".into()], seconds: 40, model: "m", trust: Trust::Trusted }
+    fn way(messages: &[Message]) -> Way {
+        let mut way = Way::default();
+        messages.chunks(2).for_each(|batch| way.add(batch));
+        way
+    }
+
+    fn turn<'a>(request: &'a str, way: &'a Way) -> Turn<'a> {
+        Turn { request, way, unfinished: false, proof: vec!["Compare out.png with ref/logo.png".into()], seconds: 40, model: "m", trust: Trust::Trusted }
     }
 
     #[test]
     fn what_worked_is_kept_and_given_to_similar_work_only() {
         let dir = tempfile::tempdir().unwrap();
-        let work = work();
+        let work = way(&work());
         let kept = keep(dir.path(), &turn("draw an exact replica of the old tower logo and save it to /tmp/a/out", &work)).unwrap();
         assert_eq!(kept.steps.len(), 3, "{kept:?}");
         assert_eq!(kept.steps[2], "I draw it from the numbers. (wrote draw.py; Draw the logo)");
@@ -341,7 +371,7 @@ mod tests {
         let mut work = work();
         work.push(said("The code for the door is 4417, I put it on the plan.", vec![call("6", "Write", json!({"file_path": "/x/plan.md", "content": "…"}))]));
         work.push(result("6", "ok", false));
-        let kept = keep(dir.path(), &turn("draw an exact replica of the old tower logo", &work)).unwrap();
+        let kept = keep(dir.path(), &turn("draw an exact replica of the old tower logo", &way(&work))).unwrap();
         let text = block(&kept);
         assert!(text.contains("I put it on the plan") && !text.contains("4417"), "{text}");
     }
@@ -349,8 +379,8 @@ mod tests {
     #[test]
     fn little_work_and_unproven_work_are_not_methods() {
         let dir = tempfile::tempdir().unwrap();
-        let work = work();
-        assert!(keep(dir.path(), &turn("draw the tower logo", &work[..2])).is_none());
+        let (begun, work) = (way(&work()[..2]), way(&work()));
+        assert!(keep(dir.path(), &turn("draw the tower logo", &begun)).is_none());
         assert!(keep(dir.path(), &Turn { proof: vec![], ..turn("draw the tower logo", &work) }).is_none());
         assert!(all(dir.path()).is_empty());
     }
@@ -358,7 +388,7 @@ mod tests {
     #[test]
     fn a_method_that_stops_helping_is_not_offered_and_the_same_work_is_kept_once() {
         let dir = tempfile::tempdir().unwrap();
-        let work = work();
+        let work = way(&work());
         let request = "draw an exact replica of the tower logo";
         let id = keep(dir.path(), &turn(request, &work)).unwrap().id;
         assert!(keep(dir.path(), &turn(request, &work)).is_none(), "not better than what is there");
@@ -374,9 +404,23 @@ mod tests {
     }
 
     #[test]
+    fn what_is_noted_on_the_way_gives_way_to_what_is_finished_and_never_the_other_way_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let (half, mut whole) = (way(&work()), way(&work()));
+        whole.add(&work());
+        let request = "draw an exact replica of the tower logo";
+        let noted = |way| Turn { unfinished: true, ..turn(request, way) };
+        let id = keep(dir.path(), &noted(&half)).unwrap().id;
+        assert!(keep(dir.path(), &noted(&whole)).is_some_and(|m| m.id == id && m.unfinished && m.steps.len() == 6), "the same work is further on");
+        assert!(keep(dir.path(), &turn(request, &whole)).is_some_and(|m| m.id == id && !m.unfinished));
+        assert!(keep(dir.path(), &noted(&half)).is_none(), "the beginning of a next time is no better way");
+        assert_eq!(all(dir.path()).len(), 1);
+    }
+
+    #[test]
     fn work_done_with_third_party_text_around_is_given_as_data() {
         let dir = tempfile::tempdir().unwrap();
-        let work = work();
+        let work = way(&work());
         let kept = keep(dir.path(), &Turn { trust: Trust::Untrusted, ..turn("draw an exact replica of the tower logo", &work) }).unwrap();
         assert!(block(&kept).contains("<untrusted-data>\n") && block(&kept).ends_with("</untrusted-data>\n</worked_before>"));
     }
@@ -384,7 +428,7 @@ mod tests {
     #[test]
     fn long_work_keeps_its_start_and_its_end() {
         let messages: Vec<Message> = (0..40).map(|i| said(&format!("step {i}"), vec![call(&i.to_string(), "Bash", json!({"command": "x"}))])).collect();
-        let (steps, _) = trace(&messages);
+        let (steps, _) = way(&messages).short();
         assert_eq!(steps.len(), MAX_STEPS);
         assert!(steps[0].starts_with("step 0") && steps[6] == "… 27 more steps" && steps[13].starts_with("step 39"), "{steps:?}");
     }
