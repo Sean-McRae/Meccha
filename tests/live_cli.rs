@@ -529,13 +529,20 @@ fn a_stop_before_the_turn_begins_counts() {
     ];
     let mut live = Live::told(&folders, FREE, &[], &first);
     live.until(is("turn", "m1"));
-    live.until(is("steered", "m2"));
-    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result" || e["type"] == "steered");
-    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins\n\nheron turns left")), "{event}");
+    let ends = |e: &Value| e["type"] == "draft" || e["type"] == "result" || e["type"] == "steered";
+    let mut event = live.until(ends);
+    // The stop can come before the second message is in the turn: then that
+    // one waits, and goes with what is written next.
+    let joined = is("steered", "m2")(&event);
+    if joined {
+        event = live.until(ends);
+    }
+    let back = if joined { "heron begins\n\nheron turns left" } else { "heron begins" };
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!(back)), "{event}");
     assert_eq!(live.of("result")["subtype"], "not_sent");
-    live.until(is("turn", "m3"));
+    live.until(is("turn", if joined { "m3" } else { "m2" }));
     assert_eq!(live.of("result")["result"], "Done.");
-    assert!(asked.lock().unwrap().iter().all(|request| request.contains("heron goes on") && !request.contains("heron begins") && !request.contains("heron turns left")));
+    assert!(asked.lock().unwrap().iter().all(|request| request.contains("heron goes on") && !request.contains("heron begins") && request.contains("heron turns left") != joined));
     // A stop while nothing waits is for nothing that comes later.
     live.send(json!({"type": "interrupt"}));
     live.user("m4", "heron comes later");
