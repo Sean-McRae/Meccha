@@ -8644,6 +8644,8 @@ mod polish_tests;
 #[cfg(test)]
 mod keep_tests;
 #[cfg(test)]
+mod long_memory_tests;
+#[cfg(test)]
 mod ahead_tests;
 #[cfg(test)]
 mod expect_tests;
