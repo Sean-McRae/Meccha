@@ -477,6 +477,8 @@ async fn a_visual_result_is_checked_by_a_critic_before_the_person_sees_it() {
     assert!(critics[0].contains("index.html") && critics[0].contains("make a landing page for the shop"), "{}", critics[0]);
     let last = bodies_for(&seen, STEWARD).pop().unwrap();
     assert!(last.contains("overlaps the menu"), "{last}");
+    // It is a claim until the maker has seen it, and no note before that.
+    assert!(last.contains("A finding is real once you see it yourself") && last.contains("Only what you confirmed goes into a lasting note"), "{last}");
     assert!(turn.result.ends_with("Fixed the small-screen overlap and checked it."), "{}", turn.result);
 }
 
