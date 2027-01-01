@@ -778,6 +778,7 @@ pub enum Delta {
     /// A tool call is whole while the reply goes on: the reply up to and with
     /// it. Only for a caller that goes on from a broken reply
     /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
+    /// Behind a call that waits for the end ([`STAY`]) only the call itself.
     Call(Vec<Block>),
     /// The same for a call that is still being written, with the steps of it
     /// that are whole.
@@ -789,6 +790,10 @@ pub enum Delta {
 fn whole_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(raw.trim()).ok().filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
 }
+
+/// Calls that need the whole reply, the talk as it stands or the agent's
+/// place among others: from the first of them on all wait for the end.
+pub(crate) const STAY: &[&str] = &["Agent", "AgentWait", "Tell", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
 
 pub type DeltaCallback<'a> = &'a (dyn Fn(Delta) + Send + Sync);
 

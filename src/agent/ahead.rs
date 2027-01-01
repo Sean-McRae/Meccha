@@ -24,14 +24,12 @@
 use super::*;
 use crate::tools::computer::{as_act, takes_steps};
 use crate::tools::Steps;
+use crate::provider::STAY;
 use meccha_desk::hands::{as_written, Next};
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 
-/// Calls that need the whole reply, the talk as it stands or the agent's
-/// place among others: from the first of them on all wait for the end.
-const STAY: &[&str] = &["Agent", "AgentWait", "Tell", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
 
 /// What is passed on of the calls of a reply that is still coming in. Every
 /// one comes with all before it: after the first that waits for the end none

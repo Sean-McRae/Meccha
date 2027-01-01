@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Films
+- **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
+- **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
+
+### Thousands of helpers
+- **They begin sooner.** Five thousand started in one reply kept Meccha busy for twenty seconds with the reply alone.
+
 ## v0.26.0 (2026-12-31)
 
 ### Your own services

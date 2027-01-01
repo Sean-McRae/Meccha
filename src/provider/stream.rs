@@ -7,7 +7,7 @@
 use super::steps::Written;
 use super::{
     http_status_is_transient, merge_anthropic_usage, merge_llama_timings, merge_openai_usage, parse_anthropic_message,
-    parse_openai_completion_with, tool_arguments, whole_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Reasoning,
+    parse_openai_completion_with, tool_arguments, whole_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, STAY, Reasoning,
     Timings, Usage,
 };
 use anyhow::Result;
@@ -419,25 +419,31 @@ pub struct AnthropicReply {
     /// Repair arguments with the common slips (the profile's `calls.repair`).
     repair: bool,
     writing: HashMap<usize, Written>,
+    /// A call that waits for the end is among them: what follows waits too,
+    /// and is told without all that was before it.
+    stays: bool,
 }
 
 impl AnthropicReply {
     pub fn new(model: &str, repair: bool) -> Self {
-        Self { writing: HashMap::new(), blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
+        Self { stays: false, writing: HashMap::new(), blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
     }
 
     /// The reply up to and with the call at `index`, when that one is whole.
-    fn called(&self, index: usize) -> Option<Vec<Block>> {
+    fn called(&mut self, index: usize) -> Option<Vec<Block>> {
         let Some(Partial::ToolUse { args, name, .. }) = self.blocks.get(&index) else { return None };
         let input = whole_arguments(args).filter(|_| !name.is_empty())?;
-        Some(self.up_to(index, input))
+        let stays = STAY.contains(&name.as_str());
+        let so_far = self.up_to(index, input);
+        self.stays |= stays;
+        Some(so_far)
     }
 
     /// The reply up to and with the call at `index`, which has this input.
     fn up_to(&self, index: usize, input: Value) -> Vec<Block> {
         let mut content: Vec<Block> =
             self.blocks
-                .range(..=index)
+                .range(if self.stays { index } else { 0 }..=index)
                 .filter_map(|(_, partial)| match partial {
                     Partial::Text(text) if !text.is_empty() => Some(Block::Text { text: text.clone() }),
                     Partial::Text(_) | Partial::Skipped => None,
@@ -693,6 +699,8 @@ pub struct OpenAiReply {
     /// call index 0 (or none) start a new call with a new id.
     alias: HashMap<usize, usize>,
     writing: HashMap<usize, Written>,
+    /// As in [`AnthropicReply`].
+    stays: bool,
     usage: Usage,
     stop_reason: String,
     model: String,
@@ -709,6 +717,7 @@ impl OpenAiReply {
             calls: BTreeMap::new(),
             alias: HashMap::new(),
             writing: HashMap::new(),
+            stays: false,
             usage: Usage::default(),
             stop_reason: String::new(),
             model: model.to_string(),
@@ -776,7 +785,9 @@ impl OpenAiReply {
         let CallPart { end, args, .. } = entry;
         if end.within(&args[before..]) && !entry.name.is_empty() && whole_arguments(&entry.args).is_some() {
             entry.told = true;
+            let stays = STAY.contains(&entry.name.as_str());
             let so_far = self.called(key);
+            self.stays |= stays;
             on_delta(Delta::Call(so_far));
         } else if let Some(input) = self.writing.entry(key).or_default().more(&entry.name, &entry.args) {
             let mut so_far = self.called(key);
@@ -789,11 +800,11 @@ impl OpenAiReply {
 
     /// The reply up to and with the call `key`.
     fn called(&mut self, key: usize) -> Vec<Block> {
-        let mut content = self.thinking.clone().into_blocks();
-        if !self.text.is_empty() {
+        let mut content = if self.stays { Vec::new() } else { self.thinking.clone().into_blocks() };
+        if !self.text.is_empty() && !self.stays {
             content.push(Block::Text { text: self.text.clone() });
         }
-        for (_, call) in self.calls.range_mut(..=key).filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()) {
+        for (_, call) in self.calls.range_mut(if self.stays { key } else { 0 }..=key).filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()) {
             // It keeps the id it is known by from here on.
             if call.id.is_empty() {
                 call.id = crate::models::ids::mint();

@@ -115,6 +115,37 @@ fn provider_error(err: &anyhow::Error) -> &ProviderError {
     err.downcast_ref::<ProviderError>().unwrap_or_else(|| panic!("not a provider error: {err:#}"))
 }
 
+/// Thousands of helpers begun in one reply: what was before a call is told
+/// with it only as long as somebody can begin it.
+#[test]
+fn behind_a_call_that_waits_for_the_end_each_call_is_told_alone() {
+    let names = ["Read", "Agent", "Agent", "Read"];
+    let (mut theirs, mut ours) = (String::new(), String::new());
+    theirs += &format!("data: {}\n\n", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "So."}}));
+    ours += &format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"content": "So."}}]}));
+    for (n, name) in names.iter().enumerate() {
+        let args = json!({"n": n}).to_string();
+        theirs += &format!("data: {}\n\n", json!({"type": "content_block_start", "index": n + 1, "content_block": {"type": "tool_use", "id": format!("c{n}"), "name": name, "input": {}}}));
+        theirs += &format!("data: {}\n\n", json!({"type": "content_block_delta", "index": n + 1, "delta": {"type": "input_json_delta", "partial_json": args}}));
+        theirs += &format!("data: {}\n\n", json!({"type": "content_block_stop", "index": n + 1}));
+        ours += &format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": n, "id": format!("c{n}"), "function": {"name": name, "arguments": args}}]}}]}));
+    }
+    fn told<G: ReplyGrammar>(grammar: G, bytes: &str) -> Vec<(usize, String)> {
+        let told = Mutex::new(Vec::new());
+        let on_delta = |d: Delta| {
+            if let Delta::Call(so_far) = d {
+                let Some(Block::ToolUse { id, .. }) = so_far.last() else { panic!("{so_far:?}") };
+                told.lock().unwrap().push((so_far.len(), id.clone()));
+            }
+        };
+        ReplyReader::new(grammar, "text/event-stream").feed(bytes.as_bytes(), &on_delta).unwrap();
+        told.into_inner().unwrap()
+    }
+    let want: Vec<(usize, String)> = [(2, "c0"), (3, "c1"), (1, "c2"), (1, "c3")].map(|(n, id)| (n, id.to_string())).into();
+    assert_eq!(told(AnthropicReply::new("asked", true), &theirs), want);
+    assert_eq!(told(OpenAiReply::new("asked", true), &ours), want);
+}
+
 /// What llama.cpp sends when it is asked how far it has read.
 #[test]
 fn a_server_that_tells_how_far_it_has_read_is_heard_and_the_reply_stays_the_same() {

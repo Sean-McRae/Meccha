@@ -57,6 +57,13 @@ const GOES: f64 = 0.3;
 const GOES_FAR: f64 = 0.5;
 /// What came of an action is seen at least this long.
 const RESULT: f64 = 1.5;
+/// A page full of something new stands this much longer before the rest of
+/// its standstill is left out, one with less as much less.
+const READS: f64 = 3.0;
+/// Something new after so long without is a page to read and no movement.
+const STOOD: f64 = 0.4;
+/// A page may come in parts for so long and is still one.
+const COMES: f64 = 2.0;
 /// What changed by it lights up for so long.
 const LIT: f64 = 1.0;
 /// Going close and back, and what the eye needs then before something happens.
@@ -653,6 +660,10 @@ struct Making {
     /// How it was when something changed last.
     mark: RgbImage,
     still_for: f64,
+    /// Since something else was seen, whatever was done meanwhile.
+    stood: f64,
+    /// What was seen before the last standstill ended, and when it did.
+    new_since: Option<(RgbImage, f64)>,
     /// Pictures written, and time that is not one yet.
     written: u64,
     credit: f64,
@@ -685,7 +696,7 @@ impl Making {
         let now = Now::of(first.clone(), size);
         Ok(Making {
             path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::rests(now.came, size), marks: None, ready: None, pointer: None, before: None, lit: None,
-            mark: now.image.clone(), now, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
+            mark: now.image.clone(), now, still_for: 0.0, stood: 0.0, new_since: None, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
             speaks_until: 0.0, acts_from: 0.0, seen_until: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
         })
     }
@@ -804,6 +815,7 @@ impl Making {
     fn goes_on(&mut self, passed: f64) -> Result<(), String> {
         self.seen_for += passed;
         self.still_for += passed;
+        self.stood += passed;
         // Somebody speaks: then it is no standstill.
         if self.still.is_some_and(|most| self.still_for > most) && self.at() >= self.speaks_until {
             self.left_out += passed;
@@ -828,8 +840,18 @@ impl Making {
         }
         self.now = new;
         if changed(&self.mark, &self.now.image) {
-            self.mark = self.now.image.clone();
+            let at = self.at();
+            let before = std::mem::replace(&mut self.mark, self.now.image.clone());
+            if std::mem::take(&mut self.stood) >= STOOD {
+                self.new_since = Some((before, at));
+            }
             self.still_for = 0.0;
+            if let (Some(most), Some((before, _))) = (self.still, self.new_since.as_ref().filter(|(_, since)| at - since <= COMES)) {
+                let much = to_read(before, &self.mark);
+                if much > 0.0 {
+                    self.speaks_until = self.speaks_until.max(at + most + READS * much);
+                }
+            }
         }
         let at = self.at();
         match (&self.before, &self.pointer) {
@@ -1467,6 +1489,34 @@ fn paint(image: &mut RgbImage, x: i32, y: i32, reach: i32, color: impl Fn(f64, f
             }
         }
     }
+}
+
+/// How much there is to read in what is new, from nothing to a page full of
+/// it. An area of one color is no more to read than it was.
+fn to_read(before: &RgbImage, now: &RgbImage) -> f64 {
+    /// So many fields lie beside each other, and this share of them filled
+    /// is a full page: lines have gaps and pages have margins.
+    const ACROSS: usize = 48;
+    const FULL: f64 = 0.2;
+    if before.dimensions() != now.dimensions() {
+        return 1.0;
+    }
+    let width = now.width() as usize;
+    let side = (width / ACROSS).max(8);
+    let (across, down) = (width.div_ceil(side), (now.height() as usize).div_ceil(side));
+    let (mut new, mut edges) = (vec![0usize; across * down], vec![0usize; across * down]);
+    let far = |a: &[u8], b: &[u8], most: u8| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > most);
+    for (y, (was, is)) in before.as_raw().chunks_exact(width * 3).zip(now.as_raw().chunks_exact(width * 3)).enumerate().step_by(2) {
+        for (x, (a, b)) in was.chunks_exact(3).zip(is.chunks_exact(3)).enumerate() {
+            let field = y / side * across + x / side;
+            new[field] += usize::from(far(a, b, 8));
+            edges[field] += usize::from(x > 0 && far(&is[x * 3 - 3..x * 3], b, 60));
+        }
+    }
+    // Every second line was looked at.
+    let enough = side * side / 2 / 25;
+    let filled = new.iter().zip(&edges).filter(|(new, edges)| **new > enough && **edges > enough).count();
+    (filled as f64 / (across * down) as f64 / FULL).min(1.0)
 }
 
 /// Whether something happened between two pictures. A caret that blinks is
@@ -2183,6 +2233,39 @@ mod tests {
     /// A film that has begun with this picture.
     fn making(dir: &Path, first: &RgbImage) -> Making {
         Making::new(&dir.join("form.mp4"), Encoder::find().unwrap(), first, (0, 0), Some(STILL), false).unwrap()
+    }
+
+    // What a click brings is read before the rest of its time is left out.
+    #[test]
+    fn a_page_stands_as_long_as_there_is_to_read_in_it() {
+        let Some(dir) = folder("reads") else { return };
+        for dark in [false, true] {
+            let first = Form::new(dark).words(20, 20, 8).0;
+            let full = (0..30).fold(Form::new(dark), |form, n| form.words(20, 20 + n * 16, 60)).0;
+            let line = Form::new(dark).words(20, 20, 8).words(20, 120, 20).0;
+            let plain = RgbImage::from_pixel(first.width(), first.height(), Rgb([60, 120, 60]));
+            assert!((to_read(&first, &full), to_read(&first, &plain), to_read(&full, &full)) == (1.0, 0.0, 0.0), "{dark}");
+            let stands = |parts: &[&RgbImage]| {
+                let mut film = making(&dir, &first);
+                let passes = |film: &mut Making, times: usize| (0..times).for_each(|_| film.goes_on(0.1).unwrap());
+                passes(&mut film, 10);
+                film.waits().unwrap();
+                let from = film.at();
+                for part in parts {
+                    passes(&mut film, 1);
+                    film.shows((*part).clone());
+                }
+                passes(&mut film, 90);
+                let stood = film.at() - from;
+                film.throw_away();
+                stood
+            };
+            let (one, much, in_parts, color) = (stands(&[&line]), stands(&[&full]), stands(&[&line, &full]), stands(&[&plain]));
+            println!("{dark}: a line {one:.1} s, a page {much:.1} s, one in parts {in_parts:.1} s, a color {color:.1} s");
+            assert!(color < STILL + 0.4 && one < STILL + 1.4 && one >= color, "{dark} {color} {one}");
+            assert!([much, in_parts].iter().all(|s| (STILL + READS - 0.2..STILL + READS + 0.6).contains(s)), "{dark} {much} {in_parts}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
