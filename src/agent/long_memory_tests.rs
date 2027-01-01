@@ -263,6 +263,34 @@ async fn nothing_is_cleared_that_no_summary_has_read() {
     }
 }
 
+/// A reply may take half of a small window, as with models that think a lot.
+/// Work goes on for some steps between two summaries all the same, and what
+/// is sent and what may come back fit the window together.
+#[tokio::test]
+async fn a_large_reply_budget_does_not_make_every_step_a_summary() {
+    for budget in [7_000, 8_192, 32_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = 30;
+        let mut script: VecDeque<Reply> = (0..steps).map(|n| tool("Bash", json!({"command": format!("echo page {n}; head -c 4000 /dev/zero | tr '\\0' a")}))).collect();
+        script.push_back(Reply::Text("All read.".into()));
+        let server = MockServer::start_with(Arc::new(Mutex::new(script))).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 14_000, usize::MAX);
+        Arc::get_mut(&mut runtime).expect("fresh runtime").max_tokens = budget;
+        let store = SessionStore::create(dir.path(), "test", None, None, None).unwrap();
+        let (id, files) = (store.id().to_string(), store.files_dir());
+        let mut agent = Agent::build(runtime.clone(), runtime.permissions.clone(), Arc::new(AppState::default()), Some(store), id, files, Vec::new(), Arc::new(crate::ui::DenyPrompter), false, 0, usize::MAX, "You are a test agent.".to_string(), "test".to_string(), None, Vec::new());
+        let result = agent.run_turn("Read all pages.", &None).await;
+        assert_eq!(result.result.trim(), "All read.", "{budget}");
+        let summaries = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(summaries >= 2 && summaries * 2 <= steps, "a budget of {budget}: {summaries} summaries in {steps} steps");
+        for body in server.bodies.lock().unwrap().iter() {
+            let Some(back) = body["max_tokens"].as_u64().map(|most| most as usize) else { continue };
+            let sent = body.to_string().len() / 4;
+            assert!(sent + back <= 14_000 * 11 / 10 && back >= 2_800, "a budget of {budget}: {sent} sent, {back} may come back");
+        }
+    }
+}
+
 /// Models name the parts of a summary as they like, or leave names out.
 #[tokio::test]
 async fn what_was_found_holds_however_a_model_shapes_its_summaries() {

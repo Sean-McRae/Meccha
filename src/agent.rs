@@ -2154,7 +2154,7 @@ impl Agent {
     /// The next model request. Its prefix (tools, system prompt, history)
     /// is exactly what the previous request sent plus what was appended since.
     pub fn build_request(&self) -> ChatRequest {
-        let max_tokens = self.request_max_tokens();
+        let max_tokens = self.reply_room();
         let tools = self.tool_definitions();
         let mut messages = self.live.send(&self.messages, &self.live_state_text());
         self.wrap_loaded(&mut messages, &tools);
@@ -2273,10 +2273,23 @@ impl Agent {
 
     /// Past this many tokens the older part of the history is summed up. The
     /// reply budget keeps its room inside the window: a large one must not
-    /// push a full prompt past the server's limit.
+    /// push a full prompt past the server's limit. But it keeps two fifths at
+    /// most: with half of a small window set aside for the reply, what stays
+    /// after a summary filled the rest, and the next step had to sum up again.
     pub(crate) fn compacts_at(&self) -> usize {
         let window = self.window().max(8_000);
-        (window * 4 / 5).min(window.saturating_sub(self.request_max_tokens() as usize)).max(1_024)
+        (window * 4 / 5).min(window.saturating_sub(self.request_max_tokens() as usize)).max(window * 3 / 5)
+    }
+
+    /// The most the next reply may take: the budget, and where that is a
+    /// large part of the window, what the request leaves of it.
+    fn reply_room(&self) -> u32 {
+        let (budget, window) = (self.request_max_tokens(), self.window().max(8_000));
+        if budget as usize <= window * 2 / 5 {
+            return budget;
+        }
+        let left = window.saturating_sub(self.estimate_request_tokens() + window / 50);
+        budget.min(left.max(window / 5) as u32)
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
@@ -2477,7 +2490,8 @@ impl Agent {
         // small window they leave it less, so that half stays for the work.
         let context_window = self.window().max(8_000);
         let ratio = self.runtime.provider.models.token_ratio(&self.model).max(0.5);
-        let half = (context_window as f64 / ratio) as usize / 2;
+        let half = (context_window / 2).min(self.compacts_at() * 2 / 3);
+        let half = (half as f64 / ratio) as usize;
         let always = (self.effective_system_prompt().len() + json_len(&self.tool_definitions()) + self.live_state_text().len()) / 4;
         let carried = self.messages.iter().find(|m| cmp::is_summary(m)).map_or(0, |m| cmp::carried_chars(&m.text()) / 4);
         let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);

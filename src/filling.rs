@@ -76,7 +76,7 @@ impl Filling {
             total: agent.estimate_request_tokens(),
             window: agent.window().max(1),
             compacts_at: agent.compacts_at(),
-            answer: agent.request_max_tokens() as usize,
+            answer: (agent.request_max_tokens() as usize).min(agent.window().max(8_000).saturating_sub(agent.compacts_at())),
             compacted: crate::compaction::next_compaction_number(&agent.messages).saturating_sub(1),
             messages: in_tokens(messages),
             results: in_tokens(results),

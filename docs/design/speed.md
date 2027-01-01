@@ -73,7 +73,9 @@ tool result tells the model exactly how to get more.
   `MECCHA_ENV_SNAPSHOT=0` turns it off. The transcript shows it as an
   `Environment` note; rewind, titles and compaction use only the typed
   prompt (`Message::prompt_text`).
-- **Observation masking.** When a request would pass 80% of the window,
+- **Observation masking.** When a request would pass 80% of the window
+  (earlier when the reply budget needs the room, but never before 60%: the
+  reply gets what is left then, `Agent::reply_room`),
   tool results that stand somewhere else too (Read, Grep, Glob, edits, and
   any command, web or MCP output that was saved to a file; never subagent
   reports, answers, skills or a running task's report) older than both the verbatim tail (a fifth of the window)
