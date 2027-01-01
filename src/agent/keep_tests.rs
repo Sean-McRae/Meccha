@@ -45,17 +45,21 @@ async fn after_a_kill_the_calls_that_finished_are_known_and_what_became_of_the_o
     let dir = tempfile::tempdir().unwrap();
     let mut agent = saved_agent(dir.path(), "http://127.0.0.1:9");
     let id = agent.session_id.clone();
-    let calls = [call("t1", "Bash", json!({"command": "echo first > one; echo made"})), call("t2", "Bash", json!({"command": "echo half; sleep 30"}))];
+    let calls = [call("t1", "Bash", json!({"command": "echo first > one; echo made"})), call("t2", "Bash", json!({"command": "echo half; touch half.txt; sleep 30"}))];
     let asked = Message::assistant_blocks(calls.iter().map(|(id, name, input)| Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() }).collect());
     for message in [Message::from_person("do both", "do both"), asked] {
         agent.persist_message(&message);
         agent.messages.push(message);
     }
-    // Dropped in the middle of the second, as a kill would.
+    // Dropped in the middle of the second, as a kill would. Its shell may take
+    // seconds to start on a busy machine.
     let left = {
         let batch = agent.run_tool_batch(&None, &calls);
         tokio::pin!(batch);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(3), &mut batch).await.is_err());
+        tokio::select! {
+            _ = &mut batch => panic!("it was to go on"),
+            _ = is_there(dir.path().join("half.txt")) => {}
+        }
         let (store, messages) = SessionStore::open(dir.path(), &id).unwrap();
         assert!(store.resumed_mid_turn && store.not_logged == 1);
         assert!(result_of(&messages, "t1").contains("made"), "{messages:?}");
@@ -143,6 +147,17 @@ async fn what_the_person_writes_wakes_everyone_who_waits_for_it() {
     crate::agent_control::drain_steers(&id);
 }
 
+/// Until a command has come so far that this file is there.
+async fn is_there(file: std::path::PathBuf) {
+    for _ in 0..6_000 {
+        if file.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{} never came", file.display());
+}
+
 #[tokio::test]
 async fn a_steer_does_not_wait_for_a_long_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,15 +165,16 @@ async fn a_steer_does_not_wait_for_a_long_command() {
     agent.session_id = format!("steer-{}", uuid::Uuid::new_v4().simple());
     let id = agent.session_id.clone();
     crate::agent_control::begin(&id);
-    let calls = [call("t1", "Bash", json!({"command": "echo begun; sleep 6; echo ended > done.txt; echo ended"})), call("t2", "Bash", json!({"command": "touch second.txt"}))];
-    let wrote = id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let calls = [call("t1", "Bash", json!({"command": "echo begun; touch begun.txt; sleep 6; echo ended > done.txt; echo ended"})), call("t2", "Bash", json!({"command": "touch second.txt"}))];
+    let (wrote, begun) = (id.clone(), dir.path().join("begun.txt"));
+    let written = tokio::spawn(async move {
+        is_there(begun).await;
         crate::agent_control::steer(&wrote, "use green instead");
+        std::time::Instant::now()
     });
-    let began = std::time::Instant::now();
     let (blocks, _) = agent.run_tool_batch(&None, &calls).await;
-    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    let waited = written.await.unwrap().elapsed();
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
     let messages = [Message::user_blocks(blocks)];
     let moved = result_of(&messages, "t1");
     assert!(moved.starts_with(crate::tools::shell::MOVED) && moved.contains("begun") && moved.contains("bg_"), "{moved}");
