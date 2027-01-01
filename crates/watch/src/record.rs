@@ -106,6 +106,9 @@ pub struct Step {
     pub least: f64,
     /// Shown close until the next chapter, with what names it.
     pub close: Option<Place>,
+    /// Where several lie side by side, the one that place is in: it is shown
+    /// close within that one.
+    pub one: Option<Place>,
     /// That is the place of a whole control: only what is seen of it is meant.
     pub snug: bool,
     /// Drawn on the picture until the next chapter.
@@ -847,8 +850,9 @@ impl Making {
     /// How all that is asked for is shown in what is there then, or why it
     /// cannot be. Nothing has begun yet.
     fn fits(&self, step: &Step, now: &Now) -> Result<Shows, String> {
+        let lies = step.one.as_ref().map_or_else(|| lies(now.came, self.size), |one| self.put(one, step.seen, now.came));
         if step.close.is_none() && step.marks.is_empty() {
-            return Ok(Shows { view: all(self.size), marks: None });
+            return Ok(Shows { view: all(self.size), lies, marks: None });
         }
         if let Some((w, h)) = step.seen {
             let (is, was) = (now.came.0 as f32 / now.came.1.max(1) as f32, w as f32 / h.max(1) as f32);
@@ -864,10 +868,10 @@ impl Making {
         }
         let views = close.map_or(vec![all(self.size)], |at| {
             let at = if step.snug { ink.snug(&at) } else { at };
-            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), self.size)
+            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), &lies, self.size)
         });
         if marks.is_empty() {
-            return Ok(Shows { view: views[0], marks: None });
+            return Ok(Shows { view: views[0], lies, marks: None });
         }
         // As close as it can be with room for what is written.
         let mut best: Option<(Place, Plan)> = None;
@@ -885,7 +889,7 @@ impl Making {
         }
         let Some((view, plan)) = best else { return Err("The marks have no place in the picture.".into()) };
         let bare = now.near(&view, false);
-        Ok(Shows { view, marks: Some(Laid::new(plan, bare)) })
+        Ok(Shows { view, lies, marks: Some(Laid::new(plan, bare)) })
     }
 
     fn chapter(&mut self, step: Step, shows: Shows, now: Option<Now>) -> Result<Begun, String> {
@@ -936,9 +940,9 @@ impl Making {
     /// is there at once, and whole first, so that one sees what it is.
     fn goes_to(&mut self, shows: Shows, now: Option<Now>) -> f32 {
         let (at, to) = (self.at(), shows.view);
-        let (mut from, new) = (self.view.at(at), now.is_some());
+        let (mut from, mut lay, new) = (self.view.at(at), self.view.lies(at), now.is_some());
         if let Some(now) = now {
-            from = all(self.size);
+            (from, lay) = (all(self.size), shows.lies);
             self.pictures += 1;
             self.mark = now.image.clone();
             self.now = now;
@@ -947,7 +951,7 @@ impl Making {
         }
         // The first picture of a film is close already.
         let goes = from != to && at > 0.0;
-        self.view = Close { from, to, since: at, until: if goes { at + CLOSER } else { at } };
+        self.view = Close { from, to, lies: (lay, shows.lies), size: self.size, since: at, until: if goes { at + CLOSER } else { at } };
         self.marks = shows.marks;
         if goes || self.marks.is_some() {
             self.acts_from = self.acts_from.max(self.view.until + if self.marks.is_some() { READS_MARKS } else { LOOKS });
@@ -1039,9 +1043,8 @@ impl Now {
 /// made of.
 fn sharp(full: &RgbImage, view: &Place, size: (u32, u32)) -> RgbImage {
     let came = full.dimensions();
-    let (from, to) = (placed((0.0, 0.0), came, size), placed((came.0 as f32, came.1 as f32), came, size));
     // Where all of it would be, and what of that is in the picture.
-    let whole = on(&Place::new(from.0, from.1, to.0 - from.0, to.1 - from.1), view, size);
+    let whole = on(&lies(came, size), view, size);
     let seen = whole.within(&all(size));
     let mut out = RgbImage::from_pixel(size.0, size.1, EDGE);
     let (w, h) = (seen.w.round() as u32, seen.h.round() as u32);
@@ -1084,6 +1087,23 @@ fn placed((x, y): (f32, f32), came: (u32, u32), (w, h): (u32, u32)) -> (f32, f32
     (one(x, came.0, sw, w), one(y, came.1, sh, h))
 }
 
+/// Where a whole picture of this size is in the film. Around it is the ground.
+fn lies(came: (u32, u32), size: (u32, u32)) -> Place {
+    let (from, to) = (placed((0.0, 0.0), came, size), placed((came.0 as f32, came.1 as f32), came, size));
+    Place::new(from.0, from.1, to.0 - from.0, to.1 - from.1)
+}
+
+/// `view` moved so that it shows no ground beside what lies there while that
+/// fills it, and as much on both sides where it does not: each direction for
+/// itself.
+fn held(view: &Place, lies: &Place, size: (u32, u32)) -> Place {
+    let one = |at: f32, long: f32, from: f32, is: f32, most: u32| {
+        let at = if is >= long { at.min(from + is - long).max(from) } else { from + (is - long) / 2.0 };
+        at.min(most as f32 - long).max(0.0)
+    };
+    Place::new(one(view.x, view.w, lies.x, lies.w, size.0), one(view.y, view.h, lies.y, lies.h, size.1), view.w, view.h)
+}
+
 fn all((w, h): (u32, u32)) -> Place {
     Place::new(0.0, 0.0, w as f32, h as f32)
 }
@@ -1095,20 +1115,21 @@ fn shown(at: &Place, size: (u32, u32)) -> bool {
 
 /// The parts of the picture that show this place close, in the shape of the
 /// film: the closest first, with the place in the middle, then with more room
-/// on one side of it, then less close.
-fn views(at: &Place, size: (u32, u32)) -> Vec<Place> {
+/// on one side of it, then less close. None goes beyond what it is in, which
+/// lies at `lies`.
+fn views(at: &Place, lies: &Place, size: (u32, u32)) -> Vec<Place> {
     let whole = all(size);
     let at = at.within(&whole);
     let least = (at.w / whole.w * 1.15).max(at.h / whole.h * 1.15).max(1.0 / CLOSEST).max(ACROSS / whole.w).min(1.0);
     let mut out: Vec<Place> = Vec::new();
     for less in [1.0, 1.12, 1.25, 1.4, 1.6, 1.8] {
         let part = (least * less).min(1.0);
-        let (w, h, (x, y)) = (whole.w * part, whole.h * part, at.middle());
+        let (w, h, (x, y)) = ((whole.w * part).round(), (whole.h * part).round(), at.middle());
         let (x, y) = (x - w / 2.0, y - h / 2.0);
         // A little stays around it on the narrow side, too.
         let (mx, my) = (((w - at.w) / 2.0).min(w * 0.04), ((h - at.h) / 2.0).min(h * 0.04));
         for (x, y) in [(x, y), (at.x - mx, y), (at.x + at.w + mx - w, y), (x, at.y - my), (x, at.y + at.h + my - h)] {
-            let view = Place::new(x.clamp(0.0, whole.w - w), y.clamp(0.0, whole.h - h), w, h);
+            let view = held(&Place::new(x, y, w, h), lies, size);
             if !out.contains(&view) && whole.w >= view.w * CLOSE {
                 out.push(view);
             }
@@ -1121,6 +1142,8 @@ fn views(at: &Place, size: (u32, u32)) -> Vec<Place> {
 /// How a chapter is shown.
 struct Shows {
     view: Place,
+    /// Where that is which is shown.
+    lies: Place,
     marks: Option<Laid>,
 }
 
@@ -1170,22 +1193,34 @@ fn eased(part: f64) -> f32 {
 struct Close {
     from: Place,
     to: Place,
+    /// Where that is which is shown, before and after.
+    lies: (Place, Place),
+    /// The whole film.
+    size: (u32, u32),
     since: f64,
     until: f64,
 }
 
 impl Close {
     fn all(size: (u32, u32)) -> Close {
-        Close { from: all(size), to: all(size), since: 0.0, until: 0.0 }
+        Close { from: all(size), to: all(size), lies: (all(size), all(size)), size, since: 0.0, until: 0.0 }
     }
 
     fn at(&self, at: f64) -> Place {
         if at >= self.until {
             return self.to;
         }
+        held(&self.between(&self.from, &self.to, at), &self.lies(at), self.size)
+    }
+
+    fn lies(&self, at: f64) -> Place {
+        if at >= self.until { self.lies.1 } else { self.between(&self.lies.0, &self.lies.1, at) }
+    }
+
+    fn between(&self, a: &Place, b: &Place, at: f64) -> Place {
         let t = eased((at - self.since) / (self.until - self.since));
         let one = |a: f32, b: f32| a + (b - a) * t;
-        Place::new(one(self.from.x, self.to.x), one(self.from.y, self.to.y), one(self.from.w, self.to.w), one(self.from.h, self.to.h))
+        Place::new(one(a.x, b.x), one(a.y, b.y), one(a.w, b.w), one(a.h, b.h))
     }
 }
 
@@ -2031,12 +2066,12 @@ mod tests {
         assert!(image.pixels().any(|p| p.0 == [20, 20, 20]) && image.pixels().any(|p| p.0 == [235, 90, 30]));
         // Close, and never beyond the edge.
         let place = Place::new(1_840.0, 10.0, 80.0, 40.0);
-        let some = views(&place, (1920, 1080));
+        let some = views(&place, &all((1920, 1080)), (1920, 1080));
         assert!(some[0].y == 0.0 && (some[0].w * CLOSEST - 1920.0).abs() < 0.1, "{some:?}");
         for view in &some {
             assert!(view.x + view.w <= 1920.1 && view.y + view.h <= 1080.1 && (place.within(view).w - place.w).abs() < 0.1 && (place.within(view).h - place.h).abs() < 0.1, "{view:?}");
         }
-        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), (640, 360)), [all((640, 360))]);
+        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), &all((640, 360)), (640, 360)), [all((640, 360))]);
     }
 
     #[test]
@@ -2117,7 +2152,7 @@ mod tests {
             let form = Form::fields(dark).0;
             let film = making(&dir, &form);
             // Hardly closer is not closer.
-            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), (760, 520)), [all((760, 520))]);
+            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), &all((760, 520)), (760, 520)), [all((760, 520))]);
             let field = Place::new(146.0, 56.0, 304.0, 34.0);
             let label = |kind, at, text: &str| Mark { kind, at, text: text.into(), color: None, times: None, snug: false };
             let shows = film.fits(&Step { close: Some(field), marks: vec![label(meccha_pixels::mark::Kind::Label, field, "DD.MM.YYYY")], ..step("Arrival") }, &film.now);
@@ -2136,6 +2171,57 @@ mod tests {
             assert_eq!(Ink::of(&laid.bare).share(&lies), 0.0, "{dark} {lies:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A window smaller than the film lies in the middle of a dark ground.
+    #[test]
+    fn what_is_shown_close_fills_the_picture_as_far_as_it_reaches() {
+        let size = (1280, 800);
+        let Some(dir) = folder("fills") else { return };
+        let film = making(&dir, &RgbImage::from_pixel(size.0, size.1, Rgb([246; 3])));
+        let close = |at, one, seen| Step { close: Some(at), one, seen: Some(seen), ..step("Close") };
+        // The first field of the form, at its top, with its name to the left.
+        let now = Now::of(Form::fields(false).0, size);
+        let field = film.fits(&close(Place::new(146.0, 14.0, 304.0, 34.0), None, (760, 520)), &now);
+        // A window that is narrower than what is shown, but higher.
+        let narrow = film.fits(&close(Place::new(20.0, 20.0, 100.0, 30.0), None, (300, 520)), &Now::of(RgbImage::from_pixel(300, 520, Rgb([246; 3])), size));
+        // One of two that lie side by side.
+        let right = Place::new(700.0, 100.0, 560.0, 600.0);
+        let beside = film.fits(&close(Place::new(710.0, 110.0, 80.0, 30.0), Some(right), size), &film.now);
+        film.throw_away();
+        let _ = std::fs::remove_dir_all(dir);
+        let (field, narrow, beside) = (field.unwrap(), narrow.unwrap(), beside.unwrap());
+        assert_eq!((field.view.x, field.view.y, field.lies), (260.0, 140.0, Place::new(260.0, 140.0, 760.0, 520.0)));
+        assert!(field.view.w < 560.0, "{:?}", field.view);
+        let near = now.near(&field.view, false);
+        assert!(near.enumerate_pixels().filter(|(x, y, _)| [0, size.0 - 1].contains(x) || [0, size.1 - 1].contains(y)).all(|(_, _, p)| p.0[0] > 200), "ground at an edge");
+        assert_eq!((narrow.view.x + narrow.view.w / 2.0, narrow.view.y), (640.0, 140.0), "{:?}", narrow.view);
+        assert_eq!((beside.view.x, beside.view.y), (700.0, 100.0), "{:?}", beside.view);
+        // At the other end of it, too.
+        let last = views(&Place::new(1_000.0, 640.0, 20.0, 20.0), &field.lies, size)[0];
+        assert_eq!((last.x + last.w, last.y + last.h), (1020.0, 660.0));
+        // And on the way there and back, without a jump.
+        for (from, to, lies) in [
+            (all(size), field.view, (field.lies, field.lies)),
+            (field.view, all(size), (field.lies, field.lies)),
+            (all(size), narrow.view, (narrow.lies, narrow.lies)),
+            (beside.view, all(size), (right, all(size))),
+        ] {
+            let way = Close { from, to, lies, size, since: 0.0, until: 1.0 };
+            let mut before = from;
+            for n in 0..=200 {
+                let at = f64::from(n) / 200.0;
+                let (view, lies) = (way.at(at), way.lies(at));
+                for (x, w, from, is, most) in [(view.x, view.w, lies.x, lies.w, 1280.0), (view.y, view.h, lies.y, lies.h, 800.0)] {
+                    let (left, right) = (from - x, x + w - from - is);
+                    let good = if is >= w { left < 0.01 && right < 0.01 } else { (left - right).abs() < 0.01 || x < 0.01 || x + w > most - 0.01 };
+                    assert!(good && x > -0.01 && x + w < most + 0.01, "{at} {view:?} in {lies:?}");
+                }
+                assert!((view.x - before.x).abs() < 12.0 && (view.y - before.y).abs() < 12.0, "{at} {before:?} {view:?}");
+                before = view;
+            }
+            assert_eq!(way.at(0.0), from);
+        }
     }
 
     #[test]

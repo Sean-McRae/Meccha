@@ -565,7 +565,8 @@ fn looks_at_several(input: &Value, session_dir: &Path, on: &On) -> Result<Step, 
     if marks.iter().any(|m| m.kind == meccha_pixels::mark::Kind::Cover) {
         return Err("A mark covers nothing for good in a film: cover is a call of its own, once the film is there.".into());
     }
-    Ok(Step { snug: close.is_some(), close, marks, seen: Some(lies.size), ..Step::default() })
+    let one = close.and_then(|at| parts.iter().map(|(_, lies)| *lies).find(|lies| lies.within(&at).w > 0.0 && lies.within(&at).h > 0.0));
+    Ok(Step { snug: close.is_some(), close, one, marks, seen: Some(lies.size), ..Step::default() })
 }
 
 /// A title, a sentence and seconds.
@@ -1004,8 +1005,10 @@ mod tests {
         *lock(&both.lies) = Lies { size: (412, 150), places: vec![Place::new(0.0, 0.0, 200.0, 150.0), Place::new(212.0, 0.0, 200.0, 150.0)], times: 0.5 };
         let step = looks(&input, &chat, &both).unwrap();
         assert_eq!((step.close, step.marks[0].at, step.seen), (Some(Place::new(1.0, 1.0, 25.0, 10.0)), Place::new(1.0, 1.0, 25.0, 10.0), Some((412, 150))));
+        assert_eq!(step.one, Some(Place::new(0.0, 0.0, 200.0, 150.0)));
         lock(&both.lies).places[0] = Place::default();
-        assert_eq!(looks(&input, &chat, &both).unwrap().close, Some(Place::new(214.5, 2.5, 25.0, 10.0)));
+        let other = looks(&input, &chat, &both).unwrap();
+        assert_eq!((other.close, other.one), (Some(Place::new(214.5, 2.5, 25.0, 10.0)), Some(Place::new(212.0, 0.0, 200.0, 150.0))));
         assert!(looks(&json!({"close": [1, 2, 30, 40]}), &chat, &both).unwrap_err().contains("in which of them"));
     }
 

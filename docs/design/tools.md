@@ -546,7 +546,9 @@ its own.
   never less than 440 points across, together with what names it: the words to
   the left of a field or right above it. With `marks` that say something it is
   as close as leaves room for them; less than 1.25 times is none, and all of the
-  picture stays. `marks` are those of Mark, with letters that
+  picture stays. It stays within the window, the page or the one of several the
+  place is in, also on the way there and back; where that does not fill the
+  picture, it is in the middle. `marks` are those of Mark, with letters that
   fit the larger picture. One that lies over something new is not drawn as long
   as that is there: the result is to be seen. The agent names both; nothing is shown close by
   itself. Places are said in the newest whole picture it was shown of what is
