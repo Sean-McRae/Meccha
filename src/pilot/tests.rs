@@ -1728,14 +1728,22 @@ async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
     let front = inst.clone();
     let opens = crate::tools::record::page::opens(inst.clone(), move || front.focused_target());
     let (say, seen) = std::sync::mpsc::channel();
+    let (went, other_address) = std::sync::mpsc::channel();
     let film = std::thread::spawn(move || {
         let mut views = opens().unwrap();
+        let mut over = Vec::new();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
         let mut last = [0; 3];
         while std::time::Instant::now() < until {
             match views.next() {
                 meccha_watch::stream::Look::New(_, image) => {
                     let now = image.get_pixel(image.width() / 2, image.height() / 2).0;
+                    let high = crate::tools::record::page::bar(image.width() as f32).round() as usize;
+                    let address = image.as_raw()[..high * 3 * image.width() as usize].to_vec();
+                    if address != over {
+                        over = address;
+                        let _ = went.send(now);
+                    }
                     if now.iter().zip(last).any(|(a, b)| a.abs_diff(b) > 40) {
                         last = now;
                         if say.send((now, image.dimensions())).is_err() {
@@ -1760,6 +1768,11 @@ async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
     };
     let size = tokio::task::block_in_place(|| next(true));
     assert!(size.0 >= 300 && size.1 >= 200, "{size:?}");
+    // The page stays as it is, and only how it was reached is another.
+    while other_address.try_recv().is_ok() {}
+    a.js("history.pushState(0, '', '/?file=....//sealed/flag.txt'); 1").await;
+    let now = tokio::task::block_in_place(|| other_address.recv_timeout(std::time::Duration::from_secs(10))).expect("the new address is in the picture");
+    assert!(like(now, true), "{now:?}");
     a.ok("navigate", json!({"url": format!("{}/two", a.base), "new_tab": true})).await;
     tokio::task::block_in_place(|| next(false));
     drop(seen);

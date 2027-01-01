@@ -103,6 +103,7 @@ pub const RED: [u8; 3] = [226, 38, 48];
 const YELLOW: [u8; 3] = [255, 226, 40];
 const WHITE: [u8; 3] = [255, 255, 255];
 const DARK: [u8; 3] = [24, 24, 28];
+const FIELD: [u8; 3] = [48, 48, 56];
 
 /// Draws them all. Where each one lies afterwards, in the order given, with
 /// its words. An error means that nothing was drawn.
@@ -688,6 +689,28 @@ pub fn strip(text: &str, w: u32, h: u32) -> Result<RgbImage, String> {
     Ok(out)
 }
 
+/// An address in its field, as it stands over a page. Of one that is too long
+/// the middle is left out: where it leads and how it ends both count.
+pub fn address(text: &str, w: u32, h: u32) -> Result<RgbImage, String> {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut out = RgbImage::from_pixel(w, h, Rgb(DARK));
+    let edge = h / 7;
+    for y in edge..h - edge {
+        for x in 2 * edge..w.saturating_sub(2 * edge) {
+            out.put_pixel(x, y, Rgb(FIELD));
+        }
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(out);
+    }
+    let letters = Letters::for_all(&format!("{text}…")).or_else(|_| Letters::for_all(text))?;
+    let (high, size) = (h as f32, h as f32 * 0.5);
+    let line = letters.without_middle(text, size, (w as f32 - 1.6 * high).max(high));
+    letters.write(&mut out, &line, high * 0.8, (high - size * 1.05) / 2.0, size, WHITE);
+    Ok(out)
+}
+
 /// The fonts that together have every letter that is needed.
 #[derive(Clone)]
 struct Letters {
@@ -748,6 +771,27 @@ impl Letters {
 
     fn width(&self, line: &str, size: f32) -> f32 {
         line.chars().map(|c| self.step(c, size)).sum()
+    }
+
+    /// The text in one line of at most this width.
+    fn without_middle(&self, text: &str, size: f32, most: f32) -> String {
+        let all: Vec<(char, f32)> = text.chars().map(|c| (c, self.step(c, size))).collect();
+        if all.iter().map(|(_, wide)| wide).sum::<f32>() <= most {
+            return text.to_string();
+        }
+        let room = most - self.step('…', size);
+        fn fit<'a>(of: impl Iterator<Item = &'a (char, f32)>, room: f32) -> usize {
+            let mut had = 0.0;
+            of.take_while(|one| {
+                had += one.1;
+                had <= room
+            })
+            .count()
+        }
+        let first = fit(all.iter(), room * 0.4);
+        let last = fit(all[first..].iter().rev(), room * 0.6);
+        let letters = |of: &[(char, f32)]| of.iter().map(|(c, _)| *c).collect::<String>();
+        format!("{}…{}", letters(&all[..first]), letters(&all[all.len() - last..]))
     }
 
     /// The lines of a label, and how wide and high it is.
@@ -1065,6 +1109,23 @@ mod tests {
             }
         }
         assert!(strip("", 100, 20).unwrap().pixels().all(|p| p.0 == DARK));
+    }
+
+    #[test]
+    fn an_address_shows_where_it_leads_and_how_it_ends() {
+        let long = format!("http://127.0.0.1:5000/chart?{}&file=....//sealed/flag.txt", "a=1&".repeat(200));
+        let letters = Letters::for_all(&long).unwrap();
+        let line = letters.without_middle(&long, 20.0, 900.0);
+        assert!(line.starts_with("http://127.0.0.1:5000/") && line.ends_with("file=....//sealed/flag.txt") && line.contains('…'), "{line}");
+        assert!(letters.width(&line, 20.0) <= 900.0 && letters.width(&line, 20.0) > 800.0);
+        assert_eq!(letters.without_middle("http://a.example/b", 20.0, 900.0), "http://a.example/b");
+        for text in [long.as_str(), "http://a.example/b"] {
+            let bar = address(text, 1440, 48).unwrap();
+            let lit: Vec<(u32, u32)> = bar.enumerate_pixels().filter(|(_, _, p)| p.0[0] > 200).map(|(x, y, _)| (x, y)).collect();
+            assert!(lit.len() > 40 && lit.iter().all(|(x, y)| (20..1420).contains(x) && (6..42).contains(y)), "{text}");
+        }
+        assert!(address("", 300, 10).unwrap().pixels().all(|p| p.0 == DARK || p.0 == FIELD));
+        assert!(address("x", 1, 1).is_ok());
     }
 
     /// Of the languages this system has fonts for.

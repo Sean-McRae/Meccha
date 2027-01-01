@@ -4611,8 +4611,7 @@ impl Agent {
     /// its findings, if any.
     async fn run_visual_check(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &visual_check::VisualJob) -> Option<String> {
         let input = job.call(&self.runtime.cwd);
-        let check = Box::pin(run_subagent_from_agent(self, &input));
-        match check.await {
+        match self.checked_in(job.time, self.state.clock.for_the_last_word(), &input).await {
             Ok(report) => visual_check::findings(&report),
             Err(err) => {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Result check skipped: {err:#}")));
@@ -4621,12 +4620,29 @@ impl Agent {
         }
     }
 
+    /// Somebody else's check, which the person waits for: when its time is
+    /// over it is asked for what it has seen so far, and soon after that the
+    /// person is not kept waiting any more.
+    async fn checked_in(&self, time: std::time::Duration, last_word: std::time::Duration, input: &Value) -> Result<String> {
+        let id = new_subagent_id(&self.session_id);
+        let mut check = Box::pin(run_subagent_as(self, input, Some(id.clone())));
+        tokio::select! {
+            biased;
+            done = &mut check => return done,
+            _ = tokio::time::sleep(time) => crate::agent_control::steer(&id, crate::mission::TIME_TO_REPORT),
+        }
+        tokio::select! {
+            biased;
+            done = &mut check => done,
+            _ = tokio::time::sleep(last_word) => Err(anyhow!("it was not done after {}", crate::clock::say(time + last_word))),
+        }
+    }
+
     /// Review a turn's changes inside the turn; its findings, if any.
-    async fn run_auto_review(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &side_review::ReviewJob) -> Option<String> {
+    async fn run_auto_review(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &side_review::ReviewJob, time: std::time::Duration) -> Option<String> {
         // The subagent's own Task block shows the review; no extra notice.
         let input = job.call(&self.runtime.cwd);
-        let review = Box::pin(run_subagent_from_agent(self, &input));
-        match review.await {
+        match self.checked_in(time, self.state.clock.for_the_last_word(), &input).await {
             Ok(report) => side_review::findings(&report),
             Err(err) => {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Auto-review skipped: {err:#}")));
@@ -5952,7 +5968,7 @@ impl Agent {
                     if job.files.len() >= 2 && in_git_work_tree(&self.runtime.cwd) {
                         reviewed_this_turn = true;
                         // A clean review needs no reply: the turn is done.
-                        let report = in_time!(self, self.run_auto_review(tx, &job), None);
+                        let report = in_time!(self, self.run_auto_review(tx, &job, self.state.clock.for_a_check(started.elapsed())), None);
                         if let Some(report) = report {
                             // Tagged as injected context: transcripts show it
                             // as a system note, never as something the user typed.
@@ -5993,7 +6009,7 @@ impl Agent {
                         }
                         if !files.is_empty() {
                             let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
-                            let job = visual_check::VisualJob::new(prompt, files, examples);
+                            let job = visual_check::VisualJob::new(prompt, files, examples, self.state.clock.for_a_check(started.elapsed()));
                             self.emit_tx(
                                 tx,
                                 AgentEvent::Checking(format!(
@@ -7490,8 +7506,13 @@ fn subagent_system_prompt(
 }
 
 async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String> {
+    run_subagent_as(parent, input, None).await
+}
+
+/// The same under an id that is known before it begins.
+async fn run_subagent_as(parent: &Agent, input: &Value, id: Option<String>) -> Result<String> {
     let ctx = parent.tool_context();
-    let run = run_subagent_inner(&ctx, input, None, None, false);
+    let run = run_subagent_inner(&ctx, input, id, None, false);
     let result = match &parent.slot {
         Some(slot) => slot.lend(run).await,
         None => run.await,

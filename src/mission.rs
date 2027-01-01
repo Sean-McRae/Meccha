@@ -1711,10 +1711,13 @@ fn with_queues<T>(f: impl FnOnce(&mut Queues) -> T) -> T {
 /// How a message from an agent's shell starts (`daemon_guard::tag_steer`).
 pub const FROM_AN_AGENT: &str = "[sent from a shell inside Meccha session";
 
+/// Said to somebody who checks when the time for it is over.
+pub const TIME_TO_REPORT: &str = "<time_to_report>\nThe time for this check is over, and the person waits for the result. Look at nothing more: reply now with what you have seen so far, in the form you were asked for. What you did not get to is named in one sentence, and is no finding.\n</time_to_report>";
+
 /// Delivered as a steer, but Meccha (or an agent's shell) wrote it.
 pub fn is_notice(text: &str) -> bool {
     let text = text.trim();
-    text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
+    text == TIME_TO_REPORT || text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
 }
 
 const ANSWER_OPEN: &str = "<question-answer by=\"user\">\nYou said you cannot go on without: ";

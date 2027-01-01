@@ -482,6 +482,32 @@ async fn a_visual_result_is_checked_by_a_critic_before_the_person_sees_it() {
     assert!(turn.result.ends_with("Fixed the small-screen overlap and checked it."), "{}", turn.result);
 }
 
+/// A check has its time. When that is over it is asked for what it has seen
+/// so far, and that counts; one that does not come to an end even then is not
+/// waited for.
+#[tokio::test]
+async fn a_check_whose_time_is_over_says_what_it_has_seen() {
+    let dir = repo(&[("index.html", "<!doctype html><title>shop</title>")]);
+    let server = MockServer::start(vec![]).await;
+    let page = dir.path().join("index.html");
+    let seen = route(&server, vec![
+        ("You judge a result somebody else made", vec![
+            tool("Read", json!({"file_path": page})),
+            text("The price is missing; a real shop shows it."),
+            text("Never asked for."),
+        ]),
+    ]);
+    let agent = steward_with(dir.path(), &server.url, |_| {});
+    let job = visual_check::VisualJob::new("make a shop", vec![page], vec![], std::time::Duration::ZERO);
+    let found = agent.run_visual_check(&None, &job).await;
+    assert_eq!(found.as_deref(), Some("The price is missing; a real shop shows it."));
+    let asked = bodies_for(&seen, "You judge a result somebody else made");
+    assert!(asked[0].contains("The person waits for this: you have about "), "{}", asked[0]);
+    assert!(asked[1].contains("<time_to_report>") && asked[1].contains("what you have seen so far"), "{}", asked[1]);
+    let late = agent.checked_in(std::time::Duration::ZERO, std::time::Duration::ZERO, &job.call(dir.path())).await;
+    assert!(late.unwrap_err().to_string().contains("not done after"));
+}
+
 /// Asked for approval, it fails the test: nobody is at this dialog.
 struct NoDialogs;
 

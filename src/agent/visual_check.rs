@@ -10,7 +10,7 @@
 use crate::provider::{Block, Message};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The extensions of results a person looks at.
 pub(crate) fn is_deliverable(path: &Path) -> bool {
@@ -197,11 +197,13 @@ pub(crate) struct VisualJob {
     pub request: String,
     pub files: Vec<PathBuf>,
     pub examples: Vec<PathBuf>,
+    /// How long it may take.
+    pub time: Duration,
 }
 
 impl VisualJob {
-    pub fn new(request: &str, files: Vec<PathBuf>, examples: Vec<PathBuf>) -> VisualJob {
-        VisualJob { request: request.to_string(), files, examples }
+    pub fn new(request: &str, files: Vec<PathBuf>, examples: Vec<PathBuf>, time: Duration) -> VisualJob {
+        VisualJob { request: request.to_string(), files, examples, time }
     }
 
     /// The critic's brief. It gets the request, where the result is and the
@@ -223,8 +225,9 @@ impl VisualJob {
             "A result was just made for this request, and the maker is about to hand it to the person. Judge it before they see it.\n\nThe request, in the person's own words:\n<request>\n{}\n</request>\n\nThe result a person opens or looks at (what this turn made or changed):\n{}\n"
             , self.request.chars().take(4_000).collect::<String>(), files
         ) + &format!(
-            "Real examples to hold it against (already found for this work; find one yourself too, in case these are the wrong ones):\n{}\nOpen the result the way the person will: for a page, start a local server if it needs one and use Browser to open and screenshot it; for an image, Read it; for a sound, play it; for a document, open it the way the person's program shows it; for another kind, use the program that shows or runs it. Open the real examples too. Look closely at the main thing first, then run or use it the way the person will. Put it beside the real thing at the same size, measure the differences with Compare, and report the differences that matter, biggest first, at most five. For each: what the real thing has, what this result has (with numbers where you can measure), and the change that closes it. If the whole approach cannot reach the result, say that first and name the right one. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. Do not change the result.\n",
-            examples
+            "Real examples to hold it against (already found for this work; find one yourself too, in case these are the wrong ones):\n{}\nOpen the result the way the person will: for a page, start a local server if it needs one and use Browser to open and screenshot it; for an image, Read it; for a sound, play it; for a document, open it the way the person's program shows it; for another kind, use the program that shows or runs it. Open the real examples too. Look closely at the main thing first, then run or use it the way the person will. Put it beside the real thing at the same size, measure the differences with Compare, and report the differences that matter, biggest first, at most five. For each: what the real thing has, what this result has (with numbers where you can measure), and the change that closes it. If the whole approach cannot reach the result, say that first and name the right one. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. Do not change the result.\n\nThe person waits for this: you have about {}. Look first at what the request turns on, whether all of it is there and can be seen, and at the rest in the time that is left. As soon as you know what matters, report.\n",
+            examples,
+            crate::clock::say(self.time)
         )
     }
 
@@ -348,7 +351,7 @@ mod tests {
     #[test]
     fn the_critic_gets_the_request_the_result_and_real_examples_only() {
         let dir = tempfile::tempdir().unwrap();
-        let job = VisualJob::new("Make a landing page styled after our product", vec![dir.path().join("index.html")], vec![dir.path().join("real.png")]);
+        let job = VisualJob::new("Make a landing page styled after our product", vec![dir.path().join("index.html")], vec![dir.path().join("real.png")], Duration::from_secs(220));
         let call = job.call(dir.path());
         assert_eq!(call["subagent_type"], "critic");
         let prompt = call["prompt"].as_str().unwrap();
@@ -356,6 +359,7 @@ mod tests {
         assert!(prompt.contains("- index.html"), "{prompt}");
         assert!(prompt.contains("real.png"), "{prompt}");
         assert!(prompt.contains("No difference that matters"), "{prompt}");
+        assert!(prompt.contains("you have about 3m 40s."), "{prompt}");
         assert!(!prompt.to_lowercase().contains("the maker says"), "no opinion from the maker: {prompt}");
     }
 }

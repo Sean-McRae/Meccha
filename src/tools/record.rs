@@ -47,7 +47,7 @@ pub fn tool_def() -> ToolDef {
             "type": "object",
             "properties": {
                 "do": {"type": "string", "enum": ["begin", "chapter", "show", "end", "cover"]},
-                "of": {"type": ["string", "array"], "items": {"type": "string"}, "description": "What the film shows from now on: a window's title or program, \"browser\" for the page you work in, a tab's title, \"terminal\" for your own, the id of a terminal or background command, \"screen\", \"screen 2\" or \"all screens\"."},
+                "of": {"type": ["string", "array"], "items": {"type": "string"}, "description": "What the film shows from now on: a window's title or program, \"browser\" for the page you work in, with its address over it, a tab's title, \"terminal\" for your own, the id of a terminal or background command, \"screen\", \"screen 2\" or \"all screens\"."},
                 "to": {"type": "string", "description": "begin and cover: the .mp4 file to make. One that is there stays as it is: another take gets a name of its own, and the earlier one is kept until the new one is seen to be better."},
                 "film": {"type": "string", "description": "cover: the film to cover places in. It stays as it is."},
                 "hide": {"type": "array", "description": "cover: what is not to be seen.", "items": {"type": "object", "properties": {
@@ -548,6 +548,12 @@ fn named(input: &Value) -> Vec<String> {
     std::iter::once(&input["close"]).chain(input["marks"].as_array().into_iter().flatten().map(|m| &m["at"])).filter_map(Value::as_str).filter(|at| !at.trim_start().starts_with('[')).map(str::to_string).collect()
 }
 
+/// How far below its place in the agent's own picture something is in the
+/// film's: over a page stands its address.
+fn lower(part: &Part, shown: &Shown) -> f32 {
+    if matches!(part.of, Of::Page) { page::bar(shown.seen.0 as f32) } else { 0.0 }
+}
+
 /// How a chapter is to be shown, as it was asked for.
 fn looks(input: &Value, session_dir: &Path, on: &On) -> Result<Step, String> {
     let there = |key: &str| !input[key].is_null() && input[key] != json!([]) && input[key] != json!("");
@@ -566,7 +572,10 @@ fn looks(input: &Value, session_dir: &Path, on: &On) -> Result<Step, String> {
     if marks.iter().any(|m| m.kind == meccha_pixels::mark::Kind::Cover) {
         return Err(no("A mark covers nothing for good in a film: cover is a call of its own, once the film is there".into()));
     }
-    Ok(Step { close: close.map(|[x, y, w, h]| Place::new(x, y, w, h)), marks, snug: mark::by_name(&input["close"]), seen: shown.map(|s| s.seen).filter(|s| s.0 > 0 && s.1 > 0), ..Step::default() })
+    let down = shown.as_ref().map_or(0.0, |s| lower(one, s));
+    let marks = marks.into_iter().map(|m| Mark { at: Place::new(m.at.x, m.at.y + down, m.at.w, m.at.h), ..m }).collect();
+    let seen = shown.map(|s| s.seen).filter(|s| s.0 > 0 && s.1 > 0).map(|(w, h)| (w, h + down.round() as u32));
+    Ok(Step { close: close.map(|[x, y, w, h]| Place::new(x, y + down, w, h)), marks, snug: mark::by_name(&input["close"]), seen, ..Step::default() })
 }
 
 /// The same where several are shown side by side: a place is said by the words
@@ -574,22 +583,22 @@ fn looks(input: &Value, session_dir: &Path, on: &On) -> Result<Step, String> {
 fn looks_at_several(input: &Value, session_dir: &Path, on: &On) -> Result<Step, String> {
     let lies = lock(&on.lies).clone();
     let words = named(input);
-    let parts: Vec<(Shown, Place)> = on.parts.iter().zip(&lies.places).filter(|(_, at)| at.w > 0.0).filter_map(|(part, at)| Some((seen(session_dir, part, &words)?, *at))).collect();
+    let parts: Vec<(Shown, Place, f32)> = on.parts.iter().zip(&lies.places).filter(|(_, at)| at.w > 0.0).filter_map(|(part, at)| seen(session_dir, part, &words).map(|shown| (lower(part, &shown), shown)).map(|(down, shown)| (shown, *at, down))).collect();
     if parts.is_empty() {
         return Err(format!("You were shown no picture of {} yet, so it is not known what stands where: take one of the whole of each, then name the place again.", on.name));
     }
-    fn find<T>(at: &Value, parts: &[(Shown, Place)], read: impl Fn(&Shown) -> Result<T, String>, put: impl Fn(T, &dyn Fn(Place) -> Place) -> T) -> Result<T, String> {
+    fn find<T>(at: &Value, parts: &[(Shown, Place, f32)], read: impl Fn(&Shown) -> Result<T, String>, put: impl Fn(T, &dyn Fn(Place) -> Place) -> T) -> Result<T, String> {
         if !mark::by_name(at) {
             return Err("Several are shown, and numbers do not tell in which of them: say the words on the thing, or show that one alone.".into());
         }
         let mut first = None;
-        for (shown, lies) in parts {
-            let (w, h) = (shown.seen.0.max(1) as f32, shown.seen.1.max(1) as f32);
+        for (shown, lies, down) in parts {
+            let (w, h) = (shown.seen.0.max(1) as f32, shown.seen.1.max(1) as f32 + down);
             match read(shown) {
                 Ok(_) if ((w / h) / (lies.w / lies.h) - 1.0).abs() > 0.03 => {
                     first.get_or_insert("the picture of it is from when it had another shape: look at it once more".to_string());
                 }
-                Ok(found) => return Ok(put(found, &|p: Place| Place::new(lies.x + p.x * lies.w / w, lies.y + p.y * lies.h / h, p.w * lies.w / w, p.h * lies.h / h))),
+                Ok(found) => return Ok(put(found, &|p: Place| Place::new(lies.x + p.x * lies.w / w, lies.y + (p.y + down) * lies.h / h, p.w * lies.w / w, p.h * lies.h / h))),
                 Err(why) => {
                     first.get_or_insert(why);
                 }
@@ -621,7 +630,7 @@ fn looks_at_several(input: &Value, session_dir: &Path, on: &On) -> Result<Step, 
     if marks.iter().any(|m| m.kind == meccha_pixels::mark::Kind::Cover) {
         return Err("A mark covers nothing for good in a film: cover is a call of its own, once the film is there.".into());
     }
-    let one = close.and_then(|at| parts.iter().map(|(_, lies)| *lies).find(|lies| lies.within(&at).w > 0.0 && lies.within(&at).h > 0.0));
+    let one = close.and_then(|at| parts.iter().map(|(_, lies, _)| *lies).find(|lies| lies.within(&at).w > 0.0 && lies.within(&at).h > 0.0));
     Ok(Step { snug: close.is_some(), close, one, marks, seen: Some(lies.size), ..Step::default() })
 }
 
@@ -1128,7 +1137,10 @@ mod tests {
         let input = json!({"close": "save", "marks": [{"do": "circle", "at": "Save", "text": "Here"}]});
         for (of, name, x) in [(Of::Window, "Letter (Writer)", 2.0), (Of::Window, "New title (Writer)", 3.0), (Of::Window, "Letter (Writer) #2", 2.0), (Of::Page, "the browser's page", 5.0)] {
             let step = looks(&input, &chat, &on(of, name)).unwrap();
-            assert_eq!((step.close, step.marks[0].at, step.seen), (Some(Place::new(x, x, 50.0, 20.0)), Place::new(x, x, 50.0, 20.0), Some((400, 300))), "{name}");
+            // Over a page stands its address, and all is that much lower.
+            let down = if matches!(of, Of::Page) { page::bar(400.0) } else { 0.0 };
+            let at = Place::new(x, x + down, 50.0, 20.0);
+            assert_eq!((step.close, step.marks[0].at, step.seen), (Some(at), at, Some((400, 300 + down.round() as u32))), "{name}");
         }
         // Of the screen there is none: words are not found, numbers are.
         assert!(looks(&input, &chat, &on(Of::Screen, "the screen")).unwrap_err().contains("no picture of the screen"));
@@ -1138,13 +1150,17 @@ mod tests {
         // Side by side a word is where it stands in the first that has it, and
         // a number does not say in which.
         let both = On::new(vec![(part("Letter (Writer)", Of::Window, Some(1)), bar()), (part("the browser's page", Of::Page, None), bar())], None).unwrap().0;
-        *lock(&both.lies) = Lies { size: (412, 150), places: vec![Place::new(0.0, 0.0, 200.0, 150.0), Place::new(212.0, 0.0, 200.0, 150.0)], times: 0.5 };
+        *lock(&both.lies) = Lies { size: (412, 150), places: vec![Place::new(0.0, 0.0, 200.0, 150.0), Place::new(212.0, 0.0, 200.0, 150.0 + page::bar(200.0))], times: 0.5 };
         let step = looks(&input, &chat, &both).unwrap();
         assert_eq!((step.close, step.marks[0].at, step.seen), (Some(Place::new(1.0, 1.0, 25.0, 10.0)), Place::new(1.0, 1.0, 25.0, 10.0), Some((412, 150))));
         assert_eq!(step.one, Some(Place::new(0.0, 0.0, 200.0, 150.0)));
         lock(&both.lies).places[0] = Place::default();
         let other = looks(&input, &chat, &both).unwrap();
-        assert_eq!((other.close, other.one), (Some(Place::new(214.5, 2.5, 25.0, 10.0)), Some(Place::new(212.0, 0.0, 200.0, 150.0))));
+        let close = other.close.unwrap();
+        for (is, should) in [(close.x, 214.5), (close.y, 2.5 + page::bar(200.0)), (close.w, 25.0), (close.h, 10.0)] {
+            assert!((is - should).abs() < 0.01, "{close:?}");
+        }
+        assert_eq!(other.one, Some(Place::new(212.0, 0.0, 200.0, 150.0 + page::bar(200.0))));
         assert!(looks(&json!({"close": [1, 2, 30, 40]}), &chat, &both).unwrap_err().contains("in which of them"));
     }
 

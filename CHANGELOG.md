@@ -19,6 +19,9 @@ All notable changes to Meccha, newest first.
 - **A busy server of your own no longer costs Meccha its memory.** When the server did not say within 4 seconds how much it can hold, the whole session went on with a guess of 32,768 tokens and gave up older parts of long work far too early. Meccha now uses what the server said the last time, keeps asking, and takes the true number when it comes.
 - **Everything of Meccha's at one server of your own stands in one line.** Several open chats, the terminal and the background work count each other's requests now, so that what you say finds its place there too.
 
+### The look before you see a result
+- **It no longer keeps you waiting for a quarter of an hour.** Before you get a page, a film or a document, somebody who did not make it looks at it. That look now has its time: a small part of what the work took, and never less than some steps of the model you use. When it is over, what was seen until then counts. The review of changed code has the same.
+
 ### Looking things up
 - **No crash when two pages share the answer.** If one page had the name and another the matter, the look beside the work ended without a word. Now both are read.
 
@@ -29,6 +32,7 @@ All notable changes to Meccha, newest first.
 - **A remark comes while it still fits**, also where something moves all the time and Meccha waits for something at the same moment. It used to wait for every look that had begun meanwhile, and was often too old by then to be said.
 
 ### Films
+- **A film of the browser shows the address of the page**, in a line over it. Where something was done by going to an address, the film showed what came of it and not how.
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
 - **What the computer plays can be in the film**, under the spoken words: a game, a player, the tone of an alert. Only when it is asked for, and you are asked first, for it is everything the computer plays, your music and your calls too. Never the microphone. It is heard where it happened; while the film waits for a sentence it is silent.

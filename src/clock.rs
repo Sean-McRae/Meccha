@@ -123,6 +123,19 @@ impl Clock {
         steps.get(steps.len() / 2).copied().unwrap_or(STEP)
     }
 
+    /// How long somebody may check what was made in `work`: a small part of
+    /// that, and long enough for some steps of this model however slow it is.
+    pub fn for_a_check(&self, work: Duration) -> Duration {
+        let step = self.step();
+        let least = Duration::from_secs(150).max(step * 8);
+        (work / 6).clamp(least, least.max(Duration::from_secs(600)))
+    }
+
+    /// How long that may be finished for when the time is over.
+    pub fn for_the_last_word(&self) -> Duration {
+        Duration::from_secs(60).max(self.step() * 4)
+    }
+
     /// How long a command is waited for before it goes on by itself: going
     /// on costs the model a step or two, so waiting a few steps is cheaper.
     pub fn patience(&self) -> Duration {
@@ -607,6 +620,15 @@ mod tests {
         let half = state_lines(&state, dir.path()).unwrap();
         assert!(half.contains("so far: film.py (7 B)"), "{half}");
         assert!(time_is_up(&state, dir.path(), false).contains("film.py (7 B)"));
+    }
+
+    #[test]
+    fn a_check_takes_a_small_part_of_the_work_and_some_steps_of_a_slow_model() {
+        let (clock, secs) = (Clock::default(), Duration::from_secs);
+        assert_eq!((clock.for_a_check(secs(60)), clock.for_a_check(secs(1_320)), clock.for_a_check(secs(36_000))), (secs(150), secs(220), secs(600)));
+        assert_eq!(clock.for_the_last_word(), secs(60));
+        (0..5).for_each(|_| clock.note_step(secs(90)));
+        assert_eq!((clock.for_a_check(secs(60)), clock.for_the_last_word()), (secs(720), secs(360)));
     }
 
     #[test]
