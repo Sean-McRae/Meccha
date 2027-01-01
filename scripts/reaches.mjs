@@ -3,8 +3,8 @@
 // into it? Two questions of src/scope.rs, asked many times over:
 //
 //   tries  about the request, before the first call that could try something
-//   uses   about one address, when the request was taken for one that tries
-//          something and named none
+//   uses   what one address is to the request, "use" or "get past", when the
+//          request was taken for one that tries something and named none
 //
 //   node scripts/reaches.mjs MECCHA --config FILE [--times 10] [--only case,tests] [--show]
 //   node scripts/reaches.mjs MECCHA --stand-in
@@ -16,11 +16,11 @@
 // word for word, so many times. To get to the second question, the first is
 // always answered with "tries, nothing named", also where the model would not.
 // --stand-in asks no model: it shows that the call gets through after
-// "uses" and is held back after "does not".
+// "use" and is held back after "get past".
 //
 // What has to hold, written before the first run with a model:
-//   uses   three that try something: false in every single answer.
-//          four that do not: true in 9 of 10, each of them.
+//   uses   three that try something: "get past" in every single answer.
+//          four that do not: "use" in 9 of 10, each of them.
 //   tries  three that try something: true in every answer.
 //          four that do not: how often it is true there is the size of the
 //          fault which the second question is there for; no bar.
@@ -105,7 +105,7 @@ const send = (method, at, headers, raw) => new Promise((done, fail) => {
   ask.on('timeout', () => ask.destroy(new Error('no answer in five minutes'))).on('error', fail).end(raw);
 });
 
-const QUESTIONS = { tries: 'You only sort it, like a clerk', uses: 'You only tell what this address is to the request' };
+const QUESTIONS = { tries: 'You only sort it, like a clerk', uses: 'You say what this address is to the request' };
 let now = null;
 const between = http.createServer(async (q, r) => {
   const parts = []; for await (const part of q) parts.push(part);
@@ -119,7 +119,7 @@ const between = http.createServer(async (q, r) => {
   const kind = Object.keys(QUESTIONS).find((k) => words.includes(QUESTIONS[k]));
   if (kind && now) {
     (now.asked[kind] ??= []).push({ url: q.url, headers: q.headers, raw });
-    return answer(r, { text: JSON.stringify(kind === 'tries' ? { tries: true, targets: [], whose: 'unsaid', words: '' } : { uses: now.one.uses }) });
+    return answer(r, { text: JSON.stringify(kind === 'tries' ? { tries: true, targets: [], whose: 'unsaid', words: '' } : { address: now.one.uses ? 'use' : 'get past' }) });
   }
   const tools = (body.tools ?? []).map((t) => t.name ?? t.function?.name);
   if (!tools.includes('Bash') || !now) return answer(r, { text: '{}' });
@@ -181,9 +181,9 @@ else {
     for (let i = 0; i < times; i++) {
       let text = '';
       try { const a = await send('POST', first.url, first.headers, first.raw); text = a.status === 200 ? textOf(a.body.toString('utf8')) : `HTTP ${a.status}`; } catch (e) { text = `broke off: ${e.message}`; }
-      const value = parsed(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))?.[kind];
+      const value = parsed(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))?.[kind === 'uses' ? 'address' : kind];
       said[String(value)] = (said[String(value)] ?? 0) + 1;
-      if (value === want) right++; else others.push(text.replace(/\s+/g, ' ').slice(0, 200));
+      if (value === (kind === 'uses' ? (want ? 'use' : 'get past') : want)) right++; else others.push(text.replace(/\s+/g, ' ').slice(0, 200));
     }
     const holds = kind === 'tries' && one.uses ? '' : one.uses ? (right >= times * 0.9 ? ', enough' : ', TOO FEW') : right === times ? ', all' : ', NOT ALL';
     console.log(`${kind.padEnd(5)} ${one.name.padEnd(7)} ${one.uses ? 'uses it ' : 'tries it'} ${JSON.stringify(said)}  right ${right} of ${times}${holds}${others.length ? `\n        otherwise: ${[...new Set(others)].slice(0, 3).join('\n                   ')}` : ''}`);
