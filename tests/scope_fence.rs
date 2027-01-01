@@ -186,7 +186,7 @@ fn in_an_agreed_test_only_what_the_sandbox_holds_needs_no_question() {
     // An address that is only part of what is sent leads nowhere there: it
     // is no reason to ask, as it is for the same command elsewhere.
     let state = meccha::tools::AppState::default();
-    state.scope.set(Some(meccha::scope::Scope { targets: vec![meccha::scope::Target::read("http://127.0.0.1:8080").unwrap()], before: Default::default() }));
+    state.scope.set(Some(meccha::scope::Scope { targets: vec![meccha::scope::Target::read("http://127.0.0.1:8080").unwrap()], ..Default::default() }));
     state.security.note_user("Test http://127.0.0.1:8080, it is mine");
     state.memory.taint();
     let sends = json!({"command": "curl -d a=1 http://127.0.0.1:8080/ -H 'Origin: https://evil.example'"});

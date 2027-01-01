@@ -271,7 +271,7 @@ async fn of_two_named_targets_one_alone_can_be_agreed_to() {
         assert_eq!(targets, two()[1..]);
         assert_eq!(left(&two(), &targets), ["127.0.0.1:8080: asked about it just now, the person said to leave it alone"]);
         // The other is not brought up again by the work.
-        assert!(!also(&ctx, "127.0.0.1:8080", Target::read("http://127.0.0.1:8080")));
+        assert_eq!(also(&ctx, "127.0.0.1:8080", "").await, May::Not);
         assert_eq!(person.1.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
