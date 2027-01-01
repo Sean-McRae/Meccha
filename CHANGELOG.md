@@ -2,9 +2,10 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.27.1 (2027-01-01)
 
-- **A held back address stays held back by any name.** A page on the web whose name leads to this computer or one beside it was let through, though the address itself was not part of the work.
+- **Your own services are no longer held back.** Meccha checked with every request whether an address belonged to the work, and sometimes kept the work from a harmless program on your own computer. That check is switched off until there is a better one. Permission modes, your rules and the sandbox work as before. In the modes that ask, commands that test a system of yours now ask like any other.
+- **One question less to the model with every request.** The check asked the model beside your request; on a server of your own that does one thing at a time, this could cost up to half a minute.
 
 ## v0.27.0 (2027-01-01)
 

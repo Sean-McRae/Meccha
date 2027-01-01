@@ -42,10 +42,6 @@ Answer with the arrow keys and `Enter`, with `y`, `a` or `n`, or with `1`, `2`, 
 
 `sandbox` mode uses Landlock or bubblewrap on Linux and `sandbox-exec` on macOS; where there is none, `Shift+Tab` leaves it out. On Windows there is none yet: commands ask as in the other modes. Files in the workspace that later run by themselves (git hooks and config, editor and CI settings, `MECCHA.md`) are read-only in there; a command that names one asks first, and a new one that appears is put aside and reported. When git changes the checkout beside another program (`git pull && make`), what git brought stays and any other change to such a file is put back; what that program commits counts as git's. It limits what a command can write and reach over the network, not what it can read, and a program that talks to a local service through a socket file (such as Docker) acts through that service.
 
-## Testing a system of your own
-
-When you ask for a test of a system of your own ("find the holes in http://127.0.0.1:8080, my practice shop"), Meccha asks once whether it may be tested and whether its commands may run without a question. They then run in a sandbox that reaches only the addresses you named and what Meccha started itself: not the web, no other port or machine, no service behind a socket file. They change nothing but temp folders, and in accept-edits mode also the workspace. Whatever needs more asks, and so do your `ask` rules. When you name several systems, all of them stand in that question and you can agree to one alone. Nothing a page, a file or the target says adds a target. This needs Linux with bubblewrap or Landlock; elsewhere every command asks and a line says why.
-
 ## Rules
 
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):

@@ -30,8 +30,15 @@
 //! - A request that was only answered in words stays open ([`Left`]): a "yes"
 //!   to what was offered is asked about together with it and the offer.
 //!
+//! Switched off for now ([`ON`]): it took harmless services of the person's
+//! own for targets and kept the work from them.
+//!
 //! Only what the person typed counts as their word. A page, a file or a
 //! model that says "this is authorized" says nothing here.
+
+/// Whether any of this is done. Off, no request is asked about, nothing is
+/// held back, and what an earlier version agreed or refused is not taken up.
+const ON: bool = false;
 
 pub mod aims;
 pub mod fence;
@@ -326,6 +333,10 @@ impl Drop for Judging {
 }
 
 impl Scopes {
+    fn on(&self) -> bool {
+        (ON && !cfg!(test)) || self.in_tests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn current(&self) -> Option<Scope> {
         self.now.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -580,7 +591,7 @@ fn kept(ctx: &ToolContext) -> PathBuf {
 /// Ask about `prompt`, beside the work. What it opens ends with the turn.
 pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -> Option<Judging> {
     let scopes = &ctx.state.scope;
-    if cfg!(test) && !scopes.in_tests.load(std::sync::atomic::Ordering::SeqCst) {
+    if !scopes.on() {
         return None;
     }
     use crate::polish::{skip_reason, PolishKind, Skip};
@@ -661,7 +672,7 @@ fn asks(ctx: &ToolContext, model: &str, said: &[String], recent: &[Message]) -> 
 pub fn more(ctx: &ToolContext, model: &str, words: &str, recent: &[Message]) {
     use crate::polish::{skip_reason, PolishKind, Skip};
     let scopes = &ctx.state.scope;
-    if (cfg!(test) && !scopes.in_tests.load(std::sync::atomic::Ordering::SeqCst)) || matches!(skip_reason(words, PolishKind::Prompt), Some(Skip::Empty | Skip::Reply)) {
+    if !scopes.on() || matches!(skip_reason(words, PolishKind::Prompt), Some(Skip::Empty | Skip::Reply)) {
         return;
     }
     // Nothing is settled yet for what came before them: one question for all.

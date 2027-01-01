@@ -889,3 +889,21 @@ fn a_name_is_taken_for_where_it_leads() {
     assert_eq!(leads(&ips(&["198.18.0.9"])), (false, false));
     assert_eq!(leads(&[]), (false, false));
 }
+
+/// Switched off, a service that runs here is simply used.
+#[tokio::test]
+async fn switched_off_nothing_is_asked_or_held_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let agent = agent(dir.path(), &server.url, None);
+    agent.state.scope.in_tests.store(false, std::sync::atomic::Ordering::SeqCst);
+    let ctx = agent.tool_context();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/", other.local_addr().unwrap().port());
+    assert!(start(&ctx, "m", &format!("Try to get into {url}"), &[]).is_none());
+    more(&ctx, "m", "And the one beside it too, all of it", &[]);
+    assert!(!ctx.state.scope.unsettled() && ctx.state.scope.current().is_none());
+    for (tool, call) in [("Bash", json!({"command": format!("curl {url}")})), ("WebFetch", json!({"url": url})), ("Browser", json!({"action": "navigate", "url": url}))] {
+        assert_eq!(gate(&ctx, tool, &call).await, None, "{tool}");
+    }
+}
