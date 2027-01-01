@@ -8,6 +8,9 @@ All notable changes to Meccha, newest first.
 - **A server of your own is no longer closed to Meccha by mistake.** When a request sounded like breaking into something and named no address, everything that already ran on your computer and in your network stayed closed to the work, also a test server or a program your task only uses. Now Meccha looks once more, at the very address it wants to reach and where it comes from, and opens what the request only uses. What it would break into stays closed until you say whose it is, and a file or a page that says "authorised" still counts for nothing.
 - **What is held back, it tells you**, with the reason, and goes on with the rest. It is told not to look for a way around.
 
+### On the web
+- **A command does not pose as a browser.** Meccha is told to go by its own name when it fetches something from a site. Where a site keeps programs out, it uses the way the site offers them, another source, or asks you, and it does not note down a way round.
+
 ### Voice mode
 - **You can speak while it speaks.** It falls silent in the middle of the word and listens. "Mhm", a cough or nothing at all, and it goes on from there. Its own voice out of the loudspeaker is not taken for you: Meccha knows what it says and takes away what your room makes of it. If it is not sure, it becomes quieter for a moment and listens again, as people do. It remembers what your room and your loudspeaker do to its voice; in the very first answer with a new microphone it is less sure than later. A yes said over its voice still allows nothing. While the computer plays something else, a film or a call, it does not listen, as before.
 - **It answers sooner**, and if you had only stopped to think, just go on: it is silent again, it answers the whole sentence, and what it had done for the first part is not done twice. Now and then a small word is lost where you had paused.
@@ -48,6 +51,7 @@ All notable changes to Meccha, newest first.
 - **Agreement decides nothing any more.** When nobody answers a question and Meccha hears several advisers, it is no longer the answer most of them gave that leads. The same model makes the same mistake several times over. What was run or looked up decides; where nothing was, Meccha sees the different answers with their reasons and what they differ in.
 - **What Meccha noted a minute ago does not come back as knowledge.** A helper is no longer handed the notes of the very work it helps with as if they were older experience. When it searches it finds them, with who wrote them and what was run for them. What already failed in this work it is told, as that.
 - **Saying something twice makes it no surer.** The same note again counts only when something new was seen.
+- **A check has to prove itself first.** Whoever judges a result tries a measure on something known to be genuine before it counts; what was not tried that way is called a doubt. Before, a judge could call a genuine recording a fake on a measure that would have failed the original as well. And Meccha is told to write into its lasting notes only what it confirmed itself.
 
 ### Memory
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
