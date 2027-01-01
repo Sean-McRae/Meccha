@@ -117,7 +117,7 @@ pub fn download() -> Download {
 /// The memory (some 270 MB) is given back when nothing was said for so long.
 const KEEP: Duration = Duration::from_secs(5 * 60);
 /// The same where the computer has little memory left for everything else.
-const KEEP_SHORT: Duration = Duration::from_secs(60);
+pub const KEEP_SHORT: Duration = Duration::from_secs(60);
 const LITTLE: u64 = 1_500_000_000;
 
 struct Loaded {

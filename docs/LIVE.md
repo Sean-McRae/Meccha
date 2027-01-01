@@ -201,7 +201,7 @@ into the message box. `event` is what `meccha voice --json` prints:
 | `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
 | `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
 | `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
-| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: it is not known what this computer plays, so a film is heard as speech), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: it is not known what this computer plays, so a film is heard as speech), `Loading`: the speech model is not in memory yet, and what is said meanwhile is kept, or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
 | `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
 | `cancelled`: `text` | The end; `text` is what was heard, to bring back |
 | `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
@@ -223,21 +223,33 @@ not beside a `dictate`: there is one microphone.
 | `text`: `text` | What the person is saying now, as far as it was heard; it may still change. Empty once it is over |
 | `levels`: `levels`, `voice` | How loud the microphone was, as in `dictation`, and how loud Meccha's own voice is; 20 lines a second. None when the waveform is off |
 | `said`: `message`, `text` | They have finished. It goes on as the message with the id `message`, with its `turn`, `holding` and `steered` like one that was written |
-| `speaks`: `n`, `text` | This sentence begins to sound. The same `n` again: it was held up and is said once more |
-| `spoken`: `n`, `heard` | It is over; `heard` below 1: it was cut off there |
+| `speaks`: `n`, `text` | This sentence begins to sound. The same `n` again: it was held, and goes on from about there |
+| `spoken`: `n`, `heard` | It is over; `heard` below 1: it was cut off or is held there |
 | `question`: `ask`, `say`, `aloud` | An `ask` is put in words. `aloud` true: it can be answered by speaking. False: only the screen answers it |
 | `heard`: `ask`, `text`, `means` | What was said to it: `answer`, `allow` (this once), `deny`, or `unclear`, which changes nothing |
 | `notice`: `kind`, `message` | As in `dictation`, and `NoVoice`: this computer has no voice that can speak; the answers are on the screen |
-| `deaf`: `why`, `message` | Nothing the microphone hears counts now, and `message` says so in a few words: `why` is `speaks` (Meccha speaks itself) or `plays` (this computer plays something). `why` null: it counts again; a `message` is there when the last words were lost and are to be said again |
+| `deaf`: `why`, `message` | Nothing the microphone hears counts now, and `message` says so in a few words: `why` is `speaks` (Meccha speaks itself, and could not find out within two seconds what that sounds like here) or `plays` (this computer plays something). `why` null: it counts again; a `message` is there when the last words were lost and are to be said again |
 | `needs_model`: `offer` | The end: the speech model is missing, as in `dictation` |
 | `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard and not sent |
 | `ended` | The end, by `stop` or with the session |
 
-- While Meccha speaks or this computer plays anything, and half a second after,
-  nothing that is heard becomes text, a message, a yes or a "stop". What the person
-  was saying when it began is thrown away whole, for half a request may be the
-  opposite of it. They interrupt by `hush`, by `interrupt` or by a `user` line; the
-  model is told how far it was heard. When they speak first, Meccha waits.
+- They can speak while Meccha does. It knows its own voice sample by sample, works
+  out what the room makes of it, and takes that away. When somebody else is left, it
+  falls silent in the middle of the word (`spoken` with `heard` below 1). Where it is
+  not sure yet, its voice becomes quieter for a moment and it listens again; nothing is
+  sent for that. What it learned of the room stays for the next conversation with the
+  same microphone (`voice-room` in the settings folder: numbers, nothing that was said).
+  A message or
+  an answer ends what it was saying, and the model is told how far that was heard;
+  "mhm", or nothing at all, and it goes on (`speaks` with the same `n`). After being
+  wrong three times it listens only when it is silent (`deaf`), until it has spoken
+  for a minute more. A yes said over its voice allows nothing.
+- Who goes on within four seconds of their last word may only have stopped to think:
+  the model is told so with that message, with both parts as one.
+- While this computer plays anything else, and half a second after, nothing that is
+  heard becomes text, a message, a yes or a "stop". What the person was saying when it
+  began is thrown away whole, for half a request may be the opposite of it. Then they
+  interrupt by `hush`, by `interrupt` or by a `user` line.
 - "Stop" ends the turn like `interrupt`. "Quiet" silences the voice and the work goes
   on; it speaks again when they speak to it.
 - A question of the agent's own is answered by speaking. A password, what a command

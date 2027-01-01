@@ -1583,9 +1583,14 @@ fn room() -> Box<dyn FnMut() -> Vec<f32>> {
         let mut ears = meccha_ears::open(&meccha_ears::Target::Everything).unwrap();
         return Box::new(move || ears.read().unwrap());
     };
+    hears(&format!("{room}.monitor"))
+}
+
+/// The same of one device of the sound server.
+fn hears(device: &str) -> Box<dyn FnMut() -> Vec<f32>> {
     let rate = format!("--rate={}", meccha_ears::RATE);
     let mut hears = Command::new("parec")
-        .args([&format!("--device={room}.monitor"), &rate, "--channels=2", "--format=float32le", "--latency-msec=20"])
+        .args([&format!("--device={device}"), &rate, "--channels=2", "--format=float32le", "--latency-msec=20"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1610,10 +1615,14 @@ fn room() -> Box<dyn FnMut() -> Vec<f32>> {
 
 impl Recording {
     fn start() -> Recording {
+        Recording::of(room)
+    }
+
+    fn of(source: impl FnOnce() -> Box<dyn FnMut() -> Vec<f32>> + Send + 'static) -> Recording {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let end = done.clone();
         let thread = std::thread::spawn(move || {
-            let mut hears = room();
+            let mut hears = source();
             let (mut sound, mut began) = (Vec::new(), f64::MAX);
             while !end.load(Ordering::SeqCst) {
                 sound.extend(hears());
@@ -1630,6 +1639,12 @@ impl Recording {
         self.done.store(true, Ordering::SeqCst);
         self.thread.join().unwrap()
     }
+}
+
+/// Whose voice the answers have.
+fn who_speaks() -> &'static str {
+    use meccha_voice::talk::natural;
+    if natural::installed() { natural::DEFAULT } else { "the system's voice" }
 }
 
 /// The folder `speech` names, where the system's default microphone is the
@@ -1691,10 +1706,48 @@ fn what_a_pass_costs(speech: &str) -> String {
     table
 }
 
-/// Two sound files as one, with so much silence between the last sound of the
-/// first and the first of the second.
-fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
-    let ((rate, mut sound), (_, second)) = (samples(one), samples(two));
+fn plain(text: &str) -> String {
+    text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ")
+}
+
+/// What the speech model hears in it, word by word.
+fn words_in(rate: u32, sound: &[i16]) -> Vec<meccha_voice::live::Timed> {
+    use meccha_voice::live::{Dictation, Upto, SPEECH};
+    use meccha_voice::vad::FRAME;
+    let heard: Vec<f32> = sound.iter().map(|s| f32::from(*s) / 32_768.0).collect();
+    let mut heard = meccha_voice::sound::Resampler::between(rate, meccha_voice::features::RATE as u32).push(&heard);
+    heard.resize((heard.len() + meccha_voice::features::RATE).next_multiple_of(FRAME), 0.0);
+    static VOICE: std::sync::OnceLock<meccha_voice::Voice> = std::sync::OnceLock::new();
+    let Ok(meccha_voice::Scribe { mut detector, listener }) = VOICE.get_or_init(meccha_voice::Voice::new).scribe(None) else { panic!("the speech model is here") };
+    let speech: Vec<bool> = heard.chunks_exact(FRAME).map(|f| detector(f) > SPEECH).collect();
+    let mut dictation = Dictation::new(listener);
+    dictation.add(&heard, &speech);
+    dictation.take(Upto::End).unwrap()
+}
+
+/// Where one spoken sentence is cut between two of its words: where it is
+/// quiet there and both halves are still heard as they were said. None when
+/// there is no such place.
+fn between(rate: u32, sound: &[i16], first: &str, second: &str) -> Option<usize> {
+    let same = |a: &str, b: &str| plain(a).split_whitespace().eq(plain(b).split_whitespace());
+    let words = words_in(rate, sound);
+    let (last, next) = (first.split_whitespace().next_back()?, second.split_whitespace().next()?);
+    let at = words.windows(2).position(|w| same(&w[0].word.text, last) && same(&w[1].word.text, next))?;
+    // In hundredths of a second.
+    let (a, b) = (words[at].to, words[at + 1].from);
+    let piece = rate as usize / 100;
+    let (from, to) = (((a.min(b) - 0.06).max(0.0) * 100.0) as usize, (((a.max(b) + 0.06) * 100.0) as usize).min(sound.len() / piece));
+    let loud = |n: &usize| sound[n * piece..(n + 1) * piece].iter().map(|s| i64::from(*s).pow(2)).sum::<i64>();
+    let mut places: Vec<usize> = (from..to).collect();
+    places.sort_by_key(loud);
+    let heard = |sound: &[i16]| words_in(rate, sound).iter().map(|w| w.word.text.as_str()).collect::<String>();
+    places.into_iter().take(6).map(|n| n * piece + piece / 2).find(|at| same(&heard(&sound[..*at]), first) && same(&heard(&sound[*at..]), second))
+}
+
+/// Two sounds as one, with so much silence between the last of the first and
+/// the first of the second.
+fn with_halt(rate: u32, one: &[i16], second: &[i16], halt: Duration, to: &Path) {
+    let mut sound = one.to_vec();
     let loud = |s: &i16| s.unsigned_abs() > 200;
     sound.truncate(sound.iter().rposition(loud).unwrap() + 1);
     sound.extend(std::iter::repeat_n(0, (rate as f64 * halt.as_secs_f64()) as usize));
@@ -1713,47 +1766,164 @@ fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
     std::fs::write(to, out).unwrap();
 }
 
-/// How often somebody is cut off who stops to think in the middle of a
-/// sentence. Whatever shortens the wait for an answer is held against this.
+/// Somebody stops to think in the middle of a sentence and goes on, also when
+/// Meccha has begun to answer: none of their words may be lost, and it has to
+/// be silent soon after they go on. Whatever shortens the wait for an answer
+/// is held against this. Two ways to stop: each half spoken as a sentence,
+/// whose voice falls as at an end, and one sentence with the silence put
+/// between two of its words.
 #[test]
-fn who_stops_to_think_is_not_cut_off() {
+fn who_stops_to_think_loses_no_word() {
     let Some(parts) = with_made_up_microphone("MECCHA_TALK_HALTS") else { return };
     let parts = Path::new(&parts);
-    let sentences = std::fs::read_dir(parts).unwrap().count() / 2;
-    assert!(sentences > 0);
-    let (url, _) = model(vec![text("Good.")]);
+    let lines: Vec<&str> = include_str!("spoken/halts.txt").lines().collect();
+    let heard = |rate: u32, sound: &[i16]| words_in(rate, sound).iter().map(|w| w.word.text.as_str()).collect::<String>();
+    let halves = (1..=lines.len()).map(|n| {
+        let ((rate, one), (_, two)) = (samples(&parts.join(format!("{n}-1.wav"))), samples(&parts.join(format!("{n}-2.wav"))));
+        Some((n - 1, rate, one, two))
+    });
+    let cut = lines.iter().enumerate().map(|(n, line)| {
+        let (rate, one) = samples(&parts.join(format!("{}-whole.wav", n + 1)));
+        let (first, second) = line.split_once('|').unwrap();
+        let at = between(rate, &one, first, second)?;
+        Some((n, rate, one[..at].to_vec(), one[at..].to_vec()))
+    });
+    let ways = [("each half a sentence of its own", halves.collect::<Vec<_>>()), ("one sentence, cut between two words", cut.collect::<Vec<_>>())];
+    let url = model_for_each(|_| text("It is done. Nothing else has changed."));
     let folders = folders(&url);
-    let mut talk = Talks(Live::start(&folders, &[]));
+    let marks = folders.config.path().join("marks");
+    let mut talk = Talks(Live::with(&folders, &[], &[("MECCHA_PACE", marks.to_str().unwrap())]));
+    let recording = Recording::start();
+    // What comes out of the loudspeaker alone, where that can be told.
+    let aloud = mouth().map(|_| Recording::of(|| hears("@DEFAULT_MONITOR@")));
     talk.0.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
     talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
     std::thread::sleep(Duration::from_secs(4));
     let whole = folders.config.path().join("whole.wav");
-    let mut table = String::from("| halt in the middle | cut off | what was heard then |\n|---|---|---|\n");
-    let mut cut_soon = 0;
-    for halt in [700, 1200, 2000] {
-        let mut cut = Vec::new();
-        for n in 1..=sentences {
-            with_halt(&parts.join(format!("{n}-1.wav")), &parts.join(format!("{n}-2.wav")), Duration::from_millis(halt), &whole);
+    struct Case {
+        way: usize,
+        halt: u64,
+        began: f64,
+        /// From the first sound to where they go on.
+        goes_on: f64,
+        said: Vec<String>,
+        lost: Vec<String>,
+    }
+    let mut cases = Vec::new();
+    for (way, halt) in (0..ways.len()).flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
+        for (n, rate, one, two) in ways[way].1.iter().flatten() {
+            with_halt(*rate, one, two, Duration::from_millis(halt), &whole);
+            let loud = |s: &i16| s.unsigned_abs() > 200;
+            let spoken = one.iter().rposition(loud).unwrap() - one.iter().position(loud).unwrap();
             let before = talk.all("said").len();
+            let began = since_1970();
             plays(&whole).wait().unwrap();
             std::thread::sleep(Duration::from_secs(5));
             talk.0.get("state");
             let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
-            assert!(!said.is_empty(), "sentence {n} was not heard");
-            if said.len() > 1 {
-                cut.push(said.join(" / "));
+            // Held against what is heard of both halves by themselves, where
+            // that is what was written.
+            let (all, meant) = (plain(&said.join(" ")), plain(&format!("{} {}", heard(*rate, one), heard(*rate, two))));
+            let written = plain(&lines[*n].replace('|', ""));
+            let written: Vec<&str> = written.split_whitespace().collect();
+            let mut all = all.split_whitespace();
+            let lost = meant.split_whitespace().filter(|word| written.contains(word)).filter(|word| !all.clone().any(|w| w == *word) || !all.any(|w| w == *word)).map(str::to_string).collect();
+            cases.push(Case { way, halt, began, goes_on: spoken as f64 / f64::from(*rate) * 1000.0 + halt as f64, said, lost });
+        }
+    }
+    talk.end();
+    let (began, loud) = recording.end();
+    let aloud = aloud.map(Recording::end);
+    let marks: Vec<(f64, String)> =
+        std::fs::read_to_string(&marks).unwrap().lines().filter_map(|l| l.split_once('\t').map(|(at, what)| (at.parse().unwrap(), what.to_string()))).collect();
+    let mut table = String::from("| spoken as | halt in the middle | in two messages | words lost | spoken over | silent after, typical ms | worst ms |\n|---|---|---|---|---|---|---|\n");
+    let (mut worst, mut losses) = (0.0f64, [0; 2]);
+    let mut odd = String::new();
+    for (way, halt) in (0..ways.len()).flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
+        let these: Vec<&Case> = cases.iter().filter(|case| case.way == way && case.halt == halt).collect();
+        let mut silent = Vec::new();
+        for case in &these {
+            let from = ((case.began - began) / 10.0) as usize;
+            let first = (from..loud.len()).find(|at| loud[*at] > 0.004).expect("they were heard") as f64 * 10.0 + began;
+            let on = first + case.goes_on;
+            // It spoke when they went on, or began while they did.
+            let held = marks.iter().position(|m| m.1 == "silent" && m.0 > on && m.0 < on + 4000.0);
+            if let Some(held) = held {
+                let sounds = marks[..held].iter().rfind(|m| m.1 == "sounds").unwrap().0;
+                let mut at = marks[held].0;
+                if let Some((began, loud)) = &aloud {
+                    // The last of it that came out of the loudspeaker.
+                    let last = (0..((at + 500.0 - began) / 10.0) as usize).rev().find(|n| loud.get(*n).is_some_and(|l| *l > 0.004));
+                    at = last.map_or(at, |n| began + n as f64 * 10.0 + 10.0);
+                }
+                silent.push((at - on.max(sounds)).max(0.0));
+            }
+            if !case.lost.is_empty() {
+                odd += &format!("- {}, {} ms: {:?} lost of \"{}\"\n", ways[way].0, halt, case.lost, case.said.join(" / "));
             }
         }
-        cut_soon += if halt == 700 { cut.len() } else { 0 };
-        table += &format!("| {halt} ms | {} of {sentences} | {} |\n", cut.len(), cut.join("; "));
+        silent.sort_by(f64::total_cmp);
+        let lost = these.iter().filter(|case| !case.lost.is_empty()).count();
+        losses[way] += lost;
+        worst = worst.max(silent.last().copied().unwrap_or(0.0));
+        let of = |n: Option<&f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
+        let two = these.iter().filter(|case| case.said.len() > 1).count();
+        table += &format!("| {} | {halt} ms | {two} of {n} | {lost} of {n} | {} | {} | {} |\n", ways[way].0, silent.len(), of(silent.get(silent.len() / 2)), of(silent.last()), n = these.len());
     }
+    table += &format!("\n{odd}\nIt fell silent {} times in all.\n", marks.iter().filter(|m| m.1 == "silent").count());
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-        writeln!(file, "### Who stops to think, {}\n\n{table}", std::env::consts::OS).unwrap();
+        writeln!(file, "### Who stops to think, {}, answered by {}\n\n{table}", std::env::consts::OS, who_speaks()).unwrap();
     }
+    for (n, (way, sounds)) in ways.iter().enumerate() {
+        let count = sounds.iter().flatten().count();
+        assert!(count * 4 >= sounds.len() * 3, "{way}: only {count} could be cut");
+        assert!(losses[n] <= 1, "{way}: {table}");
+    }
+    assert!(worst <= 400.0, "{table}");
+}
+
+/// The person goes on over the answer: it is silent, they are heard, and the
+/// agent has the whole sentence before it, with what it had done already.
+#[test]
+fn over_its_voice_they_are_heard_and_nothing_is_done_twice() {
+    let story = "It is written down now, and there are many more things I could tell you about the lamps in the shop on the corner. There is another sentence.";
+    let (url, asked) = model(vec![tool("Bash", json!({"command": "echo once >> done"})), text(story), text("Both are done.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, FREE, "Write it down and [said] [pause:2.2] [over] turn off the lamp [said] [pause:60]");
+    assert_eq!(talk.of("said")["text"], "Write it down and");
+    talk.of("speaks");
+    let cut = talk.of("spoken");
+    assert!(cut["heard"].as_f64().unwrap() < 1.0, "{cut}");
+    assert_eq!(talk.of("said")["text"], "turn off the lamp");
+    assert_eq!(talk.of("speaks")["text"], "Both are done.");
+    let second = last(&asked);
+    assert!(second.contains("They cut in while you were speaking"), "{second}");
+    assert!(second.contains("what they want is \\\"Write it down and turn off the lamp\\\""), "{second}");
+    assert_eq!(std::fs::read_to_string(folders.work.path().join("done")).unwrap().trim(), "once");
+    assert!(!talk.all("speaks").iter().any(|s| s["text"] == "There is another sentence."));
     talk.end();
-    assert!(cut_soon * 4 <= sentences, "{table}");
+}
+
+/// A listener's sound over it, or nobody at all: it goes on where it was, in
+/// the middle of the sentence.
+#[test]
+fn over_its_voice_a_sound_of_agreement_is_no_message() {
+    let story = "There are many things I could tell you about the lamps in the shop on the corner, and who took each of them home. There is another sentence.";
+    let (url, asked) = model(vec![text(story)]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, &[], "Tell me a story. [said] [pause:3] [over] mhm [said] [pause:60]");
+    let first = talk.of("speaks");
+    let halt = talk.of("spoken");
+    assert!(halt["heard"].as_f64().unwrap() < 1.0, "{halt}");
+    let held = Instant::now();
+    assert_eq!(talk.of("speaks")["n"], first["n"], "it goes on");
+    assert_eq!(talk.of("spoken")["heard"], 1.0);
+    println!("the rest of the sentence took {:?}", held.elapsed());
+    assert_eq!(talk.of("speaks")["text"], "There is another sentence.");
+    assert_eq!((talk.all("said").len(), asked.lock().unwrap().len()), (1, 1));
+    talk.end();
 }
 
 /// From the last sound of a question to the first sound of its answer, on a
@@ -1855,7 +2025,7 @@ fn spoken_questions(takes: Duration) {
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-        writeln!(file, "### A spoken question, {}\n\n{table}\n{passes}", std::env::consts::OS).unwrap();
+        writeln!(file, "### A spoken question, {}, answered by {}\n\n{table}\n{passes}", std::env::consts::OS, who_speaks()).unwrap();
     }
     assert!(whole < 10_000.0);
 }

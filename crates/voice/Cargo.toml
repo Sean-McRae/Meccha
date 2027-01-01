@@ -17,8 +17,6 @@ rten-tensor = "=0.28.0"
 # Runs Meccha's own voice on the CPU, in plain Rust as well.
 ptts = { version = "=0.10.2", default-features = false }
 xn = "=0.2.17"
-# Takes what the computer plays out of what the microphone hears.
-sonora = "=0.3.0"
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net"] }

@@ -69,8 +69,7 @@
 
 .talk-notice:empty,
 .talk-doing:empty,
-.talk-theirs:empty,
-.talk-own:empty {
+.talk-theirs:empty {
   display: none;
 }
 
@@ -103,6 +102,15 @@
 .talk-own {
   font-size: var(--fs-heading);
   line-height: 1.4;
+}
+
+/* It was held there. */
+.talk-unsaid {
+  color: var(--text-3);
+}
+
+.talk-notice.hint {
+  color: var(--text-2);
 }
 
 .talk-doing {

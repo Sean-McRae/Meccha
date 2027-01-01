@@ -107,6 +107,7 @@ impl Teller {
                 (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
             }
             Some(Event::SoFar(text)) => (json!({ "type": "halt", "text": text }), None),
+            Some(Event::CutsIn(_)) => (json!({ "type": "cuts_in" }), None),
             Some(Event::Deaf(why)) => (json!({ "type": "deaf", "deaf": why.is_some() }), None),
             Some(Event::Said(transcript, _)) => {
                 self.live = LiveText::default();
@@ -394,6 +395,7 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         goes_on: None,
         played: None,
         own: None,
+        room: None,
     });
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;

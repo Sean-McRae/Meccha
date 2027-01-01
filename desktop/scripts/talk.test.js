@@ -90,6 +90,21 @@ test('its states, words and questions are known, another talk is not listened to
   assert.deepStrictEqual([talk.on, talk.question], [false, null]);
 });
 
+test('held in the middle of a sentence it goes on from there', async () => {
+  const { say, talk } = await talking();
+  say({ type: 'state', state: 'speaking' });
+  say({ type: 'speaks', n: 1, text: 'There are three files in the folder.' });
+  assert.deepStrictEqual([talk.speaks, talk.upTo, talk.deaf], [true, 1, '']);
+  say({ type: 'spoken', n: 1, heard: 0.5 });
+  assert.deepStrictEqual([talk.speaks, talk.upTo, talk.own], [false, 0.5, 'There are three files in the folder.']);
+  say({ type: 'speaks', n: 1, text: 'There are three files in the folder.' });
+  assert.deepStrictEqual([talk.speaks, talk.upTo], [true, 1]);
+  // They wanted something: the rest is not said any more.
+  say({ type: 'spoken', n: 1, heard: 0.7 });
+  say({ type: 'said', message: 'said-2', text: 'And in the other one?' });
+  assert.deepStrictEqual([talk.own, talk.upTo], ['', 1]);
+});
+
 test('the camera opens at a click only, and an open one is known in every chat', async () => {
   const { chat, say, store } = await talking();
   const { cameraChat } = await import('../renderer/js/camera.js');
@@ -164,7 +179,7 @@ test('a recording is known in every chat, with its file, until it ends or its pr
   assert.strictEqual(recordingOf(chat), null);
 });
 
-test('while it speaks or the computer plays, the view says that nothing is heard', async () => {
+test('where it cannot listen, the view says so', async () => {
   const { say, talk } = await talking();
   say({ type: 'deaf', why: 'speaks', message: 'I listen again when I have finished.' });
   assert.deepStrictEqual([talk.deaf, talk.deafSays], ['speaks', 'I listen again when I have finished.']);

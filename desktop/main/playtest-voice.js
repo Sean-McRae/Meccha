@@ -10,8 +10,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { everly } = require('./playtest-everly.js');
-
 function play(file) {
   const windows = process.platform === 'win32';
   const child = windows
@@ -20,8 +18,39 @@ function play(file) {
   return new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
 }
 
-async function voice(t) {
-  const { js, call, get, until, shot, check, wait, project, numbers } = t;
+/** Reading aloud: paused in a sentence it keeps its place, and says the rest of it, not all of it again. */
+async function readsAloud({ js, check, wait, numbers }) {
+  const read = (expr) => js(`import('./js/aloud.js').then((m) => { const { aloud } = m; return ${expr}; })`).catch(() => null);
+  const holds = async (expr, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await wait(20)) if (await read(expr)) return Date.now();
+    return 0;
+  };
+  const begin = async () => {
+    await js(`import('./js/actions.js').then((m) => m.runAction('aloud.read')); 1`);
+    const from = await holds('aloud.at === 0', 15000);
+    await js(`import('./js/aloud.js').then(({ aloud }) => { aloud.sentences = aloud.sentences.slice(0, 1); }); 1`);
+    return from;
+  };
+  const marked = `!!CSS.highlights.get('aloud') && [...CSS.highlights.get('aloud')].join('|')`;
+  let from = await begin();
+  check('it reads the last reply aloud', from > 0, await read('aloud'));
+  numbers.aloudSentenceMs = (await holds('!aloud.on || aloud.at === 1', 30000)) - from;
+  await read('m.stopReading()');
+  await wait(500);
+  from = await begin();
+  await wait(numbers.aloudSentenceMs * 0.6);
+  const before = await js(marked);
+  await read('m.pauseReading()');
+  await wait(1500);
+  check('paused, the sentence stays marked', !!before && (await js(marked)) === before && (await read('aloud.paused && aloud.at === 0')), before);
+  const paused = Date.now();
+  await read('m.pauseReading()');
+  numbers.aloudRestMs = (await holds('!aloud.on || aloud.at === 1', 30000)) - paused;
+  check('and it goes on from there', numbers.aloudRestMs > 0 && numbers.aloudRestMs < numbers.aloudSentenceMs * 0.8, numbers);
+  await read('m.stopReading()');
+}
+
+async function voice({ js, call, get, until, shot, check, wait, project, numbers }) {
   const speech = process.env.MECCHA_TALK_SPEECH;
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.MECCHA_VOICE_TEST || !speech) {
     check('a machine with a made-up microphone', false, 'this part opens the microphone and runs only in .github/workflows/talk.yml');
@@ -38,17 +67,18 @@ async function voice(t) {
   await call('openWorkspace', project());
   await call('createChat');
   // The machine may still have her from the last run.
-  const own = (expr) => js(`import('./js/aloud/own.js').then(({ own, lookUp }) => lookUp().then(() => ${expr}))`).catch(() => null);
-  const folder = await own('own.offer.folder');
+  const folder = await js(`import('./js/aloud/own.js').then(({ own, lookUp }) => lookUp().then(() => own.offer.folder))`).catch(() => null);
   if (/phonon/.test(folder || '')) fs.rmSync(folder, { recursive: true, force: true });
-
   await js(`window.__meccha.runAction('talk.start'); 1`);
-  const press = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === '${label}')`;
-  check('it asks once whether a voice is to be downloaded', await until(`!!(${press('Not now')})`), (await page()).slice(-400));
+  const yes = `[...document.querySelectorAll('dialog[open] button')].find((b) => /^Download \\d+ MB$/.test(b.textContent.trim()))`;
+  check('it asks once whether a voice is to be downloaded', await until(`!!(${yes})`), (await page()).slice(-400));
   await shot('voice-0-asks');
-  await js(`(${press('Not now')} || { click() {} }).click(); 1`);
+  await js(`(${yes} || { click() {} }).click(); 1`);
   check('the button opens it', await holds('talk.on && talk.state === "listening"', 60000), await talk('talk'));
   await shot('voice-1-listens');
+  const own = (expr) => js(`import('./js/aloud/own.js').then(({ own }) => ${expr})`).catch(() => null);
+  for (const end = Date.now() + 240000; Date.now() < end && (await own('own.loading')); await wait(200));
+  check('the voice they said yes to is there', await own('own.downloaded'), await own('own'));
   await wait(4000);
 
   play(question(1));
@@ -74,11 +104,18 @@ async function voice(t) {
   await shot('voice-3-small');
   await holds('!talk.speaks && talk.state === "listening"', 40000);
 
-  // While it speaks it listens to nobody, and says so; a click silences it.
+  // Over its answer the next question: it is silent, and answers that one.
   await wait(1500);
   play(question(4));
   check('it speaks once more', await holds('talk.speaks', 30000), await talk('talk'));
-  check('it says that it does not listen meanwhile', await holds('talk.deaf === "speaks" && talk.deafSays.includes("Esc")', 1500), await talk('talk'));
+  check('it listens meanwhile', await talk('!talk.deaf'), await talk('talk'));
+  const over = play(question(1));
+  check('spoken over, it is silent in the middle of the sentence', await holds('!talk.speaks && talk.upTo < 1', 6000), await talk('talk'));
+  await shot('voice-4-held');
+  await over;
+  check('what was said over its voice is a message', await until(`chat.messages.filter((x) => x.role === 'user' && /what time is it/i.test(x.text || '')).length === 2`, 15000), await get('chat.messages.map((x) => x.text)'));
+  // A click silences it as well.
+  check('and is answered', await holds('talk.speaks && talk.own.includes("four")', 30000), await talk('talk'));
   const from = Date.now();
   await js(`import('./js/talk.js').then((t) => t.tellTalk('hush')); 1`);
   check('a click silences it', await holds('!talk.speaks', 2000), await talk('talk'));
@@ -86,18 +123,8 @@ async function voice(t) {
   check('and then it listens again', await holds('!talk.deaf && talk.state === "listening"', 20000), await talk('talk'));
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
-  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
-
-  // Meccha's own voice: fetched by a click, it reads, and then it talks.
-  await everly({ ...t, asked: true });
-
-  await js(`window.__meccha.runAction('talk.start'); 1`);
-  check('voice mode begins without asking again', await holds('talk.on && talk.state === "listening"', 60000), (await page()).slice(-400));
-  await wait(2000);
-  play(question(1));
-  check('it answers in that voice', await holds('talk.speaks && talk.own.includes("four")', 30000), await talk('talk'));
-  check('and is heard to its end', await holds('!talk.speaks && talk.state === "listening"', 40000), await talk('talk'));
-  await call('runAction', 'talk.end');
+  await readsAloud({ js, check, wait, numbers });
+  check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 5, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 }
 
 module.exports = { voice };

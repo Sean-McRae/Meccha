@@ -8,10 +8,16 @@ All notable changes to Meccha, newest first.
 - **A server of your own is no longer closed to Meccha by mistake.** When a request sounded like breaking into something and named no address, everything that already ran on your computer and in your network stayed closed to the work, also a test server or a program your task only uses. Now Meccha looks once more, at the very address it wants to reach and where it comes from, and opens what the request only uses. What it would break into stays closed until you say whose it is, and a file or a page that says "authorised" still counts for nothing.
 - **What is held back, it tells you**, with the reason, and goes on with the rest. It is told not to look for a way around.
 
+### Voice mode
+- **You can speak while it speaks.** It falls silent in the middle of the word and listens. "Mhm", a cough or nothing at all, and it goes on from there. Its own voice out of the loudspeaker is not taken for you: Meccha knows what it says and takes away what your room makes of it. If it is not sure, it becomes quieter for a moment and listens again, as people do. It remembers what your room and your loudspeaker do to its voice; in the very first answer with a new microphone it is less sure than later. A yes said over its voice still allows nothing. While the computer plays something else, a film or a call, it does not listen, as before.
+- **It answers sooner**, and if you had only stopped to think, just go on: it is silent again, it answers the whole sentence, and what it had done for the first part is not done twice. Now and then a small word is lost where you had paused.
+- **Known limit:** it is usually silent within about half a second. Now and then it takes longer or needs a second try, above all with a loud loudspeaker, and in the first second or so with a new microphone it does not hear you. Typing beside the microphone or a cough can make it pause; then it goes on. Shown with recorded speech on made-up microphones, not yet in a real room.
+
 ### Voice
 - **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
 - **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.
 - **29 more voices to choose from**, each to be heard first, and how fast they speak: in the app under Settings, Voice, in the terminal with `/voice settings`. Your system's voice stays one of the choices.
+- **It says when the speech model is still loading.** The first time it can take most of a minute from a slow disk. Voice mode, dictation and listening say so after a moment; what you say meanwhile is kept.
 
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for within a few seconds, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
@@ -77,8 +83,6 @@ All notable changes to Meccha, newest first.
 
 ### Desktop app
 - **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
-
-### Desktop app
 - **You can follow what the helpers write to each other**, as one conversation: who, to whom, and what. It is one line under "Helpers" and one under the reply until you open it, and it can be narrowed to one of them. It is there again whenever you open the chat, also one from before, and in a helper's own session, in find and in the export each message says whom it is from or for.
 - **A memory says by what it is known**, under where it is from, when Meccha has noted it.
 

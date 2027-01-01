@@ -536,6 +536,8 @@ struct Telling {
     stopped: Option<f64>,
     /// How late words come, as that was last told.
     late: f64,
+    /// It was told that the speech model still loads.
+    loads: bool,
     /// When the agent last heard of anything.
     since: Instant,
     open: bool,
@@ -547,7 +549,7 @@ impl Teller {
     }
 
     fn begin(ctx: &ToolContext, name: &str, ears: &Arc<Listening>, kinds: Vec<Kind>, patience: f64, call: &Value) -> Arc<Teller> {
-        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, late: 0.0, since: Instant::now(), open: true };
+        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, late: 0.0, loads: false, since: Instant::now(), open: true };
         let teller = Arc::new(Teller {
             session: ctx.session_id.clone(),
             name: name.into(),
@@ -604,6 +606,13 @@ impl Teller {
                 if times > known {
                     t.waits.push(format!("[{}] \"{words}\" was said", say::fine(step.at)));
                 }
+            }
+        }
+        // Once: or the agent takes a silent recogniser for silence.
+        if !t.loads && self.kinds.iter().any(Kind::needs_words) {
+            if let Some(seconds) = self.ears.upgrade().and_then(|ears| ears.loading()).filter(|s| *s >= say::LATE) {
+                t.loads = true;
+                t.waits.push(format!("({})", say::loading(seconds)));
             }
         }
         if let Some(why) = step.ended {
@@ -811,7 +820,8 @@ async fn beside<T: Send + 'static>(name: &str, ears: &Arc<Listening>, work: impl
         tokio::select! {
             out = &mut done => return out.map_err(|e| e.to_string()),
             _ = tokio::time::sleep(Duration::from_millis(300)) => so_far::says(|| {
-                let latest = ears.latest().map(|l| format!(" · {}", tail(&l, 90))).unwrap_or_default();
+                let loads = ears.loading().filter(|s| *s >= 1.0).map(|_| " · the speech model is still loading".to_string());
+                let latest = ears.latest().map(|l| format!(" · {}", tail(&l, 90))).or(loads).unwrap_or_default();
                 format!("Listening to {name} · {}{latest}", say::clock(ears.seconds()))
             }),
         }

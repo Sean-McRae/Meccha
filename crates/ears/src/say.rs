@@ -190,6 +190,11 @@ pub fn late(seconds: f64) -> String {
     format!("Words come late here, about {seconds:.0} s after they are said: this computer takes that long to write them down. A beep or a start is known at once.")
 }
 
+/// While the speech model loads, for whoever waits for words.
+pub fn loading(seconds: f64) -> String {
+    format!("No words yet: the speech model has been loading for {seconds:.0} s, which takes longest the first time. What is said meanwhile is kept and written down then. A beep or a start is known at once.")
+}
+
 /// Everything about one stretch. `whom`: "Firefox".
 pub fn told(heard: &Heard, whom: &str) -> String {
     let mut out = format!("Heard {whom} for {} ({} to {}).", length(heard.to - heard.from), clock(heard.from), clock(heard.to));
@@ -221,6 +226,7 @@ pub fn told(heard: &Heard, whom: &str) -> String {
         }
     }
     match &heard.written {
+        Written::Upto(_) if heard.loading.is_some() => out += &format!("\n\n{}", self::loading(heard.loading.unwrap_or(0.0))),
         Written::Upto(at) if heard.to - at > 1.0 => out += &format!("\n\nWords are written down up to {} so far; listen again for the rest.", clock(*at)),
         Written::Upto(_) if !spoken && !heard.silence() => out += if heard.doubt.is_none() { "\n\nNobody speaks in it." } else { "\n\nNobody speaks in what came." },
         Written::Cannot(why) => out += &format!("\n\n{}", no_words(why)),
@@ -254,7 +260,7 @@ mod tests {
     use super::*;
 
     fn heard(lines: Vec<Line>, briefs: Vec<Brief>) -> Heard {
-        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), moments: Vec::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None, late: None }
+        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), moments: Vec::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None, late: None, loading: None }
     }
 
     fn piece(n: usize, loud: Option<f32>, beat: Option<f32>, silent: Vec<(f64, f64)>) -> Brief {
@@ -278,6 +284,14 @@ mod tests {
         assert!(!told(&all, "Firefox").contains("late"));
         all.late = Some(6.4);
         assert!(told(&all, "Firefox").contains("about 6 s after they are said"));
+    }
+
+    #[test]
+    fn a_model_that_still_loads_is_told_instead_of_no_words() {
+        let mut all = heard(vec![], vec![piece(1, Some(-18.0), None, vec![])]);
+        (all.written, all.loading) = (Written::Upto(0.0), Some(21.4));
+        let text = told(&all, "Firefox");
+        assert!(text.contains("the speech model has been loading for 21 s") && !text.contains("Nobody speaks") && !text.contains("listen again"), "{text}");
     }
 
     #[test]
