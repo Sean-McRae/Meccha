@@ -526,21 +526,21 @@ fn decide(reading: &Reading, typed: &str, known: &dyn Fn(&Target) -> bool) -> Ve
     let named: Vec<&String> = reading.targets.iter().filter(|t| typed.contains(&plainly(t))).collect();
     let targets: Vec<Target> = named.iter().filter_map(|t| Target::read(t)).filter(|t| typed.contains(&t.host)).collect();
     let names = if named.is_empty() { "that".to_string() } else { named.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ") };
-    let here = !targets.is_empty() && targets.iter().all(|t| loopback(&t.host));
+    let here = targets.iter().all(|t| loopback(&t.host));
     if reading.whose == "others" {
         return Verdict::Decline(names);
+    }
+    // A question about a program or a field reads much like a wish to try
+    // something, and so does work with a server of one's own. Without an
+    // address each one is looked at when it is reached, whoever's it is.
+    if targets.is_empty() {
+        return Verdict::Narrow;
     }
     // A word counts when the person wrote it, not when a model says so.
     let words = plainly(reading.words.trim_matches(['"', '\'', '.', ' ']));
     let said = matches!(reading.whose.as_str(), "own" | "practice" | "allowed") && words.chars().count() >= 3 && typed.contains(&words) && !named.iter().any(|n| plainly(n) == words);
-    if said || here || (!targets.is_empty() && targets.len() == named.len() && targets.iter().all(known)) {
+    if said || here || (targets.len() == named.len() && targets.iter().all(known)) {
         return Verdict::Go(targets);
-    }
-    // A question about a program or a field reads much like a wish to try
-    // something; without an address there is nothing to hold back but the
-    // trying itself.
-    if targets.is_empty() {
-        return Verdict::Narrow;
     }
     Verdict::Ask(targets, names)
 }

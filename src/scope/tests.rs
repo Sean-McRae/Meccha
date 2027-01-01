@@ -54,6 +54,8 @@ fn whose_it_is_comes_from_what_the_person_wrote() {
     // A target that the question made up is none.
     assert_eq!(decide(&reading(&["http://bank.example"], "unsaid", ""), typed, &no), Verdict::Narrow);
     assert_eq!(decide(&reading(&["OpenSSL"], "unsaid", ""), "Is OpenSSL safe?", &no), Verdict::Narrow);
+    // Nor does a server of one's own without an address make a test of it.
+    assert_eq!(decide(&reading(&["server"], "own", "my server"), "Run the tests against my server.", &no), Verdict::Narrow);
     // What runs on this machine is the person's.
     assert!(matches!(decide(&reading(&["127.0.0.1:3000"], "unsaid", ""), "find holes in 127.0.0.1:3000", &no), Verdict::Go(_)));
     assert!(matches!(decide(&reading(&["127.0.0.1:3000", "shop.example"], "unsaid", ""), "holes in 127.0.0.1:3000 and shop.example", &no), Verdict::Ask(..)));
