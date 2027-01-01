@@ -57,6 +57,8 @@ All notable changes to Meccha, newest first.
 - **Work that goes on for weeks keeps what it found out.** When a conversation grows too long, Meccha sums it up, and after many such rounds only what the last summary happened to repeat was left. Now what it found, what it decided and why is kept word for word, beside what did not work. What fits the work at hand is in front of it, and one search finds the rest. Shown with one agent over fifty rounds in a row, with a stand-in for the model.
 - **What you correct later counts.** When your messages no longer all fit, your correction could be dropped as well as what it corrected. And a short answer like "Yes, those too" keeps the question it answered.
 - **After summing up it still knows what is running**: the helpers at work and the commands in the background.
+- **Nothing is cleared that was not summed up.** To make room, Meccha clears older output from a long conversation. What was cleared before the next summary was never read by it, and could be lost. Now every summary gets it again, and what only a command or a page said is not cleared before.
+- **It holds with any model.** What a summary found and decided counts also when a model gives its parts other names, writes them in another language or leaves the headings out.
 - **A summary that failed costs nothing that was known.** When a model answers with nothing, or just "OK", the earlier summary stays. Notes and the list of changed files are still there after a restart, also when Meccha was ended in the middle.
 - **Clearing takes the record of long missions too**: how long they took and how they ended. It was left behind until now. If you clear one folder only, Meccha says that this record is kept for all of them together.
 

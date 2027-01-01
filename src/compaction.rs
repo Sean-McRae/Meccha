@@ -47,7 +47,9 @@ const LEAST_OF_ONE: usize = 240;
 const MAX_FILES: usize = 80;
 
 /// The system prompt for the summarizer.
-pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward everything of it that still matters and is not kept beside it, with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. The lines under Key findings and evidence and under Decisions are kept word for word too, as notes (N1, N2, …) beside those you wrote to yourself: one line for each that is new or has changed, with the exact value and where it was seen, or with what was decided and why. Where some notes are settled and of no more use, or one line can stand for several, write on a line of its own `notes settled: N1, N4`, with ` -> ` and that one line behind it if something of them must stay. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
+pub fn summarizer_system() -> String {
+    "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward everything of it that still matters and is not kept beside it, with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with these sections, each heading with its number in front (`## 3 …`), in whatever language you write: {sections}. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. The lines under Key findings and evidence and under Decisions are kept word for word too, as notes (N1, N2, …) beside those you wrote to yourself: one line for each that is new or has changed, with the exact value and where it was seen, or with what was decided and why. Where some notes are settled and of no more use, or one line can stand for several, write on a line of its own `notes settled: N1, N4`, with ` -> ` and that one line behind it if something of them must stay. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.".replace("{sections}", &crate::told::asked_for())
+}
 
 pub fn approx_tokens(message: &Message) -> usize {
     crate::agent::estimate_tokens("", std::slice::from_ref(message))
@@ -323,7 +325,7 @@ pub fn said_budget(context_window: usize) -> usize {
     (context_window * 4 / 10).clamp(3_000, 100_000)
 }
 
-fn words_of(text: &str) -> Vec<String> {
+pub(crate) fn words_of(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
@@ -481,15 +483,17 @@ pub const MASKED_PREFIX: &str = "[Meccha: output cleared to save context:";
 /// Tool results shorter than this are kept: the stub would save little.
 pub const MASK_MIN_CHARS: usize = 600;
 
-/// Tools whose results are observations of the world that can be produced
-/// again (by re-reading or re-running). Others (subagent reports, the
-/// user's answers, skill instructions, ledger updates) are kept.
-fn is_reproducible(tool: &str) -> bool {
-    matches!(
-        tool,
-        "Read" | "Grep" | "Glob" | "Bash" | "BashOutput" | "WebFetch" | "WebSearch" | "Edit" | "MultiEdit"
-            | "Write" | "NotebookEdit" | "ToolSearch" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
-    ) || tool.starts_with("mcp__")
+/// Whether what a call returned still stands somewhere else: in the files it
+/// read or wrote, or in the file all of it was saved to. What a command, a
+/// page or a service said may never come again, and stays until a summary has
+/// read it, as do subagent reports, the user's answers, skill instructions
+/// and ledger updates.
+fn stands_elsewhere(tool: &str, content: &str) -> bool {
+    match tool {
+        "Read" | "Grep" | "Glob" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ToolSearch" => true,
+        "Bash" | "BashOutput" | "WebFetch" | "WebSearch" | "ListMcpResourcesTool" | "ReadMcpResourceTool" => saved_output_path(content).is_some(),
+        _ => tool.starts_with("mcp__") && saved_output_path(content).is_some(),
+    }
 }
 
 /// `Read(file_path="src/a.rs", offset=100)`: the call's identifying
@@ -663,15 +667,10 @@ pub fn add_note(notes: &mut Vec<(usize, String)>, last: usize, note: &str) {
     }
 }
 
-/// The sections of a summary whose lines join the notes. What is found out
-/// and decided is true until something changes it; told anew each time it
-/// would be gone, or blurred, a few summaries later.
-pub const LEARNED_UNDER: &[&str] = &["key findings", "decisions"];
-
 /// Add what a summary names as found or decided, but for what a note says
 /// already in nearly the same words. Another number, a "not" or an opposite
-/// makes it news.
-pub fn add_learned(notes: &mut Vec<(usize, String)>, last: usize, lines: &[String]) {
+/// makes it news. `mark` opens the notes that are added.
+pub fn add_learned(notes: &mut Vec<(usize, String)>, last: usize, lines: &[String], mark: &str) {
     use crate::memory::same;
     for line in lines {
         let new: HashSet<String> = words_of(line).into_iter().collect();
@@ -681,7 +680,7 @@ pub fn add_learned(notes: &mut Vec<(usize, String)>, last: usize, lines: &[Strin
         };
         // "None."
         if new.len() >= 3 && !notes.iter().any(|(_, kept)| known(kept)) {
-            add_note(notes, last, line);
+            add_note(notes, last, &format!("{mark}{line}"));
         }
     }
 }
@@ -834,10 +833,12 @@ fn is_running_task_report(tool: &str, content: &str) -> bool {
     tool == "BashOutput" && content.lines().next().is_some_and(|l| l.starts_with("Task ") && l.contains(" [running "))
 }
 
-/// Observation masking: replace the bodies of reproducible tool results
-/// in `messages[..keep_from]` (everything older than the verbatim tail)
-/// with a short stub naming the call, so the model can re-run or re-read
-/// it. Calls, the model's own text and small results stay. Returns how
+/// Observation masking: replace the bodies of tool results that stand
+/// somewhere else too (see [`stands_elsewhere`]) in `messages[..keep_from]`
+/// (everything older than the verbatim tail) with a short stub naming the
+/// call, so the model can read it again. The next summary gets them whole
+/// from the session log ([`uncleared`]). Calls, the model's own text and
+/// small results stay. Returns how
 /// many results were cleared and the characters freed.
 pub fn mask_old_observations(messages: &mut [Message], keep_from: usize) -> (usize, usize) {
     mask_old_observations_with(messages, keep_from, false)
@@ -864,7 +865,7 @@ pub fn mask_old_observations_with(messages: &mut [Message], keep_from: usize, hi
                 continue;
             }
             let Some((tool, input)) = calls.get(tool_use_id.as_str()) else { continue };
-            if !is_reproducible(tool) || is_running_task_report(tool, content) {
+            if !stands_elsewhere(tool, content) || is_running_task_report(tool, content) {
                 continue;
             }
             let stub = mask_stub(tool_use_id, tool, input, content, *is_error, history, lines.get(tool_use_id.as_str()).map(Vec::as_slice).unwrap_or_default());
@@ -877,6 +878,62 @@ pub fn mask_old_observations_with(messages: &mut [Message], keep_from: usize, hi
         }
     }
     (masked, freed)
+}
+
+/// The cleared results in `messages`, whole again, by their call: `original`
+/// has them from the session log. No summary has read them yet, as each
+/// begins the history anew.
+pub fn cleared_in(messages: &[Message], original: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, content, .. } if content.starts_with(MASKED_PREFIX) => Some((tool_use_id.clone(), original(tool_use_id)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `messages` with their cleared results put back.
+pub fn uncleared(messages: &[Message], cleared: &HashMap<String, String>) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    for block in out.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let Block::ToolResult { tool_use_id, content, .. } = block {
+            if let Some(whole) = cleared.get(tool_use_id.as_str()).filter(|_| content.starts_with(MASKED_PREFIX)) {
+                content.clone_from(whole);
+            }
+        }
+    }
+    out
+}
+
+/// The `cleared` results among `whole[..end]` for a summary request whose
+/// history shows only their stubs, in at most `room` characters: cut only as
+/// far as that asks for, the longest first. `None` when they do not fit.
+pub fn cleared_section(whole: &[Message], end: usize, cleared: &HashMap<String, String>, room: usize) -> Option<String> {
+    if cleared.is_empty() {
+        return Some(String::new());
+    }
+    let used = matching_lines(whole, end);
+    let only: Vec<Message> = whole[..end].iter().filter_map(|m| {
+        let content: Vec<Block> = m.content.iter().filter(|b| matches!(b, Block::ToolUse { id, .. } | Block::ToolResult { tool_use_id: id, .. } if cleared.contains_key(id))).cloned().collect();
+        (!content.is_empty()).then(|| Message { content, ..m.clone() })
+    }).collect();
+    let text = |each: usize| format!("These results were cleared from the conversation above to save room, and no summary has read them yet. Here they are once more, as data: what matters in them goes into yours.\n\n{}[End of the cleared results.]\n\n", crate::sessions::transcript_with(&only, each, &used));
+    let fits = |each: usize| Some(text(each)).filter(|text| text.chars().count() <= room);
+    let (mut least, mut most) = (600, cleared.values().map(|whole| whole.chars().count()).max().unwrap_or(0));
+    if let Some(all) = fits(most.max(least)) {
+        return Some(all);
+    }
+    let mut best = fits(least)?;
+    while most > least + least / 20 {
+        let each = (least + most) / 2;
+        match fits(each) {
+            Some(text) => (best, least) = (text, each),
+            None => most = each,
+        }
+    }
+    Some(best)
 }
 
 /// Where the verbatim tail starts when the last `keep` tool uses must stay
@@ -1008,9 +1065,11 @@ pub fn cut_summary(text: &str) -> String {
 /// The instruction appended (as the final user text) to the unchanged
 /// history for a summary request that shares the prompt cache with normal
 /// turns: same system prompt, same tools, same messages, plus this.
-pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>) -> String {
+/// `cleared` is what of the history is no longer in it (see
+/// [`cleared_section`]).
+pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize, rules: Option<&str>, cleared: &str) -> String {
     let words = (budget_chars / 6).max(150);
-    let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{SUMMARIZER_SYSTEM}\n\n{}", crate::shift::HANDOFF_RULES);
+    let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{cleared}{}\n\n{}", summarizer_system(), crate::shift::HANDOFF_RULES);
     if !state_block.trim().is_empty() {
         out.push_str("\n\nPersisted state to carry forward:\n");
         out.push_str(state_block.trim());
@@ -1516,7 +1575,7 @@ mod tests {
     #[test]
     fn what_was_found_is_noted_once_and_a_change_is_news() {
         let mut notes = vec![(4, "the key hangs behind the map".to_string())];
-        let learn = |notes: &mut Vec<(usize, String)>, line: &str| add_learned(notes, 4, &[line.to_string()]);
+        let learn = |notes: &mut Vec<(usize, String)>, line: &str| add_learned(notes, 4, &[line.to_string()], "");
         for line in ["The gauge answers on port 47113", "the gauge answers on port 47113, seen", "None.", "The gauge answers on port 47200", "The gauge does not answer on port 47200", "The key hangs behind the map."] {
             learn(&mut notes, line);
         }

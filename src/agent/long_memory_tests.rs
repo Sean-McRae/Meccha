@@ -11,10 +11,16 @@ use std::time::Duration;
 
 type Script = Arc<Mutex<VecDeque<Reply>>>;
 
+/// One whose old outputs are not cleared between two summaries.
 fn agent_on(dir: &Path, url: &str, window: usize, store: SessionStore, messages: Vec<Message>) -> Agent {
+    agent_that_clears(Some(usize::MAX / 8), dir, url, window, store, messages)
+}
+
+/// One that clears old outputs when that frees so many tokens.
+fn agent_that_clears(least: Option<usize>, dir: &Path, url: &str, window: usize, store: SessionStore, messages: Vec<Message>) -> Agent {
     let mut runtime = crate::tools::tests::test_runtime(dir, url, window, usize::MAX);
     Arc::get_mut(&mut runtime).expect("fresh runtime").loaded.settings.memory = crate::memory::MemorySettings {
-        mask_min_free_tokens: Some(usize::MAX / 8),
+        mask_min_free_tokens: least,
         consolidate_at_compaction: Some(false),
         ..Default::default()
     };
@@ -218,6 +224,70 @@ async fn a_note_survives_a_kill_before_it_was_summed_up() {
     agent.run_turn("Go on.", &None).await;
     agent.compact_internal("auto", &None, true).await.unwrap();
     assert!(agent.messages[0].text().contains("N1 the spare fuse lies in the blue tin"), "{}", agent.messages[0].text());
+}
+
+/// What the model saw is read once more when it is summed up. What only a
+/// command said stays until then; a file that was read may make room before,
+/// and its text goes to the summary from the log.
+#[tokio::test]
+async fn nothing_is_cleared_that_no_summary_has_read() {
+    for (tool_name, cleared) in [("Bash", false), ("Read", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Script = Arc::new(Mutex::new(VecDeque::new()));
+        let server = MockServer::start_with(script.clone()).await;
+        *server.summary.lock().unwrap() = Reply::Text("## 1 Goal\nRead the pages.\n\n## 9 Next steps\n- The next page".into());
+        let store = SessionStore::create(dir.path(), "test", None, None, None).unwrap();
+        let mut agent = agent_that_clears(None, dir.path(), &server.url, 32_000, store, Vec::new());
+        let line = "The old pilot looked over the long oars while the tide ran out.\n";
+        let mut read = 0;
+        for n in 0..40 {
+            std::fs::write(dir.path().join(format!("page{n}.txt")), format!("{}Crate {n} bears the number {}.\n{}", line.repeat(8 + n % 20), 4_711 + n * 13, line.repeat(70 - n % 20))).unwrap();
+            let input = if tool_name == "Bash" { json!({"command": format!("cat page{n}.txt")}) } else { json!({"file_path": dir.path().join(format!("page{n}.txt"))}) };
+            *script.lock().unwrap() = [tool(tool_name, input), Reply::Text("Read.".into())].into();
+            agent.run_turn("The next page.", &None).await;
+            read = n + 1;
+            if serde_json::to_string(&agent.messages).unwrap().contains(crate::compaction::MASKED_PREFIX) {
+                break;
+            }
+        }
+        // The newest of the cleared ones are short now and may stay behind the
+        // first summary; then the next one gets them whole.
+        agent.compact_internal("auto", &None, true).await.unwrap();
+        agent.run_turn("That was the last one.", &None).await;
+        agent.compact_internal("cycle", &None, true).await.unwrap();
+        let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect();
+        let asked: Vec<&String> = bodies.iter().filter(|b| b.contains(crate::compaction::COMPACTION_OPEN)).collect();
+        let unread: Vec<usize> = (0..read).filter(|n| { let said = format!("Crate {n} bears the number {}.", 4_711 + n * 13); !asked.iter().any(|b| b.contains(&said)) && !agent.messages.iter().any(|m| serde_json::to_string(m).unwrap().contains(&said)) }).collect();
+        assert!(read > 9 && asked.len() > usize::from(!cleared) && unread.is_empty(), "{tool_name}: {} summaries of {read} pages never read {unread:?}", asked.len());
+        assert_eq!(asked.iter().any(|b| b.contains("These results were cleared from the conversation above")), cleared, "{tool_name}");
+    }
+}
+
+/// Models name the parts of a summary as they like, or leave names out.
+#[tokio::test]
+async fn what_was_found_holds_however_a_model_shapes_its_summaries() {
+    let (found, chosen) = ("The gauge at the mole answers on port 47113", "The constants of 2024 are used, as those of 2025 lack Husum");
+    for (shape, first, later) in [
+        ("another language", format!("# 1. Ziel\nDer Kalender.\n# 3. Erkenntnisse\n- {found}\n# 4. Entscheidungen\n- {chosen}\n# 9. Weiter\n- Blatt 1"), "# 1. Ziel\nDer Kalender.\n# 9. Weiter\n- Blatt {n}"),
+        ("other names", format!("**Objective**\nThe calendar.\n\n**What I learned:**\n* {found}\n\n**Design decisions:**\n* {chosen}\n\n**Next:**\n* Sheet 1"), "**Objective**\nThe calendar.\n\n**Next:**\n* Sheet {n}"),
+        ("names nobody asked for", format!("## Was ich weiß\n- {found}\n- {chosen}\n## Danach\n- Blatt 1"), "## Was ich weiß\n- Alles wie zuvor\n## Danach\n- Blatt {n}"),
+        ("no headings at all", format!("The calendar is begun. {found}. {chosen}. Sheet 1 is next."), "The calendar goes on well so far. Sheet {n} is next."),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script: Script = Arc::new(Mutex::new(VecDeque::new()));
+        let server = MockServer::start_with(script.clone()).await;
+        let store = SessionStore::create(dir.path(), "test", None, None, None).unwrap();
+        let mut agent = agent_on(dir.path(), &server.url, 32_000, store, Vec::new());
+        *script.lock().unwrap() = [Reply::Text("Begun.".into())].into();
+        agent.run_turn("Make the calendar.", &None).await;
+        for n in 1..=12 {
+            let summary = if n == 1 { first.clone() } else { later.replace("{n}", &n.to_string()) };
+            step(&mut agent, &server, &script, "Go on.", vec![Reply::Text(format!("Sheet {n} is done."))], Reply::Text(summary)).await;
+            let now = next_request(&agent);
+            assert!(now.contains(found) && now.contains(chosen), "{shape}, after {n}: {now}");
+            assert!(now.matches(found).count() == 1, "{shape}, after {n}, said twice: {now}");
+        }
+    }
 }
 
 /// Thousands of notes, hundreds of compactions and a month of events cost

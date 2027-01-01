@@ -26,6 +26,10 @@ pub struct Kept {
     pub failed: Vec<(usize, String)>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// What the last summary told under no heading that was asked for: notes
+    /// once a later one no longer says it.
+    #[serde(default)]
+    pub loose: Vec<String>,
 }
 
 impl Kept {
@@ -67,6 +71,21 @@ pub fn choose(items: &[&str], work: &str, room: usize) -> Vec<bool> {
     let of: Vec<usize> = (0..items.len()).collect();
     let mut shown = vec![false; items.len()];
     pick(&bearing(items, work, &[]), &sizes, &of, room).into_iter().for_each(|i| shown[i] = true);
+    shown
+}
+
+/// [`choose`], where those that are not `first` get what the others leave.
+pub fn choose_first(items: &[&str], work: &str, room: usize, first: impl Fn(&str) -> bool) -> Vec<bool> {
+    let (one, two): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|i| first(items[*i]));
+    let mut shown = vec![false; items.len()];
+    let mut left = room;
+    for part in [one, two] {
+        let of: Vec<&str> = part.iter().map(|i| items[*i]).collect();
+        for (i, seen) in part.into_iter().zip(choose(&of, work, left)) {
+            shown[i] = seen;
+            left -= if seen { (items[i].chars().count() + 8).min(left) } else { 0 };
+        }
+    }
     shown
 }
 
@@ -348,7 +367,7 @@ mod tests {
     fn what_is_kept_is_read_back_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Kept::load(dir.path()), Kept::default());
-        let kept = Kept { notes: vec![(3, "a".into())], failed: vec![(1, "`x` failed".into())], files: vec!["a.txt".into()] };
+        let kept = Kept { notes: vec![(3, "a".into())], failed: vec![(1, "`x` failed".into())], files: vec!["a.txt".into()], loose: vec!["it rains".into()] };
         kept.save(dir.path());
         assert_eq!(Kept::load(dir.path()), kept);
         let mut page = fact(9, "The kiln cools for two days");

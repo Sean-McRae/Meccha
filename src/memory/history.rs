@@ -189,6 +189,15 @@ pub fn find_call(path: &Path, tool_use_id: &str) -> Option<(u64, String)> {
     })
 }
 
+/// What a call returned, whole, as the log has it.
+pub fn result_of(path: &Path, tool_use_id: &str) -> Option<String> {
+    let (n, _) = find_call(path, tool_use_id)?;
+    read_message(path, n)?.1.content.into_iter().find_map(|block| match block {
+        Block::ToolResult { tool_use_id: id, content, .. } if id == tool_use_id => Some(content),
+        _ => None,
+    })
+}
+
 /// The tool name behind a tool id in a log.
 pub fn tool_name(path: &Path, tool_use_id: &str) -> Option<String> {
     with_index(path, |index| index.calls.get(tool_use_id).map(|(_, n)| n.clone()))
