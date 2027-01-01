@@ -260,17 +260,22 @@ pub struct Row {
 
 /// Try it; it worked when the window then says `text`.
 pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static str, input: Value, text: &str) {
+    attempt_on(&mut |input| s.call(input), rows, on, what, input, text);
+}
+
+/// The same on whichever desktop these calls go to.
+pub fn attempt_on(call: &mut dyn FnMut(Value) -> Reply, rows: &mut Vec<Row>, on: &str, what: &'static str, input: Value, text: &str) {
     let began = Instant::now();
-    let r = s.call(input);
+    let r = call(input);
     let ms = began.elapsed().as_millis();
     let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") || r.text.contains("cannot type or click beside") { "none" } else { "beside" };
     let mut ok = !r.error && r.text.contains(text);
     if !ok && !r.error {
         // It may be told a moment later.
-        ok = !s.call(json!({"action": "wait", "window": on, "text": text, "seconds": 2})).error;
+        ok = !call(json!({"action": "wait", "window": on, "text": text, "seconds": 2})).error;
         // Waiting does not mind small letters: a field has to hold what was typed.
         if ok && text.starts_with("= ") {
-            ok = s.call(json!({"action": "state", "window": on})).text.contains(text);
+            ok = call(json!({"action": "state", "window": on})).text.contains(text);
         }
     }
     rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });

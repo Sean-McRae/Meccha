@@ -599,6 +599,8 @@ pub(super) struct Sight {
     pub(super) seen: Arc<Mutex<Seen>>,
     way: Way,
     on: bool,
+    /// On the person's own desktop: they are shown that it is watched.
+    theirs: bool,
 }
 
 /// How many desktops are being watched.
@@ -632,7 +634,7 @@ impl Drop for Sight {
 
 impl Sight {
     fn by(way: Way) -> Sight {
-        Sight { seen: Arc::default(), way, on: false }
+        Sight { seen: Arc::default(), way, on: false, theirs: true }
     }
 
     fn off(why: &str) -> Sight {
@@ -682,7 +684,9 @@ impl Sight {
         }
         self.on = true;
         lock(&self.seen).wake(Instant::now());
-        show(true);
+        if self.theirs {
+            show(true);
+        }
     }
 
     pub(super) fn rest(&mut self, why: &str) {
@@ -700,7 +704,9 @@ impl Sight {
         s.frames.clear();
         s.bytes = 0;
         drop(s);
-        show(false);
+        if self.theirs {
+            show(false);
+        }
     }
 
     /// Look, where the hands' own connection is used for it; `now`: for an
@@ -781,6 +787,7 @@ impl Hands {
     /// connection is used, which is slower.
     pub fn watching(mut self, open: Option<Opener>) -> Hands {
         self.sight = open.map_or_else(Sight::here, Sight::apart);
+        self.sight.theirs = self.desk.sole().is_none();
         self
     }
 

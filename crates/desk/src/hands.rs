@@ -89,6 +89,8 @@ pub enum Shared {
 pub const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
 const THEIR_KEY: &str = "the person holds a key down themselves, and with their own keyboard it would mix with yours. Nothing more was pressed: try again in a moment, or go on with other work";
+/// A screen of the agent's own that has no real mouse and keyboard.
+const BARE: &str = "this takes only a real mouse and keyboard, and this screen of your own has none. Nothing was done: look for another way, or go back to the person's desktop for it ({\"action\":\"screen\",\"do\":\"shared\"})";
 /// How long a list that has no end is turned through for a row.
 const LOOK: Duration = Duration::from_secs(20);
 /// What a program can do there, said with the first look.
@@ -962,7 +964,8 @@ impl Hands {
         if person.stop {
             return Err(taken(&format!("pressed {STOP}")));
         }
-        if !run.shared {
+        // On a screen of the agent's own nobody else moves the mouse.
+        if !run.shared || self.desk.sole().is_some() {
             return self.give_back(run, &person);
         }
         let p = self.desk.pointer()?;
@@ -1220,6 +1223,10 @@ impl Hands {
                 Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
                 Err(e) if e == SHARED => (only, why) = (true, if self.desk.beside() { ": this window takes that from no other" } else { ": on this desktop there is no other way in this program" }),
                 Ok(text) if self.heeded(run)? => return Ok(text),
+                Ok(text) if self.desk.sole() == Some(false) => {
+                    run.notes.push("nothing changed there, so it is not known whether it arrived: look".into());
+                    return Ok(text);
+                }
                 Ok(_) => (only, why) = (true, ": handed to this window alone, it did nothing"),
                 Err(e) => return Err(e),
             }
@@ -1246,7 +1253,9 @@ impl Hands {
             if done.is_ok() {
                 // Only a while that the person noticed is worth a number.
                 let long = Some(began.elapsed().as_secs_f64()).filter(|s| *s >= 1.0).map(|s| format!(", for {s:.1} s")).unwrap_or_default();
-                run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
+                if self.desk.sole().is_none() {
+                    run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
+                }
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
                 // Who chose this way has not tried the other.
@@ -1265,6 +1274,11 @@ impl Hands {
 
     /// Wait until the person is still, and remember how everything was.
     fn by_turns(&mut self, run: &mut Run, step: &Value) -> Result<()> {
+        match self.desk.sole() {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(BARE.into()),
+            None => {}
+        }
         let who = if run.program.is_empty() { "this".to_string() } else { run.program.clone() };
         let who = if self.desk.beside() { format!("{who} takes only the real mouse and keyboard for this") } else { format!("On this desktop Meccha cannot type or click beside the person in {who}") };
         match run.ask.shared {
@@ -3317,7 +3331,7 @@ impl Hands {
                 return Err(format!("{why}. The person has to answer it"));
             }
             if began.elapsed() > START {
-                run.notes.push(format!("no window came up within {} seconds: it may still be starting (wait{{\"window\":\"{name}\"}}), or it has none", START.as_secs()));
+                run.notes.push(format!("no window came up within {} seconds: it may still be starting (wait{{\"window\":\"{name}\"}}), or it has none{}", START.as_secs(), if self.desk.sole() == Some(false) { ", or it ran on the person's screen already and showed itself there" } else { "" }));
                 return Ok(format!("Started {name}"));
             }
         }
@@ -3340,7 +3354,9 @@ impl Hands {
                 return Ok(format!("{label} is the window worked in now; it need not be in front for that ({{\"do\":\"front\"}} shows it to the person)"));
             }
             "front" => {
-                self.by_turns(run, step)?;
+                if self.desk.sole().is_none() {
+                    self.by_turns(run, step)?;
+                }
                 run.shared = true;
                 let up = self.front(run, &w);
                 run.shared = false;
@@ -3775,7 +3791,8 @@ impl Hands {
             _ => self.desk.capture(area)?,
         };
         if pic.plain() && region.is_none() && target_of(step).is_none() {
-            run.notes.push("it is all one color: a program can keep itself out of pictures, or the screen is off".into());
+            let empty = window.is_none() && self.desk.sole().is_some() && self.desk.windows()?.is_empty();
+            run.notes.push(if empty { "nothing is open on this screen" } else { "it is all one color: a program can keep itself out of pictures, or the screen is off" }.into());
         }
         // What is drawn into it is no change of the window.
         let mut clean = None;

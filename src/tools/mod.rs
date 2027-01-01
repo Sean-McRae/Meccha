@@ -7,6 +7,7 @@ pub mod compare;
 pub mod paint;
 pub mod pictures;
 pub mod computer;
+pub mod screens;
 pub mod context_tools;
 pub mod find;
 pub mod fs_tools;

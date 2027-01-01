@@ -32,6 +32,9 @@ fn refresh(w: HWND, menu: HMENU) {
 /// Choose an entry. `false`: it only leads to others.
 pub(super) fn take(id: &str) -> Result<bool> {
     let (w, menu, at) = parts(id).ok_or("that menu entry is gone")?;
+    if alone::is_menu(w) {
+        return alone::chooses(w, menu, at).map(|()| true);
+    }
     unsafe {
         refresh(w, menu);
         let state = GetMenuState(menu, at as u32, MF_BYPOSITION);
@@ -55,6 +58,19 @@ pub(super) fn take(id: &str) -> Result<bool> {
 
 impl Windows {
     pub(super) fn menus(&mut self, w: HWND, out: &mut Tree) {
+        // One that is open says what is in it only on the desktop that is
+        // shown.
+        if let Some(menu) = Some(w).filter(|w| alone::is_menu(*w)).and_then(alone::shown_in) {
+            for i in 0..unsafe { GetMenuItemCount(Some(menu)) } {
+                let name = words(menu, i).0;
+                if !name.is_empty() {
+                    let id = format!("{MARK}{}.{}.{i}", w.0 as isize, menu.0 as isize);
+                    self.entries.insert(id.clone(), name);
+                    out.nodes.extend(self.entry(&id));
+                }
+            }
+            return;
+        }
         let bar = unsafe { GetMenu(w) };
         if bar.is_invalid() {
             return;
@@ -88,12 +104,17 @@ impl Windows {
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<Node> {
-        let ((_, menu, at), path) = (parts(id)?, self.entries.get(id)?);
+        let ((w, menu, at), path) = (parts(id)?, self.entries.get(id)?);
         let state = unsafe { GetMenuState(menu, at as u32, MF_BYPOSITION) };
         let (name, keys) = words(menu, at);
         if state == u32::MAX || path.rsplit(" > ").next() != Some(name.as_str()) {
             return None;
         }
-        Some(Node { id: id.into(), depth: 1, role: "menu item".into(), name: path.clone(), help: name, keys, away: true, disabled: state & 3 != 0, checked: (state & 8 != 0).then_some(true), can: vec![Can::Press], ..Node::default() })
+        // In one that is open it has a place.
+        let place = Some(w).filter(|w| alone::is_menu(*w)).map(|w| {
+            let mut r = RECT::default();
+            if unsafe { GetMenuItemRect(None, menu, at as u32, &mut r) }.is_ok() { rect(r) } else { Windows::frame(w) }
+        });
+        Some(Node { id: id.into(), depth: 1, role: "menu item".into(), name: path.clone(), help: if place.is_some() { String::new() } else { name }, keys, away: place.is_none(), rect: place.unwrap_or_default(), disabled: state & 3 != 0, checked: (state & 8 != 0).then_some(true), can: vec![Can::Press], ..Node::default() })
     }
 }

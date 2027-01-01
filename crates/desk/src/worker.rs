@@ -90,6 +90,7 @@ fn watched(hands: Hands, which: &Backend) -> Hands {
     match which {
         Backend::Wayland => hands.unwatched("Wayland shows no program what others do, so what happens elsewhere is only seen with screenshot or state"),
         Backend::Windows if !cfg!(windows) || std::env::var_os("MECCHA_DESK_HELPER").is_some() => hands.watching(None),
+        Backend::Own(_) if cfg!(windows) => hands.watching(None),
         _ => {
             let which = which.clone();
             hands.watching(Some(Box::new(move || crate::open(&which))))
@@ -128,7 +129,7 @@ pub fn placed(backend: &Backend, session: &str, input: &Value, shared: Shared) -
 /// [`Hands::come_forward`]), on whichever desktop has it; blocks until it is
 /// done.
 pub fn come_forward(window: u64) -> Result<()> {
-    let all: Vec<_> = OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter().flatten().map(|(_, tx)| tx.clone()).collect();
+    let all: Vec<_> = OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter().flatten().filter(|(b, _)| !matches!(b, Backend::Own(_))).map(|(_, tx)| tx.clone()).collect();
     let mut why = "This window is no longer there.".to_string();
     for desk in all {
         let (tx, rx) = sync_channel(1);
@@ -175,6 +176,18 @@ pub fn untouched() -> Option<Duration> {
     }))
     .ok()?;
     rx.recv_timeout(Duration::from_millis(200)).ok().flatten()
+}
+
+/// Let go of everything on this one desktop and leave it.
+pub(crate) fn end(backend: &Backend) {
+    let desk = OPEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|all| all.remove(backend));
+    let Some(desk) = desk else { return };
+    let (done, is_done) = sync_channel(1);
+    let _ = desk.send(Box::new(move |hands| {
+        hands.drop_all();
+        let _ = done.send(());
+    }));
+    let _ = is_done.recv_timeout(Duration::from_secs(2));
 }
 
 /// Let go of everything and close every desktop: Meccha ends.

@@ -14,6 +14,10 @@ All notable changes to Meccha, newest first.
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
 
+### A screen of its own
+- **Several agents can use programs at the same time, each on a screen of its own.** An agent opens one when it wants to, works there with a pointer, keyboard and clipboard of its own, and sees the whole of it. Your screen, mouse, keyboard and clipboard stay as they are, and agents do not get in each other's way. What an agent started there ends with it, and nothing else does. The app says when an agent works on its own screen. Tested on Windows Server 2025 and on Ubuntu with two agents at once beside a person who had the same program open, with a browser and with a console.
+- **Where it does not work, the agent is told and nothing opens in front of you.** macOS has no such screen, and Linux needs the program Xvfb. On Windows there is no real mouse or keyboard on it, which many games want, and apps of the Store, the Explorer and what asks for an administrator do not open there. A program that runs only once and is open with you already may still show itself on your screen.
+
 ### Thousands of helpers
 - **They begin sooner.** Five thousand started in one reply kept Meccha busy for twenty seconds with the reply alone.
 - **They finish sooner.** Four thousand at once were done after 77 seconds and are after 23. Before, the lead compared each with each at every report, and all the others stood still meanwhile.

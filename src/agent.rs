@@ -7039,6 +7039,7 @@ impl Agent {
         let store = SessionStore::create(&self.runtime.cwd, &self.runtime.model, None, None, None)?;
         self.state.review.forget(&self.session_id);
         crate::tools::browser::carry_over(&self.session_id, store.id());
+        crate::tools::screens::carry_over(&self.session_id, store.id());
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
@@ -7060,6 +7061,7 @@ impl Agent {
     pub fn load_session(&mut self, store: SessionStore, messages: Vec<Message>) {
         self.state.review.forget(&self.session_id);
         crate::tools::browser::carry_over(&self.session_id, store.id());
+        crate::tools::screens::carry_over(&self.session_id, store.id());
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
@@ -7830,6 +7832,7 @@ impl Drop for SubagentAbandonGuard {
         crate::tools::listen::leave(&self.id);
         crate::tools::watch::leave(&self.id);
         crate::tools::record::leave(&self.id);
+        crate::tools::screens::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

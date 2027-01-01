@@ -1,6 +1,7 @@
 //! Windows, by its own interfaces: Win32 for windows, pictures, mouse and
 //! keyboard, UI Automation for what is in the windows.
 
+pub(crate) mod alone;
 mod beside;
 mod cursor;
 mod eyes;
@@ -104,6 +105,10 @@ pub struct Windows {
     last: eyes::Last,
     /// What was left out of the windows, though it can be seen.
     hints: Vec<Window>,
+    /// On a screen of the agent's own: the windows that have come up, and
+    /// where its pointer is.
+    met: HashSet<usize>,
+    at: (i32, i32),
 }
 
 fn bad(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -347,6 +352,10 @@ impl Windows {
     /// Tell the one who outlives Meccha what is held down now: a key before
     /// it is pressed, and after it is let go.
     fn owe(&mut self) {
+        // That screen goes with Meccha.
+        if alone::is() {
+            return;
+        }
         // What is held in one window; one control has all of it.
         let (window, at, all) = self.owes();
         let all = if self.held.is_empty() { all } else { self.held.clone() };
@@ -383,7 +392,7 @@ impl Windows {
                 Ok(r)
             };
             let one = request().map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, two, one, els: HashMap::new(), sweeps: HashMap::new(), reading: HWND::default(), stands: Default::default(), stood: Instant::now(), loose: HashMap::new(), waits: Default::default(), chains: HashMap::new(), bare: HashSet::new(), short: false, programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: HashMap::new(), watches: None, last: Default::default(), hints: Vec::new() })
+            Ok(Windows { uia, two, one, els: HashMap::new(), sweeps: HashMap::new(), reading: HWND::default(), stands: Default::default(), stood: Instant::now(), loose: HashMap::new(), waits: Default::default(), chains: HashMap::new(), bare: HashSet::new(), short: false, programs: HashMap::new(), own: if alone::is() { vec![std::process::id()] } else { own() }, raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: HashMap::new(), watches: None, last: Default::default(), hints: Vec::new(), met: HashSet::new(), at: (0, 0) })
         }
     }
 
@@ -828,7 +837,7 @@ fn shell_open(file: &str, args: &str) -> windows::core::Result<()> {
 }
 
 /// Every program of the start menu: what it is called, and what starts it.
-fn installed() -> windows::core::Result<Vec<(String, String)>> {
+pub(crate) fn installed() -> windows::core::Result<Vec<(String, String)>> {
     unsafe {
         let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
@@ -856,7 +865,7 @@ fn installed() -> windows::core::Result<Vec<(String, String)>> {
 }
 
 /// A command line of these arguments, as programs take it apart again.
-fn command_line(args: &[String]) -> String {
+pub(crate) fn command_line(args: &[String]) -> String {
     let quote = |a: &String| {
         if !a.is_empty() && !a.contains([' ', '\t', '"']) {
             return a.clone();
@@ -938,7 +947,14 @@ impl Desk for Windows {
             BOOL(1)
         }
         let mut all: Vec<HWND> = Vec::new();
-        unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) }.map_err(bad("the windows cannot be listed"))?;
+        let listed = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) };
+        // Where none is, that is told as a failure.
+        if !alone::is() {
+            listed.map_err(bad("the windows cannot be listed"))?;
+        }
+        if alone::is() {
+            self.new_ones(&all);
+        }
         let front = beside::front();
         let mut out = Vec::new();
         self.hints.clear();
@@ -948,7 +964,7 @@ impl Desk for Windows {
             }
             let mut cloaked = 0u32;
             let _ = unsafe { DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4) };
-            if cloaked != 0 {
+            if cloaked != 0 && !alone::is() {
                 continue;
             }
             let class = class(w);
@@ -1025,7 +1041,7 @@ impl Desk for Windows {
                 }
             }
             if began.elapsed() > SOON && std::env::var_os("MECCHA_DESK_TEST").is_some() {
-                println!("    tree: {} ms before it, look {} ms, all {} ms, {} controls, busy: {hung}", (began - self.stood).as_millis(), looked.as_millis(), began.elapsed().as_millis(), out.nodes.len());
+                eprintln!("    tree: {} ms before it, look {} ms, all {} ms, {} controls, busy: {hung}", (began - self.stood).as_millis(), looked.as_millis(), began.elapsed().as_millis(), out.nodes.len());
             }
             // A browser makes its page readable only when it is first asked.
             let page = out.nodes.windows(2).any(|p| p[0].role == "document" && p[1].depth > p[0].depth);
@@ -1094,6 +1110,9 @@ impl Desk for Windows {
     }
 
     fn focus(&mut self) -> Result<Focus> {
+        if alone::is() {
+            return Ok(self.has_keyboard());
+        }
         let front = beside::front();
         let node = unsafe { self.uia.GetFocusedElementBuildCache(&self.one) }.ok().map(|el| {
             let id = runtime_id(&el).unwrap_or_else(|| "focus".into());
@@ -1108,6 +1127,9 @@ impl Desk for Windows {
     }
 
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+        if alone::is() {
+            alone::acts();
+        }
         if id.starts_with(menus::MARK) {
             return if *act == Act::Press { menus::take(id) } else { Ok(false) };
         }
@@ -1175,6 +1197,9 @@ impl Desk for Windows {
         if area.empty() {
             return Ok(Picture::default());
         }
+        if alone::is() {
+            return alone::picture(area);
+        }
         if let Some(p) = eyes::see(area, &mut self.last) {
             return Ok(p);
         }
@@ -1187,7 +1212,7 @@ impl Desk for Windows {
     }
 
     fn next(&mut self, most: Duration) {
-        if !eyes::next(most, &self.last) {
+        if alone::is() || !eyes::next(most, &self.last) {
             std::thread::sleep(most);
         }
     }
@@ -1242,6 +1267,9 @@ impl Desk for Windows {
     }
 
     fn pointer(&mut self) -> Result<Pointer> {
+        if alone::is() {
+            return Ok(Pointer { x: self.at.0, y: self.at.1, hidden: false, esc: false });
+        }
         let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         let known = unsafe { GetCursorInfo(&mut info) }.is_ok();
         // Held right now; what was pressed before does not count.
@@ -1250,7 +1278,7 @@ impl Desk for Windows {
     }
 
     fn person(&mut self) -> Result<Person> {
-        Ok(self.now())
+        Ok(if alone::is() { Person::NOBODY } else { self.now() })
     }
 
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
@@ -1269,17 +1297,28 @@ impl Desk for Windows {
     }
 
     fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
+        for s in steps {
+            if let Step::Move { x, y } = s {
+                self.at = (*x, *y);
+            }
+        }
         self.hand(window, node, steps)
     }
 
     fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
-        if at.is_some() || self.cursor.is_some() {
+        if (at.is_some() || self.cursor.is_some()) && !alone::is() {
             self.cursor.get_or_insert_with(cursor::Cursor::start).go(at, window);
         }
     }
 
     fn input(&mut self, steps: &[Step]) -> Result<()> {
         for s in steps {
+            if alone::is() {
+                // It would go to the person's desktop, or nowhere.
+                let Step::Move { x, y } = s else { return Err("there is no real mouse and keyboard on this screen".into()) };
+                self.at = (*x, *y);
+                continue;
+            }
             match s {
                 Step::Move { x, y } => {
                     let (l, t, w, h) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
@@ -1350,6 +1389,16 @@ impl Desk for Windows {
                 return Err("that window is closed".into());
             }
             match what {
+                WindowDo::Focus if alone::is() => {
+                    if IsIconic(w).as_bool() {
+                        let _ = ShowWindowAsync(w, SW_RESTORE);
+                        let end = Instant::now() + Duration::from_millis(500);
+                        while IsIconic(w).as_bool() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    self.enters(w);
+                }
                 WindowDo::Focus => {
                     if IsIconic(w).as_bool() {
                         // Not waited for longer: its program may not answer.
@@ -1405,6 +1454,10 @@ impl Desk for Windows {
     }
 
     fn open(&mut self, name: &str, args: &[String]) -> Result<()> {
+        if alone::is() {
+            alone::acts();
+            return crate::own::start(name, args);
+        }
         let args = command_line(args);
         let name = match name.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{}{rest}", std::env::var("USERPROFILE").unwrap_or_default()),
@@ -1441,6 +1494,9 @@ impl Desk for Windows {
     }
 
     fn clipboard(&mut self) -> Result<String> {
+        if alone::is() {
+            return Ok(alone::copied());
+        }
         unsafe {
             for name in ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"] {
                 let f = RegisterClipboardFormatW(&HSTRING::from(name));
@@ -1462,6 +1518,10 @@ impl Desk for Windows {
     }
 
     fn set_clipboard(&mut self, text: &str) -> Result<()> {
+        if alone::is() {
+            alone::copy(text);
+            return Ok(());
+        }
         let units: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect();
         unsafe {
             let _open = Board::open()?;
@@ -1483,6 +1543,9 @@ impl Desk for Windows {
     }
 
     fn closed(&mut self) -> Option<String> {
+        if alone::is() {
+            return None;
+        }
         const WHY: &str = "Windows shows its own security question, or the screen is locked";
         unsafe {
             let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return Some(WHY.into()) };
