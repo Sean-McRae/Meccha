@@ -329,7 +329,9 @@ pub async fn mouse_drag(
         (1..=steps.max(2)).map(|i| Ok((lerp(sx, ex, i, steps)?, lerp(sy, ey, i, steps)?, 0.0))).collect()
     } else {
         let mut way: Vec<(PyNum, PyNum, f64)> = wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()).into_iter().map(|(x, y)| (PyNum::Int(x), PyNum::Int(y), tick_delay())).collect();
-        if way.is_empty() {
+        // The curve may end a pixel before it, and what is dragged goes by the
+        // moves: letting go there moves it no more.
+        if way.last().is_none_or(|(x, y, _)| (x.f(), y.f()) != (ex.f(), ey.f())) {
             way.push((ex, ey, 0.0));
         }
         Ok(way)
