@@ -70,6 +70,7 @@ All notable changes to Meccha, newest first.
 - **After summing up it still knows what is running**: the helpers at work and the commands in the background.
 - **Nothing is cleared that was not summed up.** To make room, Meccha clears older output from a long conversation. What was cleared before the next summary was never read by it, and could be lost. Now every summary gets it again, and what only a command or a page said is not cleared before.
 - **No summing up at every step in a small window.** Where a reply may take half of the window, what stays after summing up already filled the other half, so the next step had to sum up again. Now there is always room for several steps.
+- **A summary is asked for once.** One with many findings counted as too long and was written a second time, though the findings are kept apart from it.
 - **It holds with any model.** What a summary found and decided counts also when a model gives its parts other names, writes them in another language or leaves the headings out.
 - **A summary that failed costs nothing that was known.** When a model answers with nothing, or just "OK", the earlier summary stays. Notes and the list of changed files are still there after a restart, also when Meccha was ended in the middle.
 - **Clearing takes the record of long missions too**: how long they took and how they ended. It was left behind until now. If you clear one folder only, Meccha says that this record is kept for all of them together.

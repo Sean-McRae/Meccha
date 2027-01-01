@@ -291,6 +291,24 @@ async fn a_large_reply_budget_does_not_make_every_step_a_summary() {
     }
 }
 
+/// What goes into the notes does not make a summary too long: it is not asked
+/// for a second time, and nothing of it is cut.
+#[tokio::test]
+async fn many_findings_do_not_make_a_summary_too_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let script: Script = Arc::new(Mutex::new(VecDeque::from([Reply::Text("Begun.".into())])));
+    let server = MockServer::start_with(script.clone()).await;
+    let store = SessionStore::create(dir.path(), "test", None, None, None).unwrap();
+    let mut agent = agent_on(dir.path(), &server.url, 32_000, store, Vec::new());
+    agent.run_turn("Measure the piers.", &None).await;
+    let found: String = (1..=40).map(|n| format!("- Pier number {n} stands {} cm deep, measured at low tide by the old gauge\n", 300 + n * 7)).collect();
+    let summary = Reply::Text(format!("## 1 Goal\nMeasure the piers.\n\n## 3 Key findings and evidence\n{found}\n## 9 Next steps\n- Pier 41"));
+    let before = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
+    step(&mut agent, &server, &script, "Go on.", vec![Reply::Text("Done.".into())], summary).await;
+    assert_eq!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) - before, 1);
+    assert_eq!(crate::in_view::Kept::load(&agent.session_dir).notes.len(), 40);
+}
+
 /// Models name the parts of a summary as they like, or leave names out.
 #[tokio::test]
 async fn what_was_found_holds_however_a_model_shapes_its_summaries() {

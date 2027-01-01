@@ -2864,7 +2864,9 @@ impl Agent {
                         } else if response.stop_reason == "max_tokens" {
                             reason = "the summary was cut off at the output limit".to_string();
                             too_long = Some(cmp::cut_summary(&text));
-                        } else if text.chars().count() > budget {
+                        } else if crate::told::read(&text).rest.chars().count() > budget {
+                            // What was found, decided and tried is taken out
+                            // of it and kept as notes: it takes no room here.
                             reason = "the summary was longer than its budget".to_string();
                             too_long = Some(text);
                         } else {
