@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.27.0 (2027-01-01)
 
 ### Speed
 - **Long conversations with pictures are not read again for nothing.** When a server took its time over each new picture, Meccha took that for a slow connection and made the older pictures smaller again and again, and each time the server had to read the whole conversation anew, up to a minute. It now goes by what the connection has been seen to carry, with any model and server, and pictures keep their sharpness there too.
