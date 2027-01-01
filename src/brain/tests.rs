@@ -453,12 +453,12 @@ fn helpers_write_into_the_same_brain_at_once() {
     let ids: HashSet<&str> = brain.entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!((brain.entries.len(), ids.len(), brain.links.len()), (51, 51, 40));
     let late = helper(&ctx, dir.path(), "s-sub-9", 1);
-    let lines = tool::state_lines(&late, &HashSet::new());
+    let lines = tool::state_lines(&late, &HashSet::new(), "");
     assert!(lines.contains("Helper 3 found 9") && lines.contains("Others work with this brain"), "{lines}");
-    assert!(!tool::state_lines(&ctx, &HashSet::new()).contains("Others work with this brain"));
+    assert!(!tool::state_lines(&ctx, &HashSet::new(), "").contains("Others work with this brain"));
     // What failed is an entry at once too.
     let out = crate::memory::tool::memory_tool(&late, &json!({"action": "dead_end", "tried": "The short way", "why": "it is flooded"}));
-    assert!(!out.is_error && tool::state_lines(&ctx, &HashSet::new()).contains("it is flooded"), "{}", out.output);
+    assert!(!out.is_error && tool::state_lines(&ctx, &HashSet::new(), "").contains("it is flooded"), "{}", out.output);
 }
 
 /// The person's word stands; a helper that found otherwise says so beside it.
@@ -493,7 +493,7 @@ fn a_wrong_finding_of_a_helper_is_seen_as_such_and_its_fall_reaches_all_who_buil
     use_brain(&one, json!({"text": "The river is 41 metres wide", "state": "holds"}));
     let wide = id("The river is 41 metres wide");
     for who in [&ctx, &two] {
-        let lines = tool::state_lines(who, &nothing);
+        let lines = tool::state_lines(who, &nothing, "");
         assert!(lines.contains(&format!("{wide} entry [holds · concluded · a helper's, not checked]")), "{lines}");
     }
     // Its bare word turns neither a fact nor what another put down.
@@ -515,7 +515,7 @@ fn a_wrong_finding_of_a_helper_is_seen_as_such_and_its_fall_reaches_all_who_buil
     let turned: HashSet<&str> = brain.turned_since(&before).into_iter().map(|i| brain.entries[i].id.as_str()).collect();
     assert_eq!(turned, HashSet::from([wide.as_str(), arches.as_str(), order.as_str()]));
     for who in [&ctx, &two] {
-        let lines = tool::state_lines(who, &nothing);
+        let lines = tool::state_lines(who, &nothing, "");
         let of = |id: &str| lines.lines().find(|l| l.starts_with(&format!("- {id} "))).unwrap_or("").to_string();
         assert!(of(&wide).contains("refuted") && of(&wide).contains("58 metres"), "{lines}");
         assert!(of(&arches).contains("DOUBTFUL") && of(&order).contains("DOUBTFUL"), "{lines}");
@@ -596,14 +596,14 @@ fn a_new_chat_begins_from_the_goal_what_holds_what_is_refuted_and_what_is_open()
     later.session_dir = dir.path().join("later");
     later.session_id = "later".into();
     std::fs::create_dir_all(&later.session_dir).unwrap();
-    assert!(tool::state_lines(&later, &HashSet::new()).contains("“Work”"), "offered by name in its folder");
+    assert!(tool::state_lines(&later, &HashSet::new(), "").contains("“Work”"), "offered by name in its folder");
     use_brain(&later, json!({"name": "Work"}));
-    let lines = tool::state_lines(&later, &HashSet::new());
+    let lines = tool::state_lines(&later, &HashSet::new(), "");
     for part in ["What it is for: prove the bound", "In the brain, open:\n- E3", "In the brain, holds:\n- E1", "In the brain, refuted:\n- E2", "seven is a counterexample", "look at the table again"] {
         assert!(lines.contains(part), "{part}\n{lines}");
     }
     // The chat that wrote the note has it in its own list.
-    assert!(!tool::state_lines(&ctx, &HashSet::new()).contains("look at the table again"));
+    assert!(!tool::state_lines(&ctx, &HashSet::new(), "").contains("look at the table again"));
     let near = facts::seen(&ctx).unwrap();
     assert_eq!((near.find("N1", "test-session"), near.find("N1", "later")), (Some(3), None));
 }
@@ -723,7 +723,7 @@ async fn summed_up_work_begins_its_brain_and_a_later_chat_is_offered_it() {
     crate::skill_due::add(&later, name, "the mould".into());
     let told = crate::skill_due::hand_over(&later, &None, 200_000, &[]).await.unwrap();
     assert!(told.contains("goes on from earlier work here"), "{told}");
-    assert!(tool::state_lines(&later, &HashSet::new()).contains("cold mould: it cracked"));
+    assert!(tool::state_lines(&later, &HashSet::new(), "").contains("cold mould: it cracked"));
     assert!(!crate::skill_list::ready(&later, "cast the second bell", 200_000).all.contains("earlier work here"), "it is open");
 }
 
@@ -773,7 +773,7 @@ fn two_that_say_the_same_become_one_and_can_be_parted() {
     assert!(brain.doubt.iter().all(Option::is_none), "{:?}", brain.doubt);
     let around = use_brain(&ctx, json!({"do": "around", "id": "E2"}));
     assert!(around.contains("the same in other words: E2") && around.contains("41 metres wide"), "{around}");
-    assert!(tool::state_lines(&ctx, &HashSet::new()).contains("also said in E2"));
+    assert!(tool::state_lines(&ctx, &HashSet::new(), "").contains("also said in E2"));
     // What falls now falls for both, and a link of the drawn one can go.
     use_brain(&ctx, json!({"id": "E2", "state": "refuted", "why": "measured at flood"}));
     let brain = facts::seen(&ctx).unwrap();
@@ -810,7 +810,7 @@ fn what_a_step_costs() {
         let aside = look::aside(&brain, "series 12", 6_000, &|_| false);
         let chosen = start.elapsed();
         let start = std::time::Instant::now();
-        let state = tool::state_lines(&ctx, &aside);
+        let state = tool::state_lines(&ctx, &aside, "");
         let built = start.elapsed();
         let start = std::time::Instant::now();
         use_brain(&ctx, json!({"text": "The oven door does not close at high heat", "state": "holds"}));
@@ -870,7 +870,7 @@ fn a_brain_is_whole_where_it_was_begun_and_says_elsewhere_what_is_left_out() {
         let told = use_brain(&there, ask);
         assert!(told.contains("(left out)") && told.contains(&at) && !told.contains(CODE), "{told}");
     }
-    assert!(!tool::state_lines(&there, &HashSet::new()).contains(CODE) && !found(&there).contains(CODE));
+    assert!(!tool::state_lines(&there, &HashSet::new(), "").contains(CODE) && !found(&there).contains(CODE));
     // The gap is not written over it; what is new goes in beside it.
     let told = use_brain(&there, json!({"id": "E1", "text": "The code for the mill door is (left out), and it sticks", "state": "refuted", "why": "it sticks"}));
     assert!(told.contains("E1 is not all shown in this folder"), "{told}");

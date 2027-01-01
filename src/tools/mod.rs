@@ -1251,6 +1251,14 @@ fn remove_made_dirs(checkpoint: &Checkpoint) {
     }
 }
 
+/// The commands the agent of `session_dir` left running, a line each.
+pub fn still_running(state: &AppState, session_dir: &Path) -> Vec<String> {
+    let here = session_dir.join("background");
+    let mut tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().filter(|t| t.output_path.parent() == Some(&here) && t.status.lock().unwrap().as_str() == "running").cloned().collect();
+    tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    tasks.iter().map(|t| format!("- {} {} (output: {})", t.id, truncate_text(t.command.lines().next().unwrap_or(""), 200), meccha_sys::path::shown(&t.output_path))).collect()
+}
+
 pub fn list_background_tasks(state: &AppState) -> String {
     let mut tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
     tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));

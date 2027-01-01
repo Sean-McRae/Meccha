@@ -1279,7 +1279,8 @@ impl Agent {
         }
         let state = self.seen_state();
         let aside = self.facts_aside(&state);
-        for block in [state.prompt_block_without(&aside), crate::brain::tool::state_lines(&self.tool_context(), &aside)] {
+        let asked = crate::compaction::user_requests(self.messages.get(..1).unwrap_or_default());
+        for block in [state.prompt_block_without(&aside), crate::brain::tool::state_lines(&self.tool_context(), &aside, asked.first().map_or("", String::as_str))] {
             if !block.trim().is_empty() {
                 body.push_str("\n\n");
                 body.push_str(block.trim());
@@ -1304,9 +1305,16 @@ impl Agent {
             body.push_str(&format!("\n\n{team}"));
             helpers.retain(|(id, _)| !crate::tools::tell::joined(id));
         }
-        if spent.is_some() && !helpers.is_empty() {
-            let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
-            body.push_str(&format!("\nHelpers still at work: {}", names.join(", ")));
+        // Once the calls that began them are out of sight, or long ago.
+        if spent.is_some() || self.messages.first().is_some_and(crate::compaction::is_summary) {
+            if !helpers.is_empty() {
+                let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
+                body.push_str(&format!("\nHelpers still at work: {}", names.join(", ")));
+            }
+            let running = crate::tools::still_running(&self.state, &self.session_dir);
+            if !running.is_empty() {
+                body.push_str(&format!("\nStill running in the background:\n{}", running.join("\n")));
+            }
         }
         if let Some(came) = crate::abilities::news(&self.runtime, self.knows_since, &|tool| self.may_use(tool), self.window()) {
             body.push_str(&format!("\n\n{came}"));
@@ -2449,7 +2457,10 @@ impl Agent {
         let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);
         let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
         if split <= 1 {
-            split = self.messages.len();
+            // What the person will answer to stays as it was said.
+            let last = self.messages.last().filter(|m| m.role == "assistant" && !m.content.iter().any(|b| matches!(b, Block::ToolUse { .. })));
+            let stays = self.messages.len() > 2 && last.is_some_and(|m| cmp::approx_tokens(m) <= kept_whole);
+            split = self.messages.len() - usize::from(stays);
         }
         let prefix: Vec<Message> = self.messages[..split].to_vec();
         let tail: Vec<Message> = self.messages[split..].to_vec();
@@ -2534,7 +2545,7 @@ impl Agent {
                         crate::tools::truncate_text(&reason, 200)
                     )),
                 );
-                (cmp::fallback_summary(&prefix, &reason), true)
+                (cmp::fallback_summary(&prefix, &reason, budget), true)
             }
             Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
         };
@@ -2542,8 +2553,11 @@ impl Agent {
         // What did not work is no part of a text that is written anew each
         // time: it goes along as it is.
         let mut tried = crate::tried::Tried::gather(&prefix, &kept.failed);
-        let (summary, settled) = cmp::settled_notes(&summary);
+        // What was found out and decided goes the same way, as notes.
+        let whole = summary;
+        let (summary, settled) = cmp::settled_notes(&whole);
         let (summary, named) = crate::tried::split(&summary);
+        let (summary, learned) = crate::tried::split_under(&summary, cmp::LEARNED_UNDER);
         tried.take(&named);
         tried.merge_alike();
 
@@ -2555,7 +2569,12 @@ impl Agent {
             .iter()
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
+        // Those of before the program was started again, too.
+        if prefix.iter().any(cmp::is_summary) {
+            files.append(&mut kept.files);
+        }
         files.sort();
+        files.dedup();
         let listed = cmp::folded_files(&files, notes_room / 16);
         let mut history = cmp::history_lines(&prefix);
         if let Some(c) = &coverage {
@@ -2564,7 +2583,7 @@ impl Agent {
         let mut summary_message = cmp::summary_message_with(number, &said, &rules, &listed, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
-        if let Some(ground) = self.begin_shift(&summary) {
+        if let Some(ground) = self.begin_shift(&whole) {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 *text = crate::shift::place_before_handoff(text, &ground, cmp::SUMMARY_HEADING);
             }
@@ -2572,11 +2591,15 @@ impl Agent {
         // What the harness saw the compacted part do (extracted mechanically,
         // no model), and the notes the model wrote for itself: both are
         // carried in the summary and survive every later compaction.
-        let last = cmp::notes_in(&prefix, &kept.notes).iter().map(|(n, _)| *n).max().unwrap_or(0);
-        let mut notes = cmp::settle_notes(cmp::notes_in(&prefix, &kept.notes), &settled);
-        for note in crate::tools::context_tools::take_notes(&self.session_id) {
-            cmp::add_note(&mut notes, last, &note);
+        let before = cmp::notes_in(&prefix, &kept.notes);
+        let last = before.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let written = crate::tools::context_tools::take_notes(&self.session_id).into_iter().chain(crate::tools::context_tools::noted_in(&prefix));
+        let written: Vec<String> = written.filter(|note| before.iter().all(|(_, known)| known != note)).collect();
+        let mut notes = cmp::settle_notes(before, &settled);
+        for note in &written {
+            cmp::add_note(&mut notes, last, note);
         }
+        cmp::add_learned(&mut notes, last, &learned);
         // All of what failed, of the notes and of the facts is kept in the
         // session's files. In view is what bears on the work now, and the
         // newest, in the room that what always stays leaves.
@@ -2605,7 +2628,7 @@ impl Agent {
                 text.push_str(block.trim_end());
             }
         }
-        (kept.notes, kept.failed) = (notes, tried.lines);
+        (kept.notes, kept.failed, kept.files) = (notes, tried.lines, files.clone());
         kept.save(&self.session_dir);
         crate::brain::facts::take_notes(&self.tool_context(), &kept, cmp::user_requests(&prefix).first().map_or("", String::as_str));
         // Put back, once, what the summarized part was working with: the
@@ -2643,7 +2666,7 @@ impl Agent {
         self.history_rewritten();
         self.state.calls.forget_looks(&self.session_id);
         if let Some(session) = &mut self.session {
-            let _ = session.set_summary(&summary);
+            let _ = session.set_summary(&whole);
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
             let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
@@ -2655,7 +2678,7 @@ impl Agent {
                 "PostCompact",
                 &self.session_id,
                 &mode,
-                &json!({"trigger": trigger, "summary": summary}),
+                &json!({"trigger": trigger, "summary": whole}),
                 None,
             )
             .await;
@@ -2777,6 +2800,8 @@ impl Agent {
                         };
                         if text.is_empty() {
                             reason = "the summary came back empty".to_string();
+                        } else if cmp::says_next_to_nothing(&text, prefix) {
+                            reason = "the summary said next to nothing".to_string();
                         } else if response.stop_reason == "max_tokens" {
                             reason = "the summary was cut off at the output limit".to_string();
                             too_long = Some(cmp::cut_summary(&text));
@@ -8628,6 +8653,8 @@ mod look_tests;
 mod polish_tests;
 #[cfg(test)]
 mod keep_tests;
+#[cfg(test)]
+mod long_memory_tests;
 #[cfg(test)]
 mod ahead_tests;
 #[cfg(test)]

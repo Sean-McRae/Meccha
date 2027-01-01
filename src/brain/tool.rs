@@ -997,8 +997,10 @@ pub fn learned_there(ctx: &ToolContext, brain: &Brain) -> String {
 }
 
 /// The open brain and the names of others, for the live state. Empty when
-/// there is nothing to say.
-pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
+/// there is nothing to say. `asked` is what the person asked for first in this
+/// conversation: a brain begun for that does not say it again, after what
+/// they have changed since.
+pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>, asked: &str) -> String {
     let (goal, facts, live) = {
         let mission = ctx.state.mission.lock().unwrap();
         mission.as_ref().map(|m| (m.goal.clone(), m.facts.clone(), m.is_live())).unwrap_or_default()
@@ -1015,7 +1017,7 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
         return if of_here.is_empty() { String::new() } else { format!("Brains of earlier work here, to open by name when this goes on from it (Memory action=brain): {}", of_here.join(", ")) };
     };
     let skip = told_elsewhere(&facts, &ctx.session_id);
-    let mut out = look::block(&brain, aside, &skip, crate::memory::codes::for_another_chat(&goal) == brain.about.goal);
+    let mut out = look::block(&brain, aside, &skip, [goal.as_str(), &facts::goal_of(asked)].iter().any(|told| crate::memory::codes::for_another_chat(told) == brain.about.goal));
     if ctx.depth > 0 {
         out.push_str("Others work with this brain while you do. What you find out, also what did not work, goes in as soon as you know it, with its proof; what stands there already you need not find again.\n");
     }

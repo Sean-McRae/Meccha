@@ -36,6 +36,8 @@ pub const REHYDRATED_CLOSE: &str = "</rehydrated_context>";
 
 /// How the polished reading of a request follows the words as typed.
 const READ_AS: &str = "(reworded for you as) ";
+/// The question a message answered, on a line of its own under it.
+const ANSWERS: &str = "(answering) ";
 /// Closes the list when messages had to be left out, with how many.
 const LEFT_OUT: &str = " of the person's messages left out here; History(action=\"grep\") finds them";
 /// Stands where the middle of a long message was cut out.
@@ -43,11 +45,9 @@ const CUT: &str = "[… cut here; History(action=\"grep\") finds the rest …]";
 /// The least of a message worth keeping when space is short.
 const LEAST_OF_ONE: usize = 240;
 const MAX_FILES: usize = 80;
-/// Cap on an earlier summary carried into a summary-free fallback.
-const MAX_CARRIED_SUMMARY_CHARS: usize = 12_000;
 
 /// The system prompt for the summarizer.
-pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. The notes to self (N1, N2, …) are kept word for word too: where some are settled and of no more use, or one line can stand for several, write on a line of its own `notes settled: N1, N4`, with ` -> ` and that one line behind it if something of them must stay. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
+pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward everything of it that still matters and is not kept beside it, with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. The lines under Key findings and evidence and under Decisions are kept word for word too, as notes (N1, N2, …) beside those you wrote to yourself: one line for each that is new or has changed, with the exact value and where it was seen, or with what was decided and why. Where some notes are settled and of no more use, or one line can stand for several, write on a line of its own `notes settled: N1, N4`, with ` -> ` and that one line behind it if something of them must stay. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
 
 pub fn approx_tokens(message: &Message) -> usize {
     crate::agent::estimate_tokens("", std::slice::from_ref(message))
@@ -128,7 +128,11 @@ pub fn next_compaction_number(messages: &[Message]) -> usize {
 pub fn user_requests(messages: &[Message]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut calls: std::collections::HashMap<&str, &str> = Default::default();
+    let mut asked: Option<String> = None;
     for message in messages {
+        if message.role == "assistant" {
+            asked = question_in(message);
+        }
         for block in &message.content {
             match block {
                 Block::ToolUse { id, name, .. } => {
@@ -143,13 +147,28 @@ pub fn user_requests(messages: &[Message]) -> Vec<String> {
             continue;
         }
         let Some(said) = message.person_said() else { continue };
-        let said = if message.is_steer() { format!("(steering) {said}") } else { said };
+        let mut said = if message.is_steer() { format!("(steering) {said}") } else { said };
+        // "Yes, those too" says nothing once the question is gone.
+        if let Some(asked) = asked.take() {
+            said.push_str(&format!("\n{ANSWERS}{asked}"));
+        }
         out.push(match message.reworded() {
             Some(reading) => format!("{said}\n{READ_AS}{reading}"),
             None => said,
         });
     }
     out
+}
+
+/// The question an answer of the agent's ends on: of its last lines the one
+/// that asks, in any script.
+fn question_in(message: &Message) -> Option<String> {
+    if message.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        return None;
+    }
+    let text = message.text();
+    let asks = text.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(6).find(|l| l.contains(['?', '？', '؟', '՞']))?;
+    Some(ends_of(asks, LEAST_OF_ONE * 2).replace('\n', " "))
 }
 
 /// The person's words inside a tool result: an answer to a question, or
@@ -165,8 +184,12 @@ fn said_in_result(tool: &str, content: &str) -> Option<String> {
 
 /// The items of one of the lists an earlier summary carries.
 pub(crate) fn carried(text: &str, heading: &str) -> Vec<String> {
+    items(section(text, heading).unwrap_or(""))
+}
+
+fn items(list: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for line in section(text, heading).unwrap_or("").lines() {
+    for line in list.lines() {
         if let Some(item) = line.strip_prefix("- ") {
             out.push(item.to_string());
         } else if let Some(last) = out.last_mut() {
@@ -206,6 +229,7 @@ impl Said {
         let mut i = 0;
         self.requests.retain(|request| {
             let typed = request.split(&format!("\n{READ_AS}")).next().unwrap_or(request);
+            let typed = typed.split(&format!("\n{ANSWERS}")).next().unwrap_or(typed);
             let typed = flat(typed.strip_prefix("(steering) ").unwrap_or(typed));
             let keep = i == 0 || i == last || typed.is_empty() || !held.iter().any(|text| text.contains(&typed));
             i += 1;
@@ -217,7 +241,8 @@ impl Said {
     /// to go. The short ones stay whole and the long ones give: polished
     /// readings go first, then the middle of the longest, then all but the
     /// last of those that read the same but for a number, then those that
-    /// say the least the others do not.
+    /// say the least that nothing after them says: a later word counts for
+    /// more than the one it changes.
     pub fn fit(&mut self, budget: usize) -> bool {
         let size = |requests: &[String], most: usize| requests.iter().map(|r| r.len().min(most) + 4).sum::<usize>();
         if size(&self.requests, usize::MAX) <= budget {
@@ -240,13 +265,9 @@ impl Said {
             self.requests = kept;
         }
         if size(&self.requests, LEAST_OF_ONE) > budget {
-            // How much each says that no other does, for its size.
-            let mut count: std::collections::HashMap<String, usize> = Default::default();
-            let words: Vec<std::collections::BTreeSet<String>> = self.requests.iter().map(|r| words_of(r).into_iter().collect()).collect();
-            for word in words.iter().flatten() {
-                *count.entry(word.clone()).or_default() += 1;
-            }
-            let mut order: Vec<(usize, usize)> = words.iter().enumerate().map(|(i, w)| (w.iter().filter(|w| count[*w] == 1).count(), i)).collect();
+            // How much each says that none after it does.
+            let mut later: std::collections::HashSet<String> = Default::default();
+            let mut order: Vec<(usize, usize)> = self.requests.iter().enumerate().rev().map(|(i, r)| (words_of(r).into_iter().filter(|w| later.insert(w.clone())).count(), i)).collect();
             order.sort();
             let mut used = size(&self.requests, LEAST_OF_ONE);
             // What came first and what came last stay.
@@ -410,31 +431,49 @@ pub fn transcript(messages: &[Message], end: usize, max_chars: usize) -> String 
 
 /// A summary written without the model (it failed or returned nothing):
 /// the earlier summary carried forward plus the last things the assistant
-/// said before the cut. Lossy, but the run keeps going.
-pub fn fallback_summary(prefix: &[Message], reason: &str) -> String {
+/// said before the cut, in `budget` characters. Lossy, but the run keeps
+/// going. One that was made this way too is taken apart, not put into
+/// another: after ten of them the last one a model wrote still stands.
+pub fn fallback_summary(prefix: &[Message], reason: &str, budget: usize) -> String {
+    let previous = prefix.iter().find(|m| is_summary(m)).map(previous_summary_body).unwrap_or_default();
+    let (head, said) = if previous.starts_with(WITHOUT_MODEL) { previous.split_once(LAST_SAID).unwrap_or((previous.as_str(), "")) } else { ("", "") };
+    let earlier = if previous.starts_with(WITHOUT_MODEL) { head.split_once(EARLIER).map_or("", |(_, earlier)| earlier) } else { previous.as_str() };
     let mut out = format!(
-        "(The automatic summary was unavailable: {reason}. Older messages were dropped; the earlier summary and the last assistant notes before the cut are kept below. Re-check files and the mission ledger before relying on details.)\n"
+        "{WITHOUT_MODEL}: {}. Older messages were dropped; the earlier summary and the last assistant notes before the cut are kept below. Re-check files and the mission ledger before relying on details.)\n",
+        clip(reason, 200)
     );
-    if let Some(previous) = prefix.iter().find(|m| is_summary(m)) {
-        out.push_str("\n### Earlier summary\n");
-        out.push_str(&clip(&previous_summary_body(previous), MAX_CARRIED_SUMMARY_CHARS));
-        out.push('\n');
+    if !earlier.trim().is_empty() {
+        // Its end says what comes next.
+        out.push_str(&format!("{EARLIER}{}\n", ends_of(earlier.trim(), budget / 2)));
     }
-    let notes: Vec<String> = prefix
-        .iter()
-        .rev()
-        .filter(|m| m.role == "assistant")
-        .map(|m| m.text())
-        .filter(|t| !t.trim().is_empty())
-        .take(6)
-        .collect();
-    if !notes.is_empty() {
-        out.push_str("\n### Last assistant notes before the cut (oldest first)\n");
-        for note in notes.iter().rev() {
-            out.push_str(&format!("- {}\n", clip(note.trim(), 1_500).replace('\n', "\n  ")));
+    let mut notes: Vec<String> = items(said);
+    notes.extend(prefix.iter().filter(|m| m.role == "assistant").map(|m| m.text().trim().to_string()).filter(|t| !t.is_empty()));
+    let mut left = budget / 2;
+    let mut last: Vec<String> = Vec::new();
+    for note in notes.iter().rev().take(6) {
+        let note = item(&ends_of(note, 1_500.min(budget / 4)));
+        if note.len() > left {
+            break;
         }
+        left -= note.len();
+        last.push(note);
+    }
+    if !last.is_empty() {
+        last.reverse();
+        out.push_str(&format!("{LAST_SAID}{}", last.concat()));
     }
     out
+}
+
+const WITHOUT_MODEL: &str = "(The automatic summary was unavailable";
+const EARLIER: &str = "\n### Earlier summary\n";
+const LAST_SAID: &str = "\n### Last assistant notes before the cut (oldest first)\n";
+
+/// Whether a summary says next to nothing beside the one before it, as when a
+/// model answers "OK": where the work is would be gone with it.
+pub fn says_next_to_nothing(summary: &str, prefix: &[Message]) -> bool {
+    let chars = summary.chars().count();
+    chars < 120 && prefix.iter().find(|m| is_summary(m)).is_some_and(|m| previous_summary_body(m).chars().count() > chars * 4)
 }
 
 /// Opens a tool result whose body was cleared by [`mask_old_observations`].
@@ -621,6 +660,29 @@ pub fn add_note(notes: &mut Vec<(usize, String)>, last: usize, note: &str) {
     if !notes.iter().any(|(_, known)| known == note) {
         let n = notes.iter().map(|(n, _)| *n).max().unwrap_or(0).max(last) + 1;
         notes.push((n, note.to_string()));
+    }
+}
+
+/// The sections of a summary whose lines join the notes. What is found out
+/// and decided is true until something changes it; told anew each time it
+/// would be gone, or blurred, a few summaries later.
+pub const LEARNED_UNDER: &[&str] = &["key findings", "decisions"];
+
+/// Add what a summary names as found or decided, but for what a note says
+/// already in nearly the same words. Another number, a "not" or an opposite
+/// makes it news.
+pub fn add_learned(notes: &mut Vec<(usize, String)>, last: usize, lines: &[String]) {
+    use crate::memory::same;
+    for line in lines {
+        let new: HashSet<String> = words_of(line).into_iter().collect();
+        let known = |kept: &str| {
+            let words: HashSet<String> = words_of(kept).into_iter().collect();
+            new.intersection(&words).count() * 5 >= new.len() * 4 && same::apart(&same::Said::read(kept), &same::Said::read(line)).is_none()
+        };
+        // "None."
+        if new.len() >= 3 && !notes.iter().any(|(_, kept)| known(kept)) {
+            add_note(notes, last, line);
+        }
     }
 }
 
@@ -1434,10 +1496,45 @@ mod tests {
             summary_message(3, &["task".into()], &[], "Found the bug in lexer.rs:120."),
             Message::assistant_text("Fixed lexer; next: run the fuzz suite."),
         ];
-        let text = fallback_summary(&prefix, "HTTP 400");
+        let text = fallback_summary(&prefix, "HTTP 400", 4_000);
         assert!(text.contains("HTTP 400"));
         assert!(text.contains("lexer.rs:120"));
         assert!(text.contains("next: run the fuzz suite"));
+        // Ten in a row are no longer than one, and lose neither the last one
+        // a model wrote nor what was said last.
+        let mut body = text;
+        for i in 0..10 {
+            let prefix = vec![summary_message(4 + i, &["task".into()], &[], &body), Message::assistant_text(format!("Round {i} {}", "is over. ".repeat(100)))];
+            body = fallback_summary(&prefix, "HTTP 400", 4_000);
+            assert!(body.len() < 4_400 && body.contains("lexer.rs:120") && body.contains(&format!("Round {i} ")), "{body}");
+            assert_eq!(body.matches(WITHOUT_MODEL).count(), 1, "{body}");
+        }
+        assert!(says_next_to_nothing("OK.", &[summary_message(1, &[], &[], &body)]));
+        assert!(!says_next_to_nothing("OK.", &[summary_message(1, &[], &[], "All is well.")]) && !says_next_to_nothing("OK.", &[]));
+    }
+
+    #[test]
+    fn what_was_found_is_noted_once_and_a_change_is_news() {
+        let mut notes = vec![(4, "the key hangs behind the map".to_string())];
+        let learn = |notes: &mut Vec<(usize, String)>, line: &str| add_learned(notes, 4, &[line.to_string()]);
+        for line in ["The gauge answers on port 47113", "the gauge answers on port 47113, seen", "None.", "The gauge answers on port 47200", "The gauge does not answer on port 47200", "The key hangs behind the map."] {
+            learn(&mut notes, line);
+        }
+        let texts: Vec<String> = notes.iter().map(|(n, text)| format!("N{n} {text}")).collect();
+        assert_eq!(texts, ["N4 the key hangs behind the map", "N5 The gauge answers on port 47113", "N6 The gauge answers on port 47200", "N7 The gauge does not answer on port 47200"]);
+    }
+
+    #[test]
+    fn an_answer_keeps_its_question() {
+        let messages = [typed("Draw the map."), Message::assistant_text("It is begun.\n\nShall the islands go in?\nI can do either."), typed("Yes, those too."), Message::assistant_text("Done."), typed("Thanks.")];
+        let said = user_requests(&messages);
+        assert_eq!(said, ["Draw the map.", "Yes, those too.\n(answering) Shall the islands go in?", "Thanks."]);
+        // The same after the next one, and a wish kept elsewhere goes.
+        let mut all = Said { requests: said.clone(), left_out: 0 };
+        let next = summary_message(1, &said, &[], "x");
+        assert_eq!(user_requests(&[next]), said);
+        all.settle(&["Yes, those too.".into()]);
+        assert_eq!(all.requests, ["Draw the map.", "Thanks."]);
     }
 
     #[test]
