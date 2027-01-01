@@ -931,6 +931,15 @@ fn clear_long(config_dir: &Path, cwd: &Path, kinds: &BTreeSet<What>, here: bool,
             }));
         }
     }
+    // How long work went, of all folders, is of its memory.
+    let went = crate::autonomy::calibration::path(config_dir);
+    if kinds.contains(&What::Brains) && went.is_file() {
+        if here {
+            done.left.push(Left { what: Some(What::Brains), name: "How long missions took and how they ended".into(), why: "it is kept for all folders together, as numbers, and goes when you clear everywhere".into(), later: false });
+        } else {
+            delete(What::Brains, &went, &mut done.left);
+        }
+    }
     // The summaries of days tell of all of it.
     if !here {
         let what = kinds.iter().next().copied().unwrap_or(What::Entries);

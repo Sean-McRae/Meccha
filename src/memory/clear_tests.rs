@@ -67,6 +67,7 @@ impl Home {
         plant_store(&home.config.join("memory"));
         write(home.config.join("memory/fieldnotes/tides/moon.md"), "plant-notes");
         write(home.config.join(DIGESTS).join("d.md"), "plant-entries plant-notes plant-skills");
+        write(crate::autonomy::calibration::path(&home.config), "{\"goal\":\"plant-brains\"}\n");
         write(home.config.join("skills/made/SKILL.md"), "---\nname: made\nderived_from: [ep:1]\nadopted: 2026-01-01\n---\nplant-skills\n");
         write(home.config.join("skills/own/SKILL.md"), "---\nname: own\n---\nplant-own\n");
         write(home.config.join("MECCHA.md"), "plant-own");

@@ -22,6 +22,9 @@ All notable changes to Meccha, newest first.
 ### Agents that work together
 - **Whoever waits for a colleague can call them by name.** Only the long id was known there, so an agent that waited for "h1" was told that nobody of that name was at work.
 
+### Memory
+- **Clearing takes the record of long missions too**: how long they took and how they ended. It was left behind until now. If you clear one folder only, Meccha says that this record is kept for all of them together.
+
 ## v0.26.0 (2026-12-31)
 
 ### Your own services
