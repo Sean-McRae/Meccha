@@ -5189,6 +5189,7 @@ impl Agent {
             let announce = announced.clone();
             let main = self.depth == 0;
             let hears = unsaid.clone();
+            let passed_on = ahead::PassedOn::default();
             let on_delta = move |delta: Delta| match delta {
                 Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
                 Delta::Reading(..) => {}
@@ -5196,7 +5197,9 @@ impl Agent {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
                     }
-                    let _ = whole_call.send(delta);
+                    if passed_on.wants(so_far) {
+                        let _ = whole_call.send(delta);
+                    }
                 }
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);

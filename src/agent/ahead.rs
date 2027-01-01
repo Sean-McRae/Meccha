@@ -33,6 +33,19 @@ use tokio::sync::watch;
 /// place among others: from the first of them on all wait for the end.
 const STAY: &[&str] = &["Agent", "AgentWait", "Tell", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
 
+/// What is passed on of the calls of a reply that is still coming in. Every
+/// one comes with all before it: after the first that waits for the end none
+/// can begin any more, and thousands of them would be kept for nothing.
+#[derive(Default)]
+pub(super) struct PassedOn(std::sync::atomic::AtomicBool);
+
+impl PassedOn {
+    pub fn wants(&self, so_far: &[Block]) -> bool {
+        let waits = matches!(so_far.last(), Some(Block::ToolUse { name, .. }) if STAY.contains(&name.as_str()));
+        !if waits { self.0.swap(true, Ordering::Relaxed) } else { self.0.load(Ordering::Relaxed) }
+    }
+}
+
 /// What an agent that only runs calls ahead has besides the agent's own.
 pub(super) struct Hands {
     /// The session's log.

@@ -552,3 +552,18 @@ async fn a_code_in_two_calls_of_one_reply_is_put_down_by_neither() {
     assert!(asked("a") && asked("b"), "{:?}", agent.messages);
     assert!(!asked("c") && !asked("d"), "{:?}", agent.messages);
 }
+
+/// Every call comes with all before it. Of thousands of helpers in one reply
+/// only what leads up to the first is kept: none after it can begin early.
+#[test]
+fn thousands_of_helpers_in_one_reply_are_not_kept_thousands_of_times() {
+    let call = |n: usize, name: &str| Block::ToolUse { id: format!("c{n}"), name: name.into(), input: json!({}) };
+    let (mut reply, passed_on, mut kept) = (Vec::new(), ahead::PassedOn::default(), Vec::new());
+    for n in 0..5000 {
+        reply.push(call(n, if n == 1 || n > 2 { "Agent" } else { "Read" }));
+        if passed_on.wants(&reply) {
+            kept.push(reply.len());
+        }
+    }
+    assert_eq!(kept, [1, 2], "the one that looks, and the first that waits for the end");
+}
