@@ -39,6 +39,14 @@ const FIELDS = ['name', 'street', 'city', 'phone', 'mail', 'date'];
 /// What the person said last about it, in a request.
 const colorIn = (said) => (said.includes('blue, not red') ? 'blue' : 'red');
 
+/// The commands that Meccha says still run, in the background by now, as the
+/// person wrote meanwhile: they are not to be started again.
+const goingOn = (said) => {
+  const blocks = JSON.parse(said).flatMap((m) => (Array.isArray(m.content) ? m.content : []));
+  const moved = blocks.filter((b) => b.type === 'tool_result' && JSON.stringify(b.content).includes('do not start it again')).map((b) => b.tool_use_id);
+  return blocks.filter((b) => b.type === 'tool_use' && moved.includes(b.id)).map((b) => b.input.command ?? '');
+};
+
 const quoted = (file) => `'${file.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`;
 
 /// The two pieces of work. `reply(body, said)` goes by what the request holds
@@ -71,7 +79,8 @@ const WORK = {
     asks: 'Fill in the form in red, field by field.',
     reply(said) {
       const color = colorIn(said);
-      const done = FIELDS.filter((f) => said.includes(`stdout:\\n${f} is ${color}`));
+      const going = goingOn(said);
+      const done = FIELDS.filter((f) => said.includes(`stdout:\\n${f} is ${color}`) || going.some((c) => c.includes(`"${f} is ${color}"`)));
       const rest = FIELDS.filter((f) => !done.includes(f));
       if (!rest.length) return { text: 'Done.' };
       return { thought: done.length || said.includes('blue, not red') ? 30 : tokens(THOUGHT), calls: rest.map((f) => ['Bash', { command: `sleep 0.3; echo "${f} is ${color}" | tee -a form.txt` }]) };
