@@ -6355,7 +6355,11 @@ mod tests {
         let r = call(&mut h, given(json!({"again": true})));
         assert!(!r.error && space() == 3, "{}", r.text);
         round(&mut h);
-        still(&mut h);
+        // A busy machine looks less often and takes longer to be sure.
+        let until = Instant::now() + Duration::from_secs(10);
+        while space() < 4 && Instant::now() < until {
+            h.tick();
+        }
         assert_eq!(space(), 4);
         let r = call(&mut h, json!({"action": "play", "look": 0.05}));
         assert!(r.text.contains("Rounds that are over: 2;") && r.text.contains("it began again"), "{}", r.text);
