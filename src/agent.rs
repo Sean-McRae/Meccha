@@ -4141,7 +4141,6 @@ impl Agent {
         if crate::tools::registry::has_notices(&parent) {
             return true;
         }
-        self.colleagues_go();
         // A monitor waiting for its `until` line keeps the turn open too.
         let monitors = crate::tools::registry::blocking(&parent);
         let helpers = background_state.background_agents.running(&parent);
@@ -5816,6 +5815,12 @@ impl Agent {
                 }
                 // Not done while background agents still run: wait (lending the
                 // slot) for the next report, deliver it, and keep going.
+                if let Some(ask) = self.colleagues_go().filter(|_| !response.cut_off()) {
+                    heard = told_them(so_far);
+                    said.clear();
+                    self.push_harness_message(tx, ask);
+                    continue;
+                }
                 let more = in_time!(self, self.await_background_reports(tx), {
                     heard = told_them(so_far);
                     said.clear();
