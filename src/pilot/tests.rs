@@ -88,6 +88,8 @@ pub(super) async fn serve(pages: &[(&str, &str)]) -> String {
                     "/broken" => ("507 Insufficient Storage", "", "{\"error\":\"disk full\"}".to_string()),
                     "/file" => ("200 OK", "Content-Disposition: attachment; filename=report.csv\r\n", "a,b\n".to_string()),
                     p => match pages.get(p) {
+                        // A page that has a name of its own keeps it.
+                        Some(b) if b.contains("<title>") => ("200 OK", "Content-Type: text/html; charset=utf-8\r\n", format!("<!doctype html>{b}")),
                         Some(b) => ("200 OK", "Content-Type: text/html; charset=utf-8\r\n", format!("<!doctype html><title>{p}</title>{b}")),
                         None => ("404 Not Found", "", String::new()),
                     },

@@ -1925,8 +1925,8 @@ fn sig((name, params): &(String, String)) -> String {
 /// stays small; `help` has the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome on any site. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
-         need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
+        "Drive a real Chrome on any site. navigate{url} shows the page as it is, in text: [index] per control, grids as rows. That is all you \
+         need to decide; its source is for debugging. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
          looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures (each stays, Mark saves or marks one later); play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
