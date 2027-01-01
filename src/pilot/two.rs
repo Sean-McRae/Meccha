@@ -28,14 +28,18 @@ async fn number(a: &Agent, what: &str) -> f64 {
     value(a, what).await.parse().unwrap()
 }
 
-async fn down(a: &Agent, want: &str) {
+/// Until these keys are down. `when` is for the one who reads a failure, with
+/// what the order of `a` says itself.
+async fn down(a: &Agent, want: &str, when: &str) {
     let from = Instant::now();
     loop {
         let now = value(a, "[...down].sort().join(' ')").await;
         if now == want {
             return;
         }
-        assert!(from.elapsed() < Duration::from_secs(20), "down: {now}, not {want}");
+        if from.elapsed() > Duration::from_secs(20) {
+            panic!("{when}, down: {now}, not {want}\n{}", a.call("play", json!({})).await.output);
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -98,11 +102,11 @@ async fn who_is_stopped_leaves_the_keys_of_the_other_down() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     crate::pilot::order::let_go("stopped-sub-1-abcdef");
-    down(&a, "KeyA").await;
+    down(&a, "KeyA", "the helper was stopped").await;
     // One that is done goes without its keys too.
     play(&a, &helper, holds("#0000cc", "right")).await;
-    down(&a, "ArrowRight KeyA").await;
+    down(&a, "ArrowRight KeyA", "it plays again").await;
     a.hub.release(&helper.id).await;
-    down(&a, "KeyA").await;
+    down(&a, "KeyA", "the helper is done").await;
     a.stop().await;
 }
