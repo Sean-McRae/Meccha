@@ -70,24 +70,27 @@ pub(in crate::tools) async fn room() -> (u32, u32) {
 }
 
 /// The window or screen a call names, and how it is opened. Its pictures are
-/// at most `wide`; `None`: as large as it is.
+/// at most `wide`; `None`: as large as it is, for a film. Who looks does not
+/// look at Meccha itself, which would be news without end; a film shows it
+/// like any other window.
 pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<Found, String> {
     let backend = computer::pick(&serde_json::json!({}))?;
     if backend == Backend::Wayland {
         return Err("This desktop (Wayland) lets no program look at windows or screens all the time.".into());
     }
-    let (source, on) = (source.clone(), backend.clone());
+    let (source, on, film) = (source.clone(), backend.clone(), wide.is_none());
     // A desktop stays on the thread it was opened on.
     let Chosen { name, what, others, note } = tokio::task::spawn_blocking(move || {
         let mut desk = meccha_desk::open(&on)?;
-        choose(desk.as_mut(), &source)
+        let own = if film { Vec::new() } else { desk.own() };
+        choose(desk.as_mut(), &source, &own)
     }).await.map_err(|e| e.to_string())??;
     let window = if let What::Window(id) = what { Some(id) } else { None };
     let sits = Sits::default();
     let tells = sits.clone();
     let opens: Opens = Box::new(move || {
         let mut desk = meccha_desk::open(&backend)?;
-        let own = desk.own();
+        let own = if film { Vec::new() } else { desk.own() };
         Ok(Box::new(Shown { desk, own, what, crop, wide, sits: tells, next: Instant::now() }) as Box<dyn Views>)
     });
     Ok(Found { name, opens, sits, window, others, note })
@@ -140,23 +143,22 @@ fn left_out(windows: &[Window], own: &[u32], place: &Rect) -> String {
     out
 }
 
-fn choose(desk: &mut dyn Desk, source: &Source) -> Result<Chosen, String> {
+/// `own`: the processes whose windows are left out.
+fn choose(desk: &mut dyn Desk, source: &Source, own: &[u32]) -> Result<Chosen, String> {
     if let Source::Screen(name) = source {
         let screens = desk.screens()?;
         let (name, place) = screen(&screens, name).ok_or_else(|| format!("There is no screen \"{name}\". There is {}.", listed(&screens)))?;
-        let own = desk.own();
-        let note = desk.windows().map(|all| left_out(&all, &own, &place)).unwrap_or_default();
+        let note = desk.windows().map(|all| left_out(&all, own, &place)).unwrap_or_default();
         return Ok(Chosen { name, what: What::Screen(place), others: Vec::new(), note });
     }
     let Source::Window(asked) = source else { return Err("That is no window.".into()) };
-    let own = desk.own();
     let windows: Vec<Window> = desk.windows()?.into_iter().filter(|w| !w.shell && !w.popup && !own.contains(&w.pid)).collect();
-    let hits = fitting(&windows, asked);
-    let Some(window) = hits.first().copied() else {
+    let hits = meant(&windows, &desk.own(), asked);
+    let Some(window) = hits.first() else {
         let screens = desk.screens().unwrap_or_default();
         // A screen by its bare name.
         if let Some((name, place)) = screens.iter().find(|s| s.name.eq_ignore_ascii_case(asked.trim())).and_then(|s| screen(&screens, &s.name)) {
-            return Ok(Chosen { name, what: What::Screen(place), others: Vec::new(), note: left_out(&windows, &own, &place) });
+            return Ok(Chosen { name, what: What::Screen(place), others: Vec::new(), note: left_out(&windows, own, &place) });
         }
         let names: Vec<String> = windows.iter().take(20).map(|w| told_apart(w, &windows)).collect();
         let more = if screens.len() > 1 { format!(" Screens: {}.", listed(&screens)) } else { String::new() };
@@ -170,6 +172,16 @@ fn choose(desk: &mut dyn Desk, source: &Source) -> Result<Chosen, String> {
     }
     let others = hits[1..].iter().take(20).map(|w| told_apart(w, &windows)).collect();
     Ok(Chosen { name: told_apart(window, &windows), what: What::Window(window.id), others, note: String::new() })
+}
+
+/// [`fitting`], with Meccha's own windows (`mine`) only where no other fits:
+/// their title may hold the very words of the request. A number counts all.
+fn meant(windows: &[Window], mine: &[u32], asked: &str) -> Vec<Window> {
+    let numbered = asked.trim().rsplit_once(" #").is_some_and(|(_, n)| n.parse::<usize>().is_ok());
+    let (ours, others): (Vec<Window>, Vec<Window>) = windows.iter().cloned().partition(|w| !numbered && mine.contains(&w.pid));
+    let hits = fitting(&others, asked);
+    let hits = if hits.is_empty() { fitting(&ours, asked) } else { hits };
+    hits.into_iter().cloned().collect()
 }
 
 /// The windows these words fit best, the topmost first: a title, a program,
@@ -221,7 +233,8 @@ fn called(w: &Window) -> String {
 
 struct Shown {
     desk: Box<dyn Desk>,
-    /// The processes Meccha itself shows: its window is not in the picture.
+    /// The processes whose windows are not in the picture: Meccha's own where
+    /// it looks, none in a film.
     own: Vec<u32>,
     what: What,
     crop: Option<[i32; 4]>,
@@ -356,6 +369,14 @@ mod tests {
         assert_eq!([ids("letter"), ids("writer"), ids("Letter (Writer)"), ids("to ada"), ids("Writer \"Notes\""), ids("player")], [vec![9, 4], vec![9, 3, 4], vec![9, 4], vec![5], vec![3], vec![6]]);
         assert_eq!([ids("Letter (Writer) #1"), ids("Letter (Writer) #2"), ids("Letter #3"), ids("Editor"), ids(" ")], [vec![4], vec![9], vec![], vec![], vec![]]);
         assert_eq!([told_apart(&all[0], &all), told_apart(&all[1], &all), told_apart(&all[2], &all)], ["Letter (Writer) #2", "Notes (Writer)", "Letter (Writer) #1"]);
+    }
+
+    #[test]
+    fn mecchas_own_window_is_filmed_when_it_is_the_one_meant() {
+        let one = |id, title: &str, program: &str, pid| Window { id, title: title.into(), program: program.into(), pid, ..Window::default() };
+        let all = [one(1, "Film the notes", "Meccha", 7), one(2, "My notes", "Writer", 8), one(3, "Shell", "Terminal", 7), one(4, "Shell", "Terminal", 9)];
+        let ids = |asked: &str| meant(&all, &[7], asked).iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!([ids("notes"), ids("meccha"), ids("shell"), ids("Shell (Terminal) #1"), ids("Shell (Terminal) #2"), ids("mail")], [vec![2], vec![1], vec![4], vec![3], vec![4], vec![]]);
     }
 
     #[test]
