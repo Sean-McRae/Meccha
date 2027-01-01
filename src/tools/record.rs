@@ -47,7 +47,7 @@ pub fn tool_def() -> ToolDef {
             "properties": {
                 "do": {"type": "string", "enum": ["begin", "chapter", "show", "end", "cover"]},
                 "of": {"type": ["string", "array"], "items": {"type": "string"}, "description": "What the film shows from now on: a window's title or program, \"browser\" for the page you work in, a tab's title, \"terminal\" for your own, the id of a terminal or background command, \"screen\", \"screen 2\" or \"all screens\"."},
-                "to": {"type": "string", "description": "begin and cover: the .mp4 file to make; it must not be there yet."},
+                "to": {"type": "string", "description": "begin and cover: the .mp4 file to make. One that is there stays as it is: another take gets a name of its own, and the earlier one is kept until the new one is seen to be better."},
                 "film": {"type": "string", "description": "cover: the film to cover places in. It stays as it is."},
                 "hide": {"type": "array", "description": "cover: what is not to be seen.", "items": {"type": "object", "properties": {
                     "from": {"type": "number", "description": "Seconds of the film."},
