@@ -141,6 +141,8 @@ pub struct Window {
     pub shell: bool,
     /// Runs with more rights than Meccha: the system lets nobody else act.
     pub raised: bool,
+    /// Its program forbids pictures of it: they come out black.
+    pub sealed: bool,
 }
 
 /// What a control can do without the mouse.

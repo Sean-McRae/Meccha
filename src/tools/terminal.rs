@@ -64,6 +64,23 @@ fn find(id: &str) -> Option<Arc<Session>> {
     SESSIONS.lock().unwrap().iter().find(|s| s.id == id).cloned()
 }
 
+/// The terminals of a chat and what runs in them, the one used last first.
+pub(super) fn of_chat(owner: &str) -> Vec<(String, String)> {
+    let mut all: Vec<Arc<Session>> = SESSIONS.lock().unwrap().iter().filter(|s| s.owner == owner).cloned().collect();
+    all.sort_by_key(|s| std::cmp::Reverse(*s.last_used.lock().unwrap()));
+    all.iter().map(|s| (s.id.clone(), s.command.clone())).collect()
+}
+
+/// Looks at the screen of a terminal; `None`: there is no such one any more.
+/// `read` gets how often something was put out by then, and what takes from a
+/// text what the output keeps back.
+pub(super) fn looked_at<T>(id: &str, read: impl FnOnce(&vt100::Screen, u64, &dyn Fn(&str) -> String) -> T) -> Option<T> {
+    let session = find(id)?;
+    let count = session.generation.load(Ordering::SeqCst);
+    let parser = session.parser.lock().unwrap();
+    Some(read(parser.screen(), count, &|text: &str| crate::security::redacted(without_unseen(&session, text.to_string()))))
+}
+
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Terminal",
@@ -574,6 +591,7 @@ async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: 
             }
         }
     }
+    super::record::types(&ctx.session_id, &session.id);
     let before = session.generation.load(Ordering::SeqCst);
     if let Err(err) = send(session, &bytes) {
         return ToolOutcome::err(format!("Could not write to {}: {err}", session.id));

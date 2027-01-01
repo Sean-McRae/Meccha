@@ -73,7 +73,8 @@ pub(in crate::tools) fn source(live: &str) -> Source {
     let plain = plain.trim_start_matches("the ").trim_start_matches("my ").trim_start_matches("your ");
     match plain {
         "camera" | "webcam" | "web cam" | "cam" => return Source::Camera,
-        "screen" | "desktop" | "monitor" | "display" | "everything" => return Source::Screen(String::new()),
+        "screen" | "desktop" | "monitor" | "display" | "everything" | "whole screen" | "entire screen" | "full screen" => return Source::Screen(String::new()),
+        "screens" | "all screens" | "both screens" | "whole desktop" | "entire desktop" | "all monitors" | "both monitors" => return Source::Screen("all".into()),
         _ => {}
     }
     if let Some(name) = plain.strip_prefix("screen ") {
@@ -2133,7 +2134,7 @@ pub(super) mod tests {
     #[test]
     fn what_is_named_is_known_before_it_is_opened() {
         for (live, is) in [
-            ("camera", Source::Camera), ("My webcam", Source::Camera), ("the screen", Source::Screen(String::new())), ("screen 2", Source::Screen("2".into())),
+            ("camera", Source::Camera), ("My webcam", Source::Camera), ("the screen", Source::Screen(String::new())), ("screen 2", Source::Screen("2".into())), ("All screens", Source::Screen("all".into())), ("the whole screen", Source::Screen(String::new())),
             ("https://example.com/live.m3u8", Source::Address("https://example.com/live.m3u8".into())), ("films/a.MP4", Source::File("films/a.MP4".into())), ("private/pay.txt", Source::File("private/pay.txt".into())), ("C:\\notes\\a.txt - Notepad", Source::Window("C:\\notes\\a.txt - Notepad".into())), ("Rain - Player", Source::Window("Rain - Player".into())),
         ] {
             assert_eq!(source(live), is);

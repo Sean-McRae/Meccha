@@ -1255,7 +1255,7 @@ impl Desk for Mac {
             if layer == 8 {
                 asks.push((pid, id));
             }
-            out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, ..Window::default() });
+            out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, sealed: d.at("kCGWindowSharingState").and_then(|v| v.real()) == Some(0.0), ..Window::default() });
         }
         // Others say so of themselves, or leave no way out but an answer.
         self.modal.retain(|id, _| out.iter().any(|w| w.id == *id));

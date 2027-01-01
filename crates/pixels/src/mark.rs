@@ -13,9 +13,9 @@
 //!   said, never drawn as an empty box.
 
 use crate::ink::Ink;
-use ab_glyph::{point, Font, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontArc, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{imageops, DynamicImage, Rgb, RgbImage};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// A place in the picture, in its pixels.
@@ -379,7 +379,7 @@ fn solid(picture: &mut RgbImage, at: &Place, color: [u8; 3]) {
     }
 }
 
-fn blend(pixel: &mut Rgb<u8>, color: [u8; 3], share: f32) {
+pub(crate) fn blend(pixel: &mut Rgb<u8>, color: [u8; 3], share: f32) {
     for c in 0..3 {
         pixel.0[c] = (f32::from(pixel.0[c]) * (1.0 - share) + f32::from(color[c]) * share).round() as u8;
     }
@@ -691,7 +691,7 @@ pub fn strip(text: &str, w: u32, h: u32) -> Result<RgbImage, String> {
 /// The fonts that together have every letter that is needed.
 #[derive(Clone)]
 struct Letters {
-    fonts: Arc<Vec<FontVec>>,
+    fonts: Arc<Vec<FontArc>>,
 }
 
 /// Those that were needed last: a film writes the same words many times.
@@ -704,7 +704,7 @@ fn joins(c: char) -> bool {
 }
 
 /// Whether this font draws the letter.
-fn has(font: &impl Font, c: char) -> bool {
+pub(crate) fn has(font: &impl Font, c: char) -> bool {
     let id = font.glyph_id(c);
     id != GlyphId(0) && font.outline(id).is_some()
 }
@@ -727,27 +727,7 @@ impl Letters {
             return Ok(last.clone());
         }
         let all = need.clone();
-        let mut fonts = Vec::new();
-        for file in font_files() {
-            if need.is_empty() {
-                break;
-            }
-            // Of a file that holds several fonts the first one.
-            let Some(font) = std::fs::read(&file).ok().and_then(|bytes| FontVec::try_from_vec_and_index(bytes, 0).ok()) else { continue };
-            let before = need.len();
-            need.retain(|c| !has(&font, *c));
-            if need.len() < before {
-                fonts.push(font);
-            }
-        }
-        if !need.is_empty() {
-            // The one Meccha brings along has the letters of English.
-            let own = include_bytes!("../../browser/src/capture/aileron_subset.ttf");
-            if let Some(font) = FontRef::try_from_slice(own).ok().filter(|font| need.iter().any(|c| has(font, *c))) {
-                need.retain(|c| !has(&font, *c));
-                fonts.extend(FontVec::try_from_vec(own.to_vec()));
-            }
-        }
+        let fonts = fonts_with(&mut need);
         if !need.is_empty() {
             return Err(format!("no font on this computer has these letters: {}. Write it with others, or mark the place with a number and say what it means in the text beside the picture", listed(&need)));
         }
@@ -758,7 +738,7 @@ impl Letters {
         Ok(new)
     }
 
-    fn font(&self, c: char) -> Option<&FontVec> {
+    fn font(&self, c: char) -> Option<&FontArc> {
         self.fonts.iter().find(|f| has(*f, c)).or(self.fonts.first())
     }
 
@@ -826,6 +806,42 @@ impl Letters {
             pen += scaled.h_advance(font.glyph_id(c));
         }
     }
+}
+
+/// Of a file that holds several fonts the first one.
+fn font_in(file: &Path) -> Option<FontArc> {
+    FontVec::try_from_vec_and_index(std::fs::read(file).ok()?, 0).ok().map(FontArc::from)
+}
+
+/// The fonts that together have these letters; those none has stay in `need`.
+pub(crate) fn fonts_with(need: &mut Vec<char>) -> Vec<FontArc> {
+    let mut fonts = Vec::new();
+    for file in font_files() {
+        if need.is_empty() {
+            break;
+        }
+        let Some(font) = font_in(&file) else { continue };
+        let before = need.len();
+        need.retain(|c| !has(&font, *c));
+        if need.len() < before {
+            fonts.push(font);
+        }
+    }
+    // The one Meccha brings along has the letters of English.
+    let own = FontRef::try_from_slice(include_bytes!("../../browser/src/capture/aileron_subset.ttf"));
+    if let Some(font) = own.ok().filter(|font| need.iter().any(|c| has(font, *c))) {
+        need.retain(|c| !has(&font, *c));
+        fonts.push(FontArc::from(font));
+    }
+    fonts
+}
+
+/// The first font that is `good`, those with the lowest `rank` of their file's
+/// name before the others; one without a rank is not looked at.
+pub(crate) fn first_font(rank: impl Fn(&str) -> Option<usize>, good: impl Fn(&FontArc) -> bool) -> Option<FontArc> {
+    let mut files: Vec<(usize, PathBuf)> = font_files().into_iter().filter_map(|file| Some((rank(&file.file_name()?.to_string_lossy().to_lowercase())?, file))).collect();
+    files.sort();
+    files.iter().filter_map(|(_, file)| font_in(file)).find(good)
 }
 
 /// The fonts of this system: those for most languages first, then those for
