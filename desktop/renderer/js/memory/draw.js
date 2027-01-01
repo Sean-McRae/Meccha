@@ -109,23 +109,35 @@ void main() {
   d = way.y > 0.5 ? t * distance(pa.xy, pb.xy) / more.w : -1.0;
 }`;
 
+/** The card begins with it; whether it went well is asked in `check`, since asking waits for it. */
 function program(gl, vertex, fragment) {
   const p = gl.createProgram();
   for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
     const s = gl.createShader(type);
     gl.shaderSource(s, text);
     gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
     gl.attachShader(p, s);
   }
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
   return p;
 }
 
-function withGl(gl) {
-  const make = (vertex, fragment, stride, fields) => {
-    const p = program(gl, vertex, fragment);
+const programs = (gl) => ({
+  points: program(gl, POINTS_V, POINTS_F),
+  lines: program(gl, LINES_V, LINES_F),
+  skin: program(gl, HULL_V, HULL_F),
+  net: program(gl, WEB_V, LINES_F),
+});
+
+function check(gl, p) {
+  if (gl.getProgramParameter(p, gl.LINK_STATUS)) return;
+  const said = gl.getAttachedShaders(p).map((s) => gl.getShaderInfoLog(s)).filter(Boolean);
+  throw new Error([gl.getProgramInfoLog(p), ...said].filter(Boolean).join('\n'));
+}
+
+function withGl(gl, made) {
+  for (const p of Object.values(made)) check(gl, p);
+  const make = (p, stride, fields) => {
     const vao = gl.createVertexArray();
     const buffer = gl.createBuffer();
     gl.bindVertexArray(vao);
@@ -148,10 +160,10 @@ function withGl(gl) {
       gl.drawArrays(mode, 0, count);
     };
   };
-  const points = make(POINTS_V, POINTS_F, POINT, [['at', 2], ['radius', 1], ['color', 4], ['hollow', 1]]);
-  const lines = make(LINES_V, LINES_F, LINE, [['at', 2], ['color', 4], ['along', 1]]);
+  const points = make(made.points, POINT, [['at', 2], ['radius', 1], ['color', 4], ['hollow', 1]]);
+  const lines = make(made.lines, LINE, [['at', 2], ['color', 4], ['along', 1]]);
   // The skin stays on the card; for a picture only the camera is told.
-  const skin = program(gl, HULL_V, HULL_F);
+  const { skin, net } = made;
   const at = Object.fromEntries(['turn', 'mid', 'lens', 'frame', 'lift', 'color', 'spark', 'fire', 'kind'].map((name) => [name, gl.getUniformLocation(skin, name)]));
   let shapes = null;
   const keep = (data) => {
@@ -197,7 +209,6 @@ function withGl(gl) {
     gl.depthMask(true);
     gl.disable(gl.DEPTH_TEST);
   };
-  const net = program(gl, WEB_V, LINES_F);
   const its = Object.fromEntries(['turn', 'mid', 'lens', 'frame', 'more', 'low', 'nodes'].map((name) => [name, gl.getUniformLocation(net, name)]));
   const [netArray, netBuffer, netPlaces] = [gl.createVertexArray(), gl.createBuffer(), gl.createTexture()];
   gl.bindVertexArray(netArray);
@@ -315,19 +326,45 @@ function withPlain(ctx) {
   };
 }
 
-/** → { kind: 'webgl' | 'canvas', paint(frame), canvas }. A lost WebGL context calls `lost`. */
-export function painter(make, lost) {
-  let canvas = make();
+/**
+ * → { kind: 'webgl' | 'canvas', paint(frame), canvas, end() }. The card gets
+ * ready beside the window: until then nothing is painted, and `ready` is
+ * called when something can be. A lost WebGL context calls `lost`.
+ */
+export function painter(make, { lost, ready }) {
+  const plain = (canvas) => ({ kind: 'canvas', paint: withPlain(canvas.getContext('2d')), canvas, end: () => {} });
+  const without = (err) => console.info('The memory is drawn without WebGL', err);
+  const canvas = make();
   try {
     const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true, powerPreference: 'low-power' });
     if (gl) {
-      const paint = withGl(gl);
-      canvas.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); lost(); });
-      return { kind: 'webgl', paint, canvas, end: () => gl.getExtension('WEBGL_lose_context')?.loseContext() };
+      const beside = gl.getExtension('KHR_parallel_shader_compile');
+      const made = programs(gl);
+      let over = false;
+      const pen = { kind: 'webgl', paint() {}, canvas, end() { over = true; gl.getExtension('WEBGL_lose_context')?.loseContext(); } };
+      const look = () => {
+        if (over || gl.isContextLost()) return;
+        if (beside && Object.values(made).some((p) => !gl.getProgramParameter(p, beside.COMPLETION_STATUS_KHR))) {
+          setTimeout(look, 8);
+          return;
+        }
+        try {
+          pen.paint = withGl(gl, made);
+        } catch (err) {
+          without(err);
+          over = true;
+          const { width, height } = canvas;
+          Object.assign(pen, plain(Object.assign(make(), { width, height })));
+          canvas.replaceWith(pen.canvas);
+        }
+        ready();
+      };
+      canvas.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); if (!over) lost(); });
+      setTimeout(look);
+      return pen;
     }
   } catch (err) {
-    console.info('The memory is drawn without WebGL', err);
+    without(err);
   }
-  canvas = make();
-  return { kind: 'canvas', paint: withPlain(canvas.getContext('2d')), canvas, end: () => {} };
+  return plain(make());
 }

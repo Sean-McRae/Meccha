@@ -28,7 +28,8 @@ export function stage({ onpick, onhover, label }) {
   const names = h('canvas.mem-names', { 'aria-hidden': 'true' });
   const el = h('div.mem-stage', { tabindex: '0', role: 'img', 'aria-label': label });
   const fresh = () => h('canvas.mem-canvas', { 'aria-hidden': 'true' });
-  let pen = painter(fresh, () => { pen.canvas.remove(); pen = painter(fresh, () => {}); el.prepend(pen.canvas); wake(); });
+  const ready = () => wake();
+  let pen = painter(fresh, { ready, lost: () => { pen.canvas.remove(); pen = painter(fresh, { ready, lost: () => {} }); el.prepend(pen.canvas); Object.assign(pen.canvas, { width: names.width, height: names.height }); wake(); } });
   el.append(pen.canvas, names);
   const text = names.getContext('2d');
   const probe = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
