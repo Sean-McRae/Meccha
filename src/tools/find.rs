@@ -249,12 +249,17 @@ pub struct Can {
     /// And those it may use at all: a helper has fewer, and some are there
     /// only while there is something for them.
     pub all: HashSet<String>,
+    /// Its calls may say what they should show ([`crate::expect`]).
+    pub expects: bool,
 }
 
 fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
     let mut all = registry::catalog(ctx);
     if let Some(can) = &ctx.can {
         all.retain(|def| can.all.contains(&def.name));
+        if can.expects {
+            all.iter_mut().for_each(crate::expect::offer);
+        }
     }
     all
 }
@@ -500,7 +505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = test_context(dir.path());
         let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
-        ctx.can = Some(std::sync::Arc::new(Can { listed: set(&["Read", "ToolSearch"]), all: set(&["Read", "ToolSearch", "NotebookEdit"]) }));
+        ctx.can = Some(std::sync::Arc::new(Can { listed: set(&["Read", "ToolSearch"]), all: set(&["Read", "ToolSearch", "NotebookEdit"]), expects: false }));
         let said = look(&ctx, "draw a picture", 5);
         assert!(!said.contains("Paint"), "{said}");
         let said = look(&ctx, "jupyter notebook", 5);

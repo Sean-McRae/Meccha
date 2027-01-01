@@ -77,7 +77,7 @@ impl Own {
         for block in turn.iter().flat_map(|m| &m.content) {
             let Block::ToolUse { name, input, .. } = block else { continue };
             own.said.push('\n');
-            own.said.push_str(&input.to_string());
+            own.said.push_str(&crate::expect::without(name, input).to_string());
             let command = input.get("command").and_then(Value::as_str).unwrap_or("");
             let runs = name == "Bash" && !crate::shell::is_read_only(command);
             own.commands |= !home && runs;

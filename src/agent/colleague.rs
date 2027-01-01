@@ -62,7 +62,7 @@ fn what_was_done(messages: &[Message]) -> String {
             _ => None,
         })
         .map(|(name, input, came)| {
-            let call = crate::tools::truncate_text(&input.to_string(), OF_A_CALL);
+            let call = crate::tools::truncate_text(&crate::expect::without(name, input).to_string(), OF_A_CALL);
             format!("- {name} {call}\n  came back: {}", crate::tools::truncate_text(came.trim(), OF_A_RESULT).replace('\n', "\n  "))
         })
         .collect();
