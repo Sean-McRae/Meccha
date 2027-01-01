@@ -75,6 +75,7 @@ All notable changes to Meccha, newest first.
 
 ### Still to be mended
 - **Very long lists in other programs are as slow as before**: what 0.26.0 says about them holds for this version too.
+- **When a program takes only the real mouse**, Meccha waits until you have been still for a moment and borrows yours. If you type on at just that moment, a few letters can go to the wrong window.
 
 ## v0.26.0 (2026-12-31)
 
