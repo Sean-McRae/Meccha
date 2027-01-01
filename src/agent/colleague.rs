@@ -36,7 +36,7 @@ const OF_A_CALL: usize = 400;
 const OF_THE_TASK: usize = 30_000;
 
 /// What is closed to it is asked for first, so that it is weighed.
-const LOOK: &str = "One agent works on the task below, alone. You see the task, and what it did and what came back, not what it thinks. Where the task points to a file, a page or a folder, what came back from there is part of the task, its rules too. Others like it can join right now, each a separate person with a mind, a shell, a browser and hands of their own. They and the agent can write to each other. Say who should join.\n\
+const LOOK: &str = "One agent works on the task below, alone. You see the task, and what it did and what came back, not what it thinks. Where the task points to a file, a page or a folder, what came back from there is part of the task, its rules too. Others like it can join right now, each a separate person with a mind, a shell, a browser and hands of their own. They and the agent can write to each other. Say who should join, whoever brings the most first.\n\
 Somebody should where they bring what this agent cannot: a place, a rule or a check that lets one person do only a part takes somebody else for the rest; it tries the same in vain over and over; the work has parts that do not need each other's results and are each worth a person's time, so that it is done much sooner or looked at much more closely by many at once; or a wrong result would not show and could not be found out by trying.\n\
 Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it.\n\
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
@@ -50,8 +50,8 @@ struct Wanted {
 }
 
 /// Who should join, by the one who looked, and what is closed to this one.
-/// Where it is known how many are served at once, no more share one thing: a
-/// share can be larger. What is closed to one wants somebody else, also where
+/// Where it is known how many are served at once, no more join, those named
+/// first before the others: one more would only make each of them wait. What is closed to one wants somebody else, also where
 /// nobody is named for it.
 fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
     let words = |said: &Value| crate::tools::truncate_text(&said.as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "), 900);
@@ -60,12 +60,20 @@ fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
     };
     let one = |one: &Value| {
         let (brings, count) = (words(&one["brings"]), one["count"].as_u64().unwrap_or(1) as usize);
-        (!brings.is_empty() && count > 0).then(|| Wanted { brings, count: most.map_or(count, |most| count.min(most.saturating_sub(1).max(1))) })
+        (!brings.is_empty() && count > 0).then(|| Wanted { brings, count })
     };
     let closed = words(&said["closed"]);
     let mut join: Vec<Wanted> = said["join"].as_array().into_iter().flatten().filter_map(one).collect();
     if join.is_empty() && !closed.is_empty() {
         join.push(Wanted { brings: "goes where it is closed to main alone".into(), count: 1 });
+    }
+    if let Some(most) = most {
+        let mut free = most.saturating_sub(1).max(1);
+        join.retain_mut(|one| {
+            one.count = one.count.min(free);
+            free -= one.count;
+            one.count > 0
+        });
     }
     (closed, join)
 }
@@ -261,7 +269,9 @@ mod tests {
         let closed = wanted("{\"closed\": \"the south door\", \"join\": []}", None);
         assert!(closed.0 == "the south door" && closed.1.len() == 1, "{closed:?}");
         let many = "{\"join\": [{\"brings\": \"reads a part\", \"count\": 640}, {\"brings\": \"checks\", \"count\": 1}]}";
-        assert_eq!(wanted(many, Some(2)).1, [one("reads a part", 1), one("checks", 1)], "no more at once than are served");
+        assert_eq!(wanted(many, Some(2)).1, [one("reads a part", 1)], "no more at once than are served");
+        let few = "{\"join\": [{\"brings\": \"goes in at south\"}, {\"brings\": \"checks\", \"count\": 9}]}";
+        assert_eq!(wanted(few, Some(4)).1, [one("goes in at south", 1), one("checks", 2)]);
         assert_eq!(wanted(many, None).1, [one("reads a part", 640), one("checks", 1)]);
         for no in ["{\"join\": []}", "{\"join\": [{\"brings\": \"\"}]}", "{\"join\": [{\"brings\": \"x\", \"count\": 0}]}", "yes", "}{"] {
             assert!(wanted(no, None).1.is_empty(), "{no}");
