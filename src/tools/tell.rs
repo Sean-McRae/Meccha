@@ -26,7 +26,7 @@ use crate::agent::AgentEvent;
 use crate::provider::{Block, ToolDef};
 use crate::sessions::whole::Said;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -71,6 +71,9 @@ pub struct Word {
 #[derive(Default)]
 struct Mate {
     name: String,
+    /// How many came before it, as its name says; the one a person talks to
+    /// has none.
+    no: usize,
     /// Whoever started it; empty for the one a person talks to.
     parent: String,
     what: String,
@@ -105,6 +108,39 @@ impl Round {
 struct Team {
     mates: BTreeMap<String, Mate>,
     rounds: Vec<Round>,
+    /// Who is at work, under whoever started them, in the order they came:
+    /// with thousands nobody looks through all of them at each step.
+    crews: BTreeMap<String, BTreeSet<(usize, String)>>,
+    /// Who has a name, by the one at the top and the name in small letters.
+    called: BTreeMap<(String, String), String>,
+    /// How many helpers there ever were under the one at the top.
+    came: BTreeMap<String, usize>,
+}
+
+impl Team {
+    const fn new() -> Team {
+        Team { mates: BTreeMap::new(), rounds: Vec::new(), crews: BTreeMap::new(), called: BTreeMap::new(), came: BTreeMap::new() }
+    }
+
+    /// Where `id` stands now, as its mate says: after every change of its
+    /// name, of who started it and of whether it works.
+    fn stands(&mut self, id: &str) {
+        let Some(mate) = self.mates.get(id) else { return };
+        self.called.insert((top(id).to_string(), mate.name.to_ascii_lowercase()), id.to_string());
+        if mate.works && !mate.parent.is_empty() {
+            self.crews.entry(mate.parent.clone()).or_default().insert((mate.no, id.to_string()));
+        }
+    }
+
+    /// `id` is at work no more, or for somebody else.
+    fn leaves(&mut self, id: &str) {
+        let Some(mate) = self.mates.get(id) else { return };
+        let Some(crew) = self.crews.get_mut(&mate.parent) else { return };
+        crew.remove(&(mate.no, id.to_string()));
+        if crew.is_empty() {
+            self.crews.remove(&mate.parent);
+        }
+    }
 }
 
 impl std::ops::Deref for Team {
@@ -120,7 +156,7 @@ impl std::ops::DerefMut for Team {
     }
 }
 
-static TEAM: Mutex<Team> = Mutex::new(Team { mates: BTreeMap::new(), rounds: Vec::new() });
+static TEAM: Mutex<Team> = Mutex::new(Team::new());
 
 fn team() -> MutexGuard<'static, Team> {
     TEAM.lock().unwrap_or_else(|p| p.into_inner())
@@ -146,8 +182,15 @@ impl Mate {
 /// `id` as somebody others can write to; what is there stays.
 fn known<'a>(team: &'a mut Team, id: &str) -> &'a mut Mate {
     if !team.contains_key(id) {
-        let name = if top(id) == id { "main".to_string() } else { format!("h{}", 1 + team.keys().filter(|k| top(k) == top(id) && top(k) != k.as_str()).count()) };
-        team.insert(id.to_string(), Mate { name, works: true, ..Default::default() });
+        let (name, no) = if top(id) == id {
+            ("main".to_string(), 0)
+        } else {
+            let came = team.came.entry(top(id).to_string()).or_default();
+            *came += 1;
+            (format!("h{came}"), *came)
+        };
+        team.insert(id.to_string(), Mate { name, no, works: true, ..Default::default() });
+        team.stands(id);
     }
     team.get_mut(id).expect("just put there")
 }
@@ -162,10 +205,13 @@ pub struct At(String);
 pub fn join(id: &str, parent: &str, what: &str) -> At {
     let mut team = team();
     known(&mut team, parent);
+    known(&mut team, id);
+    team.leaves(id);
     let mate = known(&mut team, id);
     mate.parent = parent.to_string();
     mate.what = as_shown(what);
     (mate.joined, mate.works) = (true, true);
+    team.stands(id);
     drop(team);
     registry::bump();
     At(id.to_string())
@@ -174,6 +220,7 @@ pub fn join(id: &str, parent: &str, what: &str) -> At {
 impl Drop for At {
     fn drop(&mut self) {
         let mut team = team();
+        team.leaves(&self.0);
         let Some(mate) = team.get_mut(&self.0) else { return };
         (mate.works, mate.deaf, mate.waits) = (false, 0, 0);
         let (unread, label, parent) = (std::mem::take(&mut mate.words), mate.label(), mate.parent.clone());
@@ -212,21 +259,32 @@ pub fn over(id: &str) {
 /// Those at work around `id`: who started it, who was started with it, whom
 /// it started; the one a person talks to first, then in the order they came.
 fn around(team: &Team, id: &str) -> Vec<String> {
-    let mine = team.get(id).map(|m| m.parent.clone()).unwrap_or_default();
-    let near = |other: &str, m: &Mate| other != id && m.works && (other == mine || m.parent == id || !mine.is_empty() && m.parent == mine);
-    let mut out: Vec<(usize, String)> = team.iter().filter(|(other, m)| near(other, m)).map(|(other, m)| (m.name.trim_start_matches('h').parse().unwrap_or(0), other.clone())).collect();
-    out.sort();
-    out.into_iter().map(|(_, id)| id).collect()
+    first_around(team, id, usize::MAX).0.into_iter().map(str::to_string).collect()
+}
+
+/// The first `most` of them, how many there are, and the last one.
+fn first_around<'a>(team: &'a Team, id: &str, most: usize) -> (Vec<&'a str>, usize, Option<&'a str>) {
+    let mine = team.get(id).map(|m| m.parent.as_str()).filter(|mine| !mine.is_empty());
+    let starter = mine.and_then(|mine| team.get_key_value(mine)).filter(|(other, m)| m.works && other.as_str() != id).map(|(other, m)| (m.no, other.as_str()));
+    let crews: Vec<_> = [Some(id), mine].into_iter().flatten().filter_map(|of| team.crews.get(of)).collect();
+    let others = || crews.iter().map(|crew| crew.iter().map(|(no, other)| (*no, other.as_str())).filter(|(_, other)| *other != id));
+    let me = team.get(id).is_some_and(|m| crews.iter().any(|crew| crew.contains(&(m.no, id.to_string()))));
+    let count = usize::from(starter.is_some()) + crews.iter().map(|crew| crew.len()).sum::<usize>() - usize::from(me);
+    let last = others().filter_map(|mut crew| crew.next_back()).chain(starter).max();
+    let mut first: Vec<(usize, &str)> = others().flat_map(|crew| crew.take(most)).chain(starter).collect();
+    first.sort_unstable();
+    first.truncate(most);
+    (first.into_iter().map(|(_, other)| other).collect(), count, last.map(|(_, other)| other))
 }
 
 /// As many are named; of more, how many and that any name reaches one.
 const NAMED: usize = 12;
 
 fn listed(team: &Team, id: &str) -> String {
-    let around = around(team, id);
+    let (around, count, last) = first_around(team, id, NAMED);
     let starter = team.get(id).map(|m| m.parent.as_str()).unwrap_or_default();
-    let mut out: Vec<String> = around.iter().take(NAMED).map(|other| if other == starter { format!("{} (started you)", team[other].label()) } else { team[other].label() }).collect();
-    if let (Some(more @ 1..), Some(last)) = (around.len().checked_sub(NAMED), around.last()) {
+    let mut out: Vec<String> = around.into_iter().map(|other| if other == starter { format!("{} (started you)", team[other].label()) } else { team[other].label() }).collect();
+    if let (Some(more @ 1..), Some(last)) = (count.checked_sub(NAMED), last) {
         out.push(format!("and {more} more, up to {}", team[last].name));
     }
     out.join(", ")
@@ -442,10 +500,14 @@ fn whom(team: &Team, me: &str, to: &str) -> Result<Vec<String>, String> {
     let of_us = |other: &&String| top(other) == top(me);
     let one = |to: &str| {
         let to = to.trim().trim_start_matches('@');
-        let named = team.keys().filter(of_us).find(|id| id.as_str() == to || team[*id].name.eq_ignore_ascii_case(to));
+        let by_name = || team.called.get(&(top(me).to_string(), to.to_ascii_lowercase()));
+        let named = team.get_key_value(to).map(|(id, _)| id).filter(of_us).or_else(by_name);
+        if named.is_some() {
+            return named.cloned();
+        }
         let mut by_work = team.keys().filter(of_us).filter(|id| !to.is_empty() && team[*id].what.eq_ignore_ascii_case(to));
         // Two that do the same are not told apart by it.
-        named.or_else(|| by_work.next().filter(|_| by_work.next().is_none())).cloned()
+        by_work.next().filter(|_| by_work.next().is_none()).cloned()
     };
     let found = match one(to) {
         Some(id) => vec![id],
@@ -667,7 +729,16 @@ fn as_it_was(session: &str, helpers: &[SubagentRecord], at: Option<&str>) -> Tea
         }
         mates.insert(helper.id.clone(), Mate { name: helper.called.clone(), parent: helper.parent_id.clone(), what: as_shown(&helper.description), joined: true, works: !ended_by(helper, at), ..Default::default() });
     }
-    Team { mates, rounds: Vec::new() }
+    let ids: Vec<String> = mates.keys().cloned().collect();
+    let mut team = Team { mates, ..Team::new() };
+    for id in &ids {
+        let of_its_name = |m: &Mate| m.name.trim_start_matches('h').parse().unwrap_or(0);
+        if let Some(mate) = team.get_mut(id) {
+            mate.no = of_its_name(mate);
+        }
+        team.stands(id);
+    }
+    team
 }
 
 /// Whether a helper had ended by then. One without a time died with the program.
@@ -723,6 +794,29 @@ mod tests {
         // Another person's team is not reached.
         let (_, others, _their) = some(1);
         assert!(say(&ids[0], &others[0], "x").is_err());
+    }
+
+    // Each of thousands asks at every step who is there.
+    #[test]
+    fn thousands_at_work_are_told_of_each_other_in_no_time() {
+        let began = Instant::now();
+        let (main, ids, mut at) = some(5_000);
+        for id in &ids {
+            let told = beside(id).unwrap();
+            assert!(told.contains("main (started you), ") && told.ends_with("and 4988 more, up to h5000") || *id == ids[4_999] && told.ends_with("up to h4999"), "{told}");
+        }
+        say(&main, "h4321", "you").unwrap();
+        assert_eq!(texts(&ids[4_320]), ["you"]);
+        assert!(beside(&main).unwrap().ends_with("and 4988 more, up to h5000"));
+        // Whoever has ended is not named any more; a helper of a helper knows those beside it.
+        drop(at.remove(4_999));
+        assert!(beside(&main).unwrap().ends_with("and 4987 more, up to h4999"));
+        let _below = (join(&format!("{}-sub-a", ids[0]), &ids[0], "one"), join(&format!("{}-sub-b", ids[0]), &ids[0], "two"));
+        assert_eq!(beside(&format!("{}-sub-a", ids[0])).unwrap(), "At work with you (Tell reaches them): h1 «part 1» (started you), h5002 «two»");
+        drop(at);
+        assert_eq!(beside(&main), None);
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]

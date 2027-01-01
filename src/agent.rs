@@ -7633,9 +7633,16 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
     let stats = swarm::pool().stats();
     if stats.in_use >= stats.capacity {
         let slots = if stats.capacity == 1 { "one agent".to_string() } else { format!("{} agents", stats.capacity) };
+        if background.more_than(&ctx.session_id, 8) {
+            return Ok(format!("Queued background agent {id} ({description}).\n\n[agent_id: {id}]"));
+        }
         return Ok(format!(
             "Queued background agent {id} ({description}). The model server runs {slots} at a time and every slot is busy (one is yours), so it starts only when a slot frees: at the latest when you call AgentWait, which lends it your slot, or when your turn ends. If you need its result to go on, call AgentWait now; otherwise keep working and expect the report later, as an <agent-report id=\"{id}\"> message. TaskStop cancels it.\n\n[agent_id: {id}]"
         ));
+    }
+    // Said often enough: thousands of these would fill the talk.
+    if background.more_than(&ctx.session_id, 8) {
+        return Ok(format!("Started background agent {id} ({description}).\n\n[agent_id: {id}]"));
     }
     Ok(format!(
         "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it.\n\n[agent_id: {id}]"

@@ -10,6 +10,7 @@ All notable changes to Meccha, newest first.
 
 ### Thousands of helpers
 - **They begin sooner.** Five thousand started in one reply kept Meccha busy for twenty seconds with the reply alone.
+- **Their reports reach the lead.** With four thousand or more at once the lead compared each with each at every report, and all the others stood still meanwhile. Who is at work, who is called what and who gave a sign is looked up now.
 
 ## v0.26.0 (2026-12-31)
 

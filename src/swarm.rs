@@ -703,6 +703,11 @@ impl BackgroundAgents {
         out
     }
 
+    /// Whether more than `most` of `parent`'s run, without a list of them.
+    pub fn more_than(&self, parent: &str, most: usize) -> bool {
+        self.inner.lock().unwrap().running.values().filter(|e| e.parent == parent).nth(most).is_some()
+    }
+
     pub fn is_running(&self, id: &str) -> bool {
         self.inner.lock().unwrap().running.contains_key(id)
     }
@@ -737,7 +742,7 @@ impl BackgroundAgents {
 
     /// Wait for the next report for `parent` (or until none run any more).
     pub async fn wait_any(&self, parent: &str) {
-        self.wait_until(|bg| bg.has_reports(parent) || bg.running(parent).is_empty())
+        self.wait_until(|bg| bg.has_reports(parent) || !bg.more_than(parent, 0))
             .await
     }
 }
