@@ -875,3 +875,17 @@ async fn without_somebody_there_it_is_said_with_the_answer() {
     let result = agent.run_turn("Find holes in http://shop.invalid, it is mine", &None).await.result;
     assert!(result.starts_with("No holes.") && result.matches("cannot watch on this system").count() == 1, "{result}");
 }
+
+/// A public name can lead to this machine: the written name says nothing.
+#[test]
+fn a_name_is_taken_for_where_it_leads() {
+    let ips = |all: &[&str]| all.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<std::net::IpAddr>>();
+    assert_eq!(leads(&ips(&["127.0.0.1"])), (true, false));
+    assert_eq!(leads(&ips(&["93.184.215.14", "::1"])), (true, false));
+    assert_eq!(leads(&ips(&["::ffff:192.168.1.7"])), (false, true));
+    assert_eq!(leads(&ips(&["fd00::7"])), (false, true));
+    // The web, what a proxy gives out for every name, and a name unknown.
+    assert_eq!(leads(&ips(&["93.184.215.14", "2606:4700::1111"])), (false, false));
+    assert_eq!(leads(&ips(&["198.18.0.9"])), (false, false));
+    assert_eq!(leads(&[]), (false, false));
+}

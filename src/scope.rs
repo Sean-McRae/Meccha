@@ -1194,12 +1194,16 @@ pub async fn gate(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String
         let shown = aim.shown();
         let ip = aim.host.parse::<IpAddr>().ok();
         let near = loopback(&aim.host) || ip.is_some_and(|ip| crate::security::egress::private_kind(ip).is_some());
+        // A name on the web can stand for this machine or one beside it.
+        let stands_for = if near || ip.is_some() || !aim.plain { Vec::new() } else { resolved(&aim.host, aim.port).await };
+        let (here, beside) = leads(&stands_for);
+        let near = near || here || beside;
         if near {
             // Commands are held where they connect; the rest is held here.
             if aim.fenced {
                 continue;
             }
-            if loopback(&aim.host) {
+            if here || loopback(&aim.host) {
                 let Some(port) = aim.port else { return Some(format!("Not run: this reaches {}", held_back(&shown, &scope))) };
                 if scope.before.own(port) || !fence::taken(port) {
                     continue;
@@ -1216,6 +1220,22 @@ pub async fn gate(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String
         }
     }
     None
+}
+
+/// What a name stands for now; nothing where that cannot be said in time.
+async fn resolved(host: &str, port: Option<u16>) -> Vec<IpAddr> {
+    let found = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port.unwrap_or(443)))).await;
+    found.ok().and_then(Result::ok).map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default()
+}
+
+/// Whether one of the addresses is this machine, and whether one is a machine
+/// beside it. What a proxy gives out in place of every name is neither.
+fn leads(ips: &[IpAddr]) -> (bool, bool) {
+    let beside = |ip: &IpAddr| match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => matches!(v6.segments()[0], 0xfc00..=0xfdff | 0xfe80..=0xfebf),
+    };
+    (ips.iter().any(|ip| is_loopback(*ip)), ips.iter().any(beside))
 }
 
 /// The command a call runs in a shell.

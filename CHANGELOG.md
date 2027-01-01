@@ -2,6 +2,10 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- **A held back address stays held back by any name.** A page on the web whose name leads to this computer or one beside it was let through, though the address itself was not part of the work.
+
 ## v0.27.0 (2027-01-01)
 
 ### Speed
