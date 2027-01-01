@@ -1853,6 +1853,7 @@ impl Agent {
 
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
+    /// Whether one of them wants an answer.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let mut messages = if self.depth == 0 { crate::input::drain_steers() } else { Vec::new() };
         // Steers queued for this agent by id: its session view's (a
@@ -1862,13 +1863,13 @@ impl Agent {
         // During a mission, `@name …` goes to that identity on Talk, and
         // every steer is recorded in its thread.
         let messages = self.route_talk_steers(messages, tx);
-        if messages.is_empty() {
-            return false;
-        }
+        // That the time is over is no question to answer before the work goes
+        // on: the next answer is the last, and one given already stays.
+        let more = messages.iter().any(|m| m.trim() != crate::mission::TIME_TO_REPORT);
         for text in messages {
             self.apply_steer(tx, &text);
         }
-        true
+        more
     }
 
     /// Deliver one steer: the episode log, the mission's decision log (so

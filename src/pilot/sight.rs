@@ -46,9 +46,10 @@ async fn what_happens_in_another_tab_is_told_with_the_next_answer() {
     let other = Client { id: "meccha-pilot-sub-1-ab".into(), owner: a.me.owner.clone() };
     let other_asks = async || a.hub.call(&other, &json!({"action": "js", "params": {"code": "1"}})).await.output;
     other_asks().await;
-    a.js("localStorage.now='news '+Date.now();1").await;
+    // The first of it may come so soon that the same answer tells it.
+    let at_once = told(&a.js("localStorage.now='news '+Date.now();1").await);
     waits(4000).await;
-    let out = told(&a.js("1").await);
+    let out = at_once + "\n" + &told(&a.js("1").await);
     for what in ["called \"Inbox (3)\"", "alert dialog \"Server restarts\", answered OK", "report.txt", "came and went: \"Message from Ada\"", " s ago)"] {
         assert!(out.contains(what), "{what} is not told: {out}");
     }
@@ -58,9 +59,9 @@ async fn what_happens_in_another_tab_is_told_with_the_next_answer() {
     assert!(out.contains("Server restarts") && out.contains("Message from Ada"), "the other agent: {out}");
     let all = a.ok("events", json!({})).await;
     assert!(all.contains("Server restarts") && all.contains("Message from Ada"), "{all}");
-    a.js("localStorage.now='bye '+Date.now();1").await;
+    let at_once = told(&a.js("localStorage.now='bye '+Date.now();1").await);
     waits(1500).await;
-    let out = told(&a.js("1").await);
+    let out = at_once + "\n" + &told(&a.js("1").await);
     assert!(out.contains("Inbox (3)") && out.contains("closed"), "{out}");
     a.stop().await;
 }
