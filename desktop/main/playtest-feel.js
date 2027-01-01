@@ -139,7 +139,7 @@ async function feel({ win, js, call, get, until, check, wait, project, model, nu
       while (!there() && performance.now() - from < 8000) await new Promise((r) => setTimeout(r, 4));
       return Math.round(performance.now() - from);
     })()`);
-    const pressed = press ? await press() : from;
+    const pressed = (press && await press(text)) || from;
     const over = press ? await js(`(async () => { const m = window.__meccha; const reply = m.currentChat().messages[1]; const by = Date.now() + 9000; while (!reply.done && Date.now() < by) await new Promise((r) => setTimeout(r, 3)); return Date.now(); })()`) - pressed : undefined;
     let got = null;
     for (let i = 0; i < 4000 && !got; i += 1) {
@@ -165,12 +165,12 @@ async function feel({ win, js, call, get, until, check, wait, project, model, nu
     await call('createChat');
     await call('engine.send', 'PLAY: stream');
     await until(`m.replyText().length > 1000`, 15000);
-    at.ended.push(await writes(`PLAY: steered now ${i}`, () => js(`new Promise((go) => { const by = Date.now() + 6000; const look = () => { const b = document.querySelector('.queue-jump'); if (!b && Date.now() > by) { window.__feel.noButton = document.querySelector('.composer')?.innerText.slice(0, 200) || 'no composer'; return go(Date.now()); } if (!b) return setTimeout(look, 5); b.click(); go(Date.now()); }; look(); })`)));
+    // The button, or nothing where the work has taken it in by then.
+    at.ended.push(await writes(`PLAY: steered now ${i}`, (text) => js(`new Promise((go) => { const by = Date.now() + 6000; const look = () => { const b = document.querySelector('.queue-jump'); if (b) { b.click(); return go(Date.now()); } const waits = [...document.querySelectorAll('.queue-row')].some((r) => r.textContent.includes(${JSON.stringify(text)})); if (!waits || Date.now() > by) return go(0); setTimeout(look, 5); }; look(); })`)));
     await until('m.idle()', 9000);
   }
   console.log('Words into a running command (ms to the screen, to the model):', JSON.stringify(at.into));
-  const noButton = await js('window.__feel.noButton || null');
-  check('what is written into a reply can be sent at once', !noButton, noButton);
+  check('what is written into a reply reaches the model at once', at.ended.every((t) => t.toModel !== null && t.toModel >= 0 && t.toModel < 4000), at.ended);
   console.log('A reply ended for them (ms to the screen, from the button to the model):', JSON.stringify(at.ended));
 
   // Stop: what the button says, and when it is over.
