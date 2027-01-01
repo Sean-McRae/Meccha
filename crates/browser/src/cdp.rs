@@ -530,6 +530,32 @@ impl CdpClient {
         self.inner.tab_of.get().filter(|_| method.starts_with("Input."))?(session_id?)
     }
 
+    /// The button that is down in the tab of this session stands, or not.
+    pub(crate) fn stands(&self, session_id: &str, stands: bool) {
+        if let Some(tab) = self.tab_of("Input.dispatchMouseEvent", Some(session_id)) {
+            self.inner.together.stands(&tab, stands);
+        }
+    }
+
+    /// An input of `hand`'s whoever has the turn, and its answer: it only lets
+    /// go of what is held, so no gate looks at it.
+    pub(crate) async fn send_as(&self, hand: &Hand, method: &str, params: Value, session_id: &str, timeout: Duration) -> Result<Value, CdpError> {
+        let Some(tab) = self.tab_of(method, Some(session_id)) else {
+            return self.send_timeout(method, params, Some(session_id), timeout).await;
+        };
+        let sent = self.inner.together.passes(Some(hand), &tab, session_id, method, params, |goes| self.goes(goes, method, Some(session_id)))?;
+        sent.answer(method, timeout).await
+    }
+
+    /// Only the keys of [`Self::let_go`].
+    pub fn let_go_keys(&self, who: &str) {
+        for Up { hand, tab, session, method, params } in self.inner.together.theirs(who) {
+            if method == "Input.dispatchKeyEvent" {
+                let _ = self.hand_as(&hand, &tab, method, params, &session);
+            }
+        }
+    }
+
     /// This agent lets go of what it holds, in every tab.
     pub fn let_go(&self, who: &str) {
         for Up { hand, tab, session, method, params } in self.inner.together.theirs(who) {

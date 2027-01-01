@@ -203,6 +203,7 @@ mod tests {
     fn one(n: DomNode) -> bool {
         let t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![n],
             root: Some(0),
         };
@@ -292,6 +293,7 @@ mod tests {
         let input = el("input", &[]);
         let t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![span, inner, input],
             root: Some(0),
         };

@@ -20,7 +20,7 @@
 pub mod aim;
 mod board;
 mod chooser;
-mod film;
+pub(crate) mod film;
 mod goes;
 pub mod order;
 pub mod hide;
@@ -40,6 +40,7 @@ use crate::browser::pyfmt::truthy;
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::traits::{EnhancedNode, IndexSource};
 use crate::browser::actions::builtin::click::{Watched, LEFT};
+use crate::browser::input::hands::{Hands, HELD};
 use crate::browser::input::heard::{AtOnce, Meant, MOVED, MOVED_ON, UNANSWERED};
 use crate::tools::browser::{Call, Reply};
 use page::{Change, Line, View};
@@ -75,7 +76,7 @@ const REFUSED_JS: &str = r#"(() => {
     }
   };
   visit(document);
-  return out.slice(0, 20);
+  return out;
 })()"#;
 
 /// Characters of a whole page (`state`) and of a page an action opened.
@@ -140,6 +141,8 @@ pub fn looked(state: &DaemonState) -> Vec<Looked> {
 /// Told when a page would have opened the system's file dialog.
 const ASKS: &str = "the page asks for a file: upload_file{path} gives it one";
 /// Of a step that failed and told nothing.
+/// How it begins when a look came to nothing.
+const UNREAD: &str = "the page could not be read";
 const NO_REASON: &str = "it failed and gave no reason";
 
 /// Whether the tool answers this call through this layer.
@@ -275,7 +278,7 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
         order::other(d.state, &d.inst, who).await;
     }
     let mut reply = match call.action.as_str() {
-        "state" => d.state_reply().await,
+        "state" => d.state_reply(&call).await,
         "find" => d.find_reply(&call).await,
         "read" => d.read_reply(&call).await,
         _ => d.act(call).await,
@@ -322,8 +325,10 @@ impl Drive<'_> {
     /// Capture the page and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
         for last in [false, false, true] {
-            if let Some(seen) = self.look_once(last).await? {
-                return Ok(seen);
+            match self.look_once(last).await {
+                Ok(Some(seen)) => return Ok(seen),
+                Err(e) if last || !e.starts_with(UNREAD) => return Err(e),
+                _ => {}
             }
         }
         Err("the page could not be read".into())
@@ -373,6 +378,9 @@ impl Drive<'_> {
         }
         if body.get("pending_dialog").is_some_and(truthy) {
             return Err(body.get("note").and_then(Value::as_str).unwrap_or("the page could not be read").to_string());
+        }
+        if let Some(why) = body.get("unread").and_then(Value::as_str) {
+            return Err(format!("{UNREAD} just now ({why}). `state` reads it again, shot shows it"));
         }
         let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let mut v = match self.dom().selector_map() {
@@ -491,7 +499,8 @@ impl Drive<'_> {
     }
 
     /// `state`: the page, whole.
-    async fn state_reply(&self) -> Reply {
+    async fn state_reply(&self, call: &Call) -> Reply {
+        let line = call.params.get("from").and_then(aim::as_index).unwrap_or(1) as usize;
         if let Some(why) = crate::browser::input::dialogs::blocked_by(self.state, &self.inst) {
             return self.reply(Outcome::failed(why), String::new());
         }
@@ -532,14 +541,13 @@ impl Drive<'_> {
         if !frames.is_empty() {
             head.insert("frames".into(), json!(frames));
         }
-        let mut told = watch::answered_dialogs(self.state, &self.inst);
-        told.push(format!("--- page ---\n{}", v.show(STATE_BUDGET)));
-        let mut below = told.join("\n");
+        let mut below = format!("--- page ---\n{}", v.show_from(line, STATE_BUDGET));
         if v.lines.is_empty() {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
             below.push_str("\n(there is a canvas or video: shot shows it)");
         }
+        below.push_str(&aim::unseen(&v.unread, false));
         if let Some(goes) = self.goes(&v, restless).await {
             below.push_str(&format!("\n{goes}"));
         }
@@ -647,7 +655,7 @@ impl Drive<'_> {
             }
         }
         match call.action.as_str() {
-            "wait" => self.wait(&call).await,
+            "wait" => self.wait_or_held(&call).await,
             "find_text" => self.find_text(&call).await,
             "scroll" => self.scroll(&call).await,
             "select_dropdown" => self.select(&call, notes).await,
@@ -776,6 +784,18 @@ impl Drive<'_> {
         self.send(&Call { action: "switch".into(), params: json!({"tab_id": tab}).as_object().cloned().unwrap_or_default(), timeout: None }).await.ok.then_some(tab)
     }
 
+    /// [`Self::wait`], which ends when the person writes, and when an agent
+    /// this one works with does or is done: only time passes here.
+    async fn wait_or_held(&self, call: &Call) -> Outcome {
+        let (hands, from) = (self.state.ext::<Hands>(), Instant::now());
+        tokio::select! {
+            biased;
+            o = self.wait(call) => o,
+            () = hands.until_held() => Outcome::done(format!("{HELD} The wait ended after {:.1} s.", from.elapsed().as_secs_f64())),
+            () = hands.until_called() => Outcome::done(format!("The wait ended after {:.1} s: an agent you work with wrote to you or is done, and that follows. Call wait again if it still matters.", from.elapsed().as_secs_f64())),
+        }
+    }
+
     /// `wait`: for something to appear or go, for the page or a part of it to
     /// be at rest, or just for a while.
     async fn wait(&self, call: &Call) -> Outcome {
@@ -800,13 +820,14 @@ impl Drive<'_> {
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
         let t0 = std::time::Instant::now();
         loop {
-            let there = self.on_page(&want).await;
+            let (there, unseen) = self.on_page(&want).await;
             let s = t0.elapsed().as_secs_f64();
-            if there != gone {
-                return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
+            // Not where nobody could look: that is no sign of its going.
+            if there == Some(!gone) {
+                return Outcome::done(format!("\"{want}\" {} after {s:.1} s{}", if gone { "went" } else { "appeared" }, if gone { unseen.as_str() } else { "" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}{unseen}", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");
@@ -919,8 +940,8 @@ fn near(v: &View, text: &str) -> Option<String> {
     let low = |s: &str| page::squash(s).to_lowercase();
     let want: String = low(text).chars().take(80).collect();
     let at = v.lines.iter().position(|l| low(&l.text).contains(&want))?;
-    let part = View { lines: v.lines[at.saturating_sub(4)..(at + 9).min(v.lines.len())].to_vec(), covered: Vec::new(), ..v.clone() };
-    Some(format!("--- around it ---\n{}", part.show(CHANGE_BUDGET)))
+    let part = View { lines: v.lines[..(at + 9).min(v.lines.len())].to_vec(), covered: Vec::new(), ..v.clone() };
+    Some(format!("--- around it ---\n{}", part.show_from(at.saturating_sub(4) + 1, CHANGE_BUDGET)))
 }
 
 /// What the agent is told about the page after an action.
@@ -967,7 +988,11 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
 #[cfg(test)]
 mod hard;
 #[cfg(test)]
+mod held;
+#[cfg(test)]
 mod moving;
+#[cfg(test)]
+mod sight;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -7,6 +7,7 @@ use super::page::{cap, Change, Line};
 use super::watch::{change_within, Watch};
 use super::{on, Drive, Outcome};
 use crate::browser::actions::builtin::input::something_has_the_focus;
+use crate::browser::input::hands::{list_told, part_of, Hands, HELD};
 use crate::browser::input::WINDMOUSE_ACTIONS;
 use crate::browser::traits::IndexSource;
 use crate::tools::browser::{parse_call, Call};
@@ -324,7 +325,8 @@ impl Drive<'_> {
         let time = c.timeout.as_ref().and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(LOOK_FOR);
         let (t0, mut steps, mut end, mut quiet) = (Instant::now(), 0, None, false);
         loop {
-            if self.on_page(text).await {
+            let (there, unseen) = self.on_page(text).await;
+            if there == Some(true) {
                 let to = call("find_text", json!({"text": text}));
                 let mut o = self.find_text(&to).await;
                 if !o.ok {
@@ -338,8 +340,11 @@ impl Drive<'_> {
             if watch.blocked(self.state) || watch.went {
                 return Outcome::failed(format!("stopped after scrolling {way} {steps} times: {}", if watch.went { "the page changed to another" } else { "a dialog opened" }));
             }
+            if self.state.ext::<Hands>().held() {
+                return Outcome::done(format!("{HELD} \"{text}\" had not come up after scrolling {way} {steps} times; the same call goes on from here."));
+            }
             if t0.elapsed().as_secs_f64() > time {
-                return Outcome::failed(format!("\"{text}\" did not come up in {steps} steps {way} ({time} s), and there is more: the same call goes on from here"));
+                return Outcome::failed(format!("\"{text}\" did not come up in {steps} steps {way} ({time} s), and there is more: the same call goes on from here{unseen}"));
             }
             let o = self.scroll_once(&c).await;
             if !o.ok {
@@ -349,7 +354,7 @@ impl Drive<'_> {
             watch.settle(self.state).await;
             if o.text().starts_with(NOTHING_SCROLLED) {
                 if quiet {
-                    return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times"));
+                    return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times{unseen}"));
                 }
                 let since: Instant = *end.get_or_insert_with(Instant::now);
                 let left = MORE_COMES.saturating_sub(since.elapsed());
@@ -431,6 +436,28 @@ impl Drive<'_> {
                 let done = if set.is_empty() { "nothing set".to_string() } else { format!("set: {}", set.join(", ")) };
                 return Outcome::failed(format!("{}: {}\n{done}{left}", name(target), o.text()));
             }
+            let part = part_of(o.text().trim()).map(|p| p.trim_end_matches('.').to_string());
+            let left: Vec<String> = fields[i + 1..].iter().map(|(t, _)| name(t)).collect();
+            let submits = c.params.get("submit").is_some_and(on);
+            if part.is_some() || self.state.ext::<Hands>().held() && (submits || !left.is_empty()) {
+                let mut said = Vec::new();
+                if part.is_none() {
+                    set.push(name(target));
+                }
+                if !set.is_empty() {
+                    said.push(format!("set: {}", set.join(", ")));
+                }
+                if let Some(part) = part {
+                    said.push(format!("{}: {part}", name(target)));
+                }
+                if !left.is_empty() {
+                    said.push(format!("not reached: {}", left.join(", ")));
+                }
+                if submits {
+                    said.push("not submitted".into());
+                }
+                return Outcome::done(format!("{HELD} {}.", said.join("; ")));
+            }
             if o.text().contains("differs from typed text") {
                 notes.push(format!("{}: {}", name(target), o.text().lines().find(|l| l.contains("differs from typed text")).unwrap_or("")));
             }
@@ -501,12 +528,19 @@ impl Drive<'_> {
             }
             return o;
         }
+        let hands = self.state.ext::<Hands>();
+        let mut held = None;
         let mut done: Vec<Value> = Vec::new();
         let mut ok = true;
         for s in parsed.iter_mut().filter(|s| fast && WINDMOUSE_ACTIONS.contains(&s.action.as_str())) {
             s.params.insert("straight".into(), json!(true));
         }
         for (i, s) in parsed.iter().enumerate() {
+            // A key is let go all the same.
+            if hands.held() && s.action != "key_up" {
+                held = Some(list_told(i, None, parsed.len()));
+                break;
+            }
             let name = s.action.clone();
             let surprise = watch.ground.unforeseen(self.state, &name, &s.params);
             let (o, extra) = match name.as_str() {
@@ -514,7 +548,7 @@ impl Drive<'_> {
                 "batch" => (Outcome::failed("a batch inside a batch: put its steps in this one"), None),
                 "state" | "find" | "read" => {
                     let r = match name.as_str() {
-                        "state" => self.state_reply().await,
+                        "state" => self.state_reply(s).await,
                         "find" => self.find_reply(s).await,
                         _ => self.read_reply(s).await,
                     };
@@ -535,6 +569,10 @@ impl Drive<'_> {
                 break;
             }
             watch.ground.after(&name);
+            if let Some(part) = part_of(o.text().trim()) {
+                held = Some(list_told(i, Some(part), parsed.len()));
+                break;
+            }
             if PAGE_STEPS.contains(&name.as_str()) && i + 1 < parsed.len() {
                 watch.settle(self.state).await;
                 if let Ok(now) = self.focused().await {
@@ -551,6 +589,9 @@ impl Drive<'_> {
         }
         if let Some(Value::Object(l)) = done.last().filter(|_| !ok) {
             body.insert("error".into(), json!(format!("step {}: {}", done.len(), l.get("error").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(super::NO_REASON))));
+        }
+        if let Some(held) = held {
+            body.insert("held".into(), json!(held));
         }
         body.insert("steps".into(), json!(done));
         Outcome { ok, status: 200, body }

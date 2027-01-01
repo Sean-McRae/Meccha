@@ -17,6 +17,8 @@ pub const JS_CLICK_LISTENER_OVERFLOW: &str = "__browser_use_too_many_click_liste
 /// The parallel CDP calls' first window, then the retry window.
 pub const CDP_PARALLEL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CDP_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+/// A frame that has not said by then what it is does not answer.
+pub const FRAME_ANSWERS: Duration = Duration::from_millis(1_500);
 
 /// browser-use's JS click-listener probe (`%d` -> 100, `%r` -> the sentinel
 /// as a single-quoted JS string).
@@ -67,6 +69,8 @@ pub struct TargetAllTrees {
     pub ax_tree: Value,
     pub device_pixel_ratio: f64,
     pub js_click_listener_backend_ids: HashSet<i64>,
+    /// Frames of the page's own site that were more than are read.
+    pub left_out: usize,
 }
 
 /// A failed collection (browser-use raises; the watchdog turns any DOM build
@@ -315,10 +319,10 @@ pub async fn get_all_trees(cdp: &CdpClient, sid: &str, max_iframes: usize) -> Re
     }
     let mut snapshot = snapshot.unwrap_or(Value::Null);
     // 5. Cap the snapshot documents.
+    let mut left_out = 0;
     if let Some(docs) = snapshot.get_mut("documents").and_then(Value::as_array_mut) {
-        if docs.len() > max_iframes {
-            docs.truncate(max_iframes);
-        }
+        left_out = docs.len().saturating_sub(max_iframes);
+        docs.truncate(max_iframes);
     }
     Ok(TargetAllTrees {
         snapshot,
@@ -326,6 +330,7 @@ pub async fn get_all_trees(cdp: &CdpClient, sid: &str, max_iframes: usize) -> Re
         ax_tree: ax_tree.unwrap_or_else(|| json!({"nodes": []})),
         device_pixel_ratio: dpr.and_then(|v| v.as_f64()).unwrap_or(1.0),
         js_click_listener_backend_ids: js_ids,
+        left_out,
     })
 }
 
@@ -448,6 +453,8 @@ pub async fn get_all_frames(
         .into_iter()
         .filter(|t| is_valid_target(t, include_cross_origin, include_cross_origin))
         .collect();
+    // All at once, and one that hangs does not hold up the others.
+    let mut asked = Vec::new();
     for target in &targets {
         if !include_cross_origin && target.kind == "iframe" {
             continue;
@@ -463,10 +470,11 @@ pub async fn get_all_frames(
         let Some(sid) = sid else {
             continue;
         };
-        if let Ok(tree) = inst.cdp().send("Page.getFrameTree", Value::Null, Some(&sid)).await {
-            if let Some(ft) = tree.get("frameTree") {
-                process_frame_tree(ft, None, target, include_cross_origin, &mut all);
-            }
+        asked.push(async move { (target, inst.cdp().send_timeout("Page.getFrameTree", Value::Null, Some(&sid), FRAME_ANSWERS).await) });
+    }
+    for (target, tree) in futures_util::future::join_all(asked).await {
+        if let Some(ft) = tree.as_ref().ok().and_then(|t| t.get("frameTree")) {
+            process_frame_tree(ft, None, target, include_cross_origin, &mut all);
         }
     }
     all

@@ -76,9 +76,43 @@ pub fn parse_clip(raw: &str) -> Option<Clip> {
     Some(out)
 }
 
+/// The longest side of a picture of a whole page.
+const WHOLE: f64 = 2_000.0;
+
+/// `full`: the page beyond what is in view, all of it or the part `clip`
+/// names in places on the page. Its size, and the part to take.
+async fn whole(page: &Page, req: &Request) -> Result<Option<([f64; 2], Clip)>, ActionError> {
+    if !super::shot::query_flag(req, "full") {
+        return Ok(None);
+    }
+    let m = page.send("Page.getLayoutMetrics", json!({})).await.map_err(browser_exc)?;
+    let side = |k: &str| m.pointer(&format!("/cssContentSize/{k}")).and_then(Value::as_f64).unwrap_or(1.0).max(1.0);
+    let (w, h) = (side("width"), side("height"));
+    let part = req.query_get("clip").and_then(parse_clip).map_or([0.0, 0.0, w, h], |[x, y, pw, ph]| {
+        let (x, y) = (x.clamp(0.0, w - 1.0), y.clamp(0.0, h - 1.0));
+        [x, y, pw.clamp(1.0, w - x), ph.clamp(1.0, h - y)]
+    });
+    Ok(Some(([w, h], part)))
+}
+
+/// What to say of a picture of the page beyond the view, `scale` of its size.
+fn whole_told([w, h]: [f64; 2], part: Clip, scale: f64) -> String {
+    let all = part == [0.0, 0.0, w, h];
+    let what = if all { format!("the whole page, {w:.0}x{h:.0}") } else { format!("a part of the whole page, which is {w:.0}x{h:.0}") };
+    if scale >= 0.995 {
+        return what;
+    }
+    let example = json!({"full": true, "clip": format!("{:.0},{:.0},{:.0},{:.0}", part[0], part[1], part[2].min(WHOLE), part[3].min(WHOLE))});
+    format!("{what}, at {scale:.2} of its size. In full size part by part: shot{example} (clip counts from the top left of the page)")
+}
+
 pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) -> Result<Region, ActionError> {
     let mut clip_desc = None;
-    let clip: Option<Clip> = if let Some(raw) = req.query_get("clip_index") {
+    let full = whole(page, req).await?;
+    let clip: Option<Clip> = if let Some((_, [x, y, w, h])) = full {
+        let (sx, sy) = scroll_offset(page).await?;
+        Some([x - sx, y - sy, w, h])
+    } else if let Some(raw) = req.query_get("clip_index") {
         let index = py_int_parse(raw).ok_or_else(|| {
             ActionError::value(format!(
                 "invalid literal for int() with base 10: {}",
@@ -109,7 +143,10 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
     } else {
         None
     };
-    let zoom = super::shot::parse_scale(req.query_get("scale"));
+    let mut zoom = super::shot::parse_scale(req.query_get("scale"));
+    if let Some((_, [_, _, w, h])) = full {
+        zoom = zoom.min(WHOLE / w.max(h));
+    }
     let mut quality = None;
     if let Some(q) = req.query_get("quality").filter(|q| !q.is_empty()) {
         match py_int_parse(q) {
@@ -140,6 +177,10 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
             // enlarging the finished picture only makes bigger pixels.
             "scale": zoom,
         });
+        if let Some((size, part)) = full {
+            fmt["captureBeyondViewport"] = json!(true);
+            clip_desc = Some(whole_told(size, part, zoom));
+        }
         capture(page, fmt).await?
     } else if quality.is_some() {
         capture(page, fmt).await?
@@ -171,6 +212,14 @@ fn py_max1(v: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_of_the_whole_page_says_how_to_see_it_in_full() {
+        assert_eq!(whole_told([1280.0, 900.0], [0.0, 0.0, 1280.0, 900.0], 1.0), "the whole page, 1280x900");
+        let said = whole_told([1280.0, 9000.0], [0.0, 0.0, 1280.0, 9000.0], 2.0 / 9.0);
+        assert!(said.starts_with("the whole page, 1280x9000, at 0.22 of its size.") && said.contains(r#"shot{"full":true,"clip":"0,0,1280,2000"}"#), "{said}");
+        assert!(whole_told([1280.0, 9000.0], [0.0, 2000.0, 1280.0, 2000.0], 1.0).starts_with("a part of the whole page"));
+    }
 
     #[test]
     fn clip_parsing_matches_python_float_unpacking() {

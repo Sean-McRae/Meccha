@@ -4,6 +4,7 @@
 
 use super::super::cdp::CdpClient;
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::hands::{typed_told, Hands, HELD};
 use super::focus::{key_landing_report, key_session, KeySession};
 use super::mouse::{combined_mods, mod_bit, mod_names, modifiers_sum};
 use super::num::PyNum;
@@ -465,7 +466,11 @@ pub async fn type_paced(
     let start = Instant::now();
     let mut typed = 0i64;
     let mut requested = 0i64;
+    let hands = ctx.state.ext::<Hands>();
     for ch in text.chars() {
+        if hands.held() {
+            return Ok(ActionResult::content(typed_told(requested as usize, text.chars().count())));
+        }
         requested += 1;
         // A new line is made with Enter, as by hand; of "\r\n" once.
         let key = match ch {
@@ -489,7 +494,7 @@ pub async fn type_paced(
         }
         let delay = base_delay * (1.0 + super::windmouse::with_rng(|r| super::windmouse::uniform(r, -jitter, jitter)));
         if delay > 0.0 && delay.is_finite() {
-            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            hands.nap(Duration::from_secs_f64(delay)).await;
         }
     }
     let elapsed_ms = super::super::pyfmt::py_round_int(start.elapsed().as_secs_f64() * 1000.0);
@@ -523,14 +528,17 @@ pub async fn key_hold(
     let report = key_landing_report(&ks.cdp, &ks.session_id, &ks.where_).await;
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     let h = hold.f();
-    if h > 0.0 && h.is_finite() {
-        tokio::join!(tokio::time::sleep(Duration::from_secs_f64(h)), ks.drawn());
-    }
-    report_stealth_delay(h);
+    let (hands, start) = (ctx.state.ext::<Hands>(), Instant::now());
+    let early = h > 0.0 && h.is_finite() && tokio::join!(hands.nap(Duration::from_secs_f64(h)), ks.drawn()).0;
+    let took = start.elapsed().as_secs_f64();
+    report_stealth_delay(if early { took } else { h });
     ks.refocus().await?;
     params.insert("type".into(), json!("keyUp"));
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     mark_released(&spec.code);
+    if early {
+        return Ok(ActionResult::content(format!("{HELD} The key {key} was let go after {took:.1} of {hold} s.")));
+    }
     Ok(ActionResult::content(format!("held {key} for {hold}s | {report}")))
 }
 
@@ -566,6 +574,8 @@ pub async fn key_down(
     }
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     KEY_DOWN_AT.lock().unwrap().insert(spec.code.clone(), Instant::now());
+    let up = [("key", Some(key)), ("frame_id", frame_id), ("selector", selector)].into_iter().filter_map(|(k, v)| Some((k.to_string(), json!(v?)))).collect();
+    ctx.state.ext::<Hands>().key_down(&key.to_lowercase(), up);
     Ok(held_report(key, new_held))
 }
 
@@ -588,6 +598,7 @@ pub async fn key_up(
     }
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     mark_released(&spec.code);
+    ctx.state.ext::<Hands>().key_up(&key.to_lowercase());
     let new_held = held & !own_bit;
     set_held_mods(ctx, new_held);
     Ok(held_report(key, new_held))

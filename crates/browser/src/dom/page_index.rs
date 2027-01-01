@@ -674,7 +674,6 @@ pub const POINTER_PASS_JS: &str = r##"((skipKeys) => {
   const markup = 'a,button,input,select,textarea,summary,label,option,[role],[onclick],[tabindex]';
   const cands = [];
   for (const el of document.body ? document.body.getElementsByTagName('*') : []) {
-    if (cands.length >= 160) break;
     if (el.matches(markup)) continue;
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height || r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
@@ -684,19 +683,22 @@ pub const POINTER_PASS_JS: &str = r##"((skipKeys) => {
     cands.push([el, r, own]);
   }
   const out = [];
-  for (const [el, r, own] of cands) {
-    if (cands.some(([o]) => o !== el && el.contains(o))) continue;
+  let more = 0;
+  for (const [i, [el, r, own]] of cands.entries()) {
+    // In the order of the document, the next one is inside if any is.
+    if (cands[i + 1] && el.contains(cands[i + 1][0])) continue;
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     const key = Math.round(cx) + ',' + Math.round(cy);
     if (skip.has(key)) continue;
     const top = document.elementFromPoint(cx, cy);
     if (!top || !(el === top || el.contains(top) || top.contains(el))) continue;
     skip.add(key);
+    if (out.length >= 1000) { more++; continue; }
     out.push({tag: el.tagName.toLowerCase(), id: el.id || null,
               text: (el.innerText || el.getAttribute('aria-label') || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80),
               selector: path(el), x: cx, y: cy, w: r.width, h: r.height, via: own ? 'onclick' : 'pointer'});
-    if (out.length >= 80) break;
   }
+  if (more) out.push({more});
   return out;
 })"##;
 
@@ -770,7 +772,11 @@ pub async fn index_pointer_elements(
         "[clickable by cursor/handler, missing from the index above — synthetic indices, refreshed each /state]"
             .to_string(),
     ];
-    for it in extra.iter().take(80) {
+    for it in &extra {
+        if let Some(more) = it.get("more") {
+            lines.push(format!("… {more} more places take a click (shot shows them, mouse_click {{x, y}} presses them)"));
+            continue;
+        }
         let num = |k: &str| it.get(k).and_then(pyfmt::py_float).unwrap_or(0.0);
         let entry = SyntheticEntry {
             frame_id: main_id.clone(),
@@ -976,7 +982,7 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
             })));
         }
     };
-    let StateSummary { url, title, mut text } = summary;
+    let StateSummary { url, title, mut text, unread } = summary;
     let url = Some(url).filter(|u| !u.is_empty());
     let mut title = Some(title);
     if let Some(u) = url.as_ref().filter(|u| u.starts_with("http")) {
@@ -1041,6 +1047,9 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
         "cross_origin_frames".into(),
         Value::Array(xorigin.into_iter().map(Value::Object).collect()),
     );
+    if let Some(why) = unread {
+        out.insert("unread".into(), json!(why));
+    }
     out.insert("synthetic_index_base".into(), json!(SYNTHETIC_BASE));
     out.insert(
         "tab_lost".into(),

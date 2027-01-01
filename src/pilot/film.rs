@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::browser::capture::drive::{self, Own, See};
+use crate::browser::input::hands::{list_told, part_of};
 use crate::browser::input::secret;
 use crate::tools::so_far;
 use crate::browser::stream::{screencast::ConsumerGuard, stream_state};
@@ -188,6 +189,35 @@ fn lacks(p: &drive::Played) -> String {
 #[derive(Default)]
 struct Down(Mutex<HashSet<String>>);
 
+/// A key was let go without the agent having said so.
+pub(crate) fn let_go(state: &DaemonState, key: &str) {
+    state.ext::<Down>().0.lock().unwrap().retain(|k| !k.eq_ignore_ascii_case(key));
+}
+
+/// Whether this one step was ended on its way because the person wrote, or
+/// not even begun, and how far it came.
+fn ended(o: &Outcome) -> Option<Option<String>> {
+    let own = |said: &str| part_of(said.trim()).map(str::to_string);
+    if !o.body.contains_key("held") {
+        return own(&o.text()).map(Some);
+    }
+    let step = o.body.get("steps").and_then(|s| s.get(0));
+    Some(step.map(|s| s.get("extracted_content").and_then(Value::as_str).and_then(own).unwrap_or_default()))
+}
+
+/// The same of all of them: `done` steps, and what the next one said.
+fn held_told(call: &Call, done: usize, part: Option<String>, all: usize) -> String {
+    match part {
+        Some(part) if call.action != "batch" => format!("{HELD} {part}"),
+        part => list_told(done, part.as_deref(), all),
+    }
+}
+
+/// `seconds` were to be played, and only `played` were.
+fn played_told(played: f64, seconds: f64) -> Option<Outcome> {
+    (played + 1.5 * drive::STEP < seconds).then(|| Outcome::done(format!("{HELD} {played:.1} of {seconds:.1} s were played.")))
+}
+
 /// Whether time passes in this call while something is held down, by it or
 /// since before: then it is played, whatever it is called.
 pub(super) fn plays(state: &DaemonState, call: &Call) -> bool {
@@ -322,13 +352,13 @@ const LET_GO: &str = ". What the steps before it held down was let go";
 
 /// What these steps hold down is let go if they are stopped on the way, or
 /// one of them fails: the one that lets go may never come.
-struct Hands<'a> {
+struct LetGo<'a> {
     daemon: &'a Daemon,
     who: &'a str,
     down: Mutex<Vec<(String, Call)>>,
 }
 
-impl Hands<'_> {
+impl LetGo<'_> {
     fn before(&self, s: &Call) {
         let (up, what) = match s.action.as_str() {
             "key_down" | "key_hold" | "key_press" => ("key_up", s.params.get("key").and_then(Value::as_str).unwrap_or("").to_string()),
@@ -366,7 +396,7 @@ impl Hands<'_> {
     }
 }
 
-impl Drop for Hands<'_> {
+impl Drop for LetGo<'_> {
     fn drop(&mut self) {
         let down = std::mem::take(&mut *self.down.lock().unwrap());
         let (Ok(rt), false) = (tokio::runtime::Handle::try_current(), down.is_empty()) else { return };
@@ -382,6 +412,7 @@ impl Drop for Hands<'_> {
 
 /// The pictures of a page on its own clock.
 struct Reel<'a> {
+    state: &'a DaemonState,
     own: &'a Own,
     story: Arc<Story>,
     /// Nobody asked for any.
@@ -393,9 +424,9 @@ struct Reel<'a> {
 }
 
 impl Reel<'_> {
-    fn new(own: &Own, story: Arc<Story>) -> Reel<'_> {
+    fn new<'a>(state: &'a DaemonState, own: &'a Own, story: Arc<Story>) -> Reel<'a> {
         let gap = (story.all / (SHOWN - 1) as f64).max(0.2);
-        Reel { own, story, blind: false, gap, pressed: Mutex::new(-1.0) }
+        Reel { state, own, story, blind: false, gap, pressed: Mutex::new(-1.0) }
     }
 
     /// One of now, unless the last is less than `apart` seconds old.
@@ -415,6 +446,7 @@ impl Reel<'_> {
         if self.blind {
             return self.own.go(seconds, See::Nothing).await;
         }
+        let hands = self.state.ext::<Hands>();
         loop {
             let at = self.own.played().at;
             let next = self.story.kept.lock().unwrap().last().map_or(at, |(t, _)| t + self.gap);
@@ -424,6 +456,9 @@ impl Reel<'_> {
             }
             self.own.go((next - at).max(drive::STEP), See::Last).await;
             self.picture(0.0).await;
+            if hands.held() {
+                return;
+            }
         }
     }
 }
@@ -465,12 +500,12 @@ impl Drive<'_> {
         };
         let from = Instant::now();
         let mut done: Vec<Value> = Vec::new();
-        let mut error = None;
+        let (mut error, mut held) = (None, None);
         let story = Story::new(&steps, 0.0);
         story.told_by(&mut own);
-        let hands = Hands { daemon: self.daemon, who: self.who, down: Mutex::default() };
+        let hands = LetGo { daemon: self.daemon, who: self.who, down: Mutex::default() };
         {
-            let reel = Reel { blind: true, ..Reel::new(&own, story.clone()) };
+            let reel = Reel { blind: true, ..Reel::new(self.state, &own, story.clone()) };
             for (i, step) in steps.iter().enumerate() {
                 let started = own.played().at;
                 *story.now.lock().unwrap() = step.action.clone();
@@ -479,6 +514,14 @@ impl Drive<'_> {
                 one.action = "batch".into();
                 one.params = [("steps".to_string(), json!([{"action": step.action, "params": step.params}]))].into_iter().collect();
                 let o = self.on_own_clock(&reel, step, &one, watch, notes).await;
+                if let Some(part) = ended(&o) {
+                    let begun = part.is_some();
+                    held = Some(held_told(call, i, part, steps.len()));
+                    if begun {
+                        story.done.lock().unwrap().push((started, own.played().at, step.action.clone()));
+                    }
+                    break;
+                }
                 let entry = o.body.get("steps").and_then(|s| s.get(0)).cloned().unwrap_or_else(|| json!({"action": step.action, "ok": o.ok}));
                 if !o.ok {
                     let why = o.text();
@@ -497,10 +540,14 @@ impl Drive<'_> {
             }
         }
         let p = own.end().await;
+        // Held, what is down is seen to for every kind of call alike.
         let let_go = if error.is_some() { hands.up().await } else { hands.done(); false };
         let mut body = Map::new();
         body.insert("ok".into(), json!(error.is_none()));
-        if done.len() < steps.len() {
+        if let Some(held) = &held {
+            body.insert("held".into(), json!(held));
+        }
+        if held.is_none() && done.len() < steps.len() {
             body.insert("not_run".into(), json!(steps.len() - done.len()));
         }
         let ok = error.is_none();
@@ -527,8 +574,9 @@ impl Drive<'_> {
         };
         match (step.action.as_str(), seconds) {
             ("wait", Some(s)) if only(&["seconds"]) => {
-                reel.go(s.clamp(0.0, LONGEST)).await;
-                Outcome::done("")
+                let (from, s) = (reel.own.played().at, s.clamp(0.0, LONGEST));
+                reel.go(s).await;
+                played_told(reel.own.played().at - from, s).unwrap_or_else(|| Outcome::done(""))
             }
             ("key_hold", Some(_)) | ("key_press", _) if only(&["key", "seconds", "hold_ms"]) => {
                 let held = step.params.get("hold_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0);
@@ -536,10 +584,12 @@ impl Drive<'_> {
                 if !o.ok {
                     return o;
                 }
-                reel.go(seconds.or(held).unwrap_or(2.0 * drive::STEP).clamp(drive::STEP, 30.0)).await;
+                let (from, long) = (reel.own.played().at, seconds.or(held).unwrap_or(2.0 * drive::STEP).clamp(drive::STEP, 30.0));
+                reel.go(long).await;
+                let early = played_told(reel.own.played().at - from, long);
                 let o = Box::pin(self.batch(&key("key_up"), watch, notes)).await;
                 reel.own.go(drive::STEP, See::Last).await;
-                o
+                early.filter(|_| o.ok).unwrap_or(o)
             }
             // A key goes down and up between two steps, however long that
             // takes here; no game sees one that does both in the same.
@@ -608,7 +658,7 @@ impl Drive<'_> {
         if let Some(own) = &mut own {
             story.told_by(own);
         }
-        let hands = Hands { daemon: self.daemon, who: self.who, down: Mutex::default() };
+        let hands = LetGo { daemon: self.daemon, who: self.who, down: Mutex::default() };
         let before = stream_state(self.state).frames.frame().map_or(0, |f| f.id);
         let guard = ConsumerGuard::new(self.state).await;
         if own.is_none() && guard.acquire().await.is_err() {
@@ -633,7 +683,7 @@ impl Drive<'_> {
         let over = AtomicBool::new(false);
         let from = clock();
         let now = || own.as_ref().map_or_else(|| clock() - from, |o| o.played().at);
-        let reel = own.as_ref().map(|own| Reel::new(own, story.clone()));
+        let reel = own.as_ref().map(|own| Reel::new(self.state, own, story.clone()));
         if own.is_none() {
             story.told_live(from);
         }
@@ -656,6 +706,7 @@ impl Drive<'_> {
             // Which of them press or drag something.
             let mut acts: Vec<(f64, f64, String)> = Vec::new();
             let mut outcome = Outcome::done("");
+            let common = self.state.ext::<Hands>();
             for (i, step) in steps.iter().enumerate() {
                 // One step at a time, so that each has its time.
                 let mut one = plain.clone();
@@ -681,6 +732,13 @@ impl Drive<'_> {
                 };
                 if let Some(reel) = reel.as_ref().filter(|_| presses) {
                     reel.picture(0.0).await;
+                }
+                let part = ended(&o);
+                if let Some(part) = &part {
+                    outcome.body.insert("held".into(), json!(held_told(&plain, i, part.clone(), steps.len())));
+                }
+                if part == Some(None) {
+                    break;
                 }
                 let ended = now();
                 hands.after(step);
@@ -708,6 +766,9 @@ impl Drive<'_> {
                     }
                     break;
                 }
+                if part.is_some() {
+                    break;
+                }
             }
             story.now.lock().unwrap().clear();
             match &reel {
@@ -715,7 +776,7 @@ impl Drive<'_> {
                     reel.go(after).await;
                     reel.picture(0.0).await;
                 }
-                None => tokio::time::sleep(Duration::from_secs_f64(after)).await,
+                None => drop(common.nap(Duration::from_secs_f64(after)).await),
             }
             over.store(true, Ordering::Relaxed);
             (outcome, done, acts)

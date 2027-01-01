@@ -88,7 +88,7 @@ pub(super) async fn lay(state: &Arc<DaemonState>, page: &Page) -> Result<(), Str
 }
 
 /// The end of it.
-pub(super) async fn raise(state: &Arc<DaemonState>, page: &Page) {
+pub(crate) async fn raise(state: &Arc<DaemonState>, page: &Page) {
     state.ext::<Rests>().asked.lock().await.retain(|(p, _)| p.target_id() != page.target_id());
     let _ = say(page, 0).await;
 }

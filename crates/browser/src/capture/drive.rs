@@ -10,6 +10,7 @@
 //! timers set before go by real time.
 
 use super::super::daemon_state::DaemonState;
+use super::super::input::hands::Hands;
 use super::super::session::Page;
 use super::{hold, rest, still};
 use serde_json::{json, Value};
@@ -24,7 +25,7 @@ pub const STEP: f64 = 1.0 / 30.0;
 pub const SLOW: f64 = 12.0;
 /// How long one question to the page may keep it busy, in ms: so soon it
 /// stops, too, when nobody waits any more.
-const TURN: u32 = 1000;
+const TURN: u32 = 200;
 /// How often a page draws, in pictures a second.
 const PACE_JS: &str = "new Promise((r) => { if (document.hidden) return r(60); const now = () => performance.now(); let a = 0, n = 0; \
     const say = () => r(n > 1 ? (n - 1) * 1000 / Math.max(1, now() - a) : 0.3), f = () => { if (!n++) a = now(); if (n > 4 || (n > 1 && now() - a > (n > 2 ? 300 : 700))) say(); else requestAnimationFrame(f); }; \
@@ -140,7 +141,13 @@ impl Own {
     /// On by `seconds` of its own time.
     pub async fn go(&self, seconds: f64, see: See) {
         let mut left = seconds;
+        let hands = self.state.ext::<Hands>();
         while left > STEP / 2.0 {
+            // The person wrote: it stands here, but a step that was begun with
+            // a key in it is played.
+            if left > 1.5 * STEP && hands.held() {
+                return;
+            }
             if self.past.lock().unwrap().lost.is_some() {
                 tokio::time::sleep(Duration::from_secs_f64(left)).await;
                 self.past.lock().unwrap().at += left;

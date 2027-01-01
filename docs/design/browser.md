@@ -125,6 +125,58 @@ page stays open, they are asked, and the work goes on from there. A robot
 check or a site that turns programs away is never got round; the guide and
 the contract say so and name the other ways.
 
+**The hands hold when the person writes** (`crates/browser/src/input/hands.rs`,
+`drag.rs`). What goes on in the browser ends where it is, and the agent, who
+reads the new words next, decides how it goes on. A list of steps ends between
+two of them ("Held: the person wrote. Steps 1 to 3 done, 4 to 9 not begun."), a
+text between two characters, a form between two fields and unsent, a wait and
+what is played at once. Keys held down are let go. A drag stands still with the
+button down; the answer says what is held and where, and the agent says
+`{"action": "drag", "do": "go on"}`, `"put back"` or `"drop"`; until then no
+other act of this agent is done. None of it is an error. With less than 150 ms
+to go a drag runs to its end, and the answer says so. A drag nobody decides on
+is put back after 30 s, and at once when the person stops the agent or the
+session ends. Putting back breaks off a drag of the browser's own (the page
+hears `dragend` with no effect), or carries the thing back to where it was
+taken and lets go there, with the click that this would be kept from the page;
+the answer says whether the page looks as it did before. A tap, a swipe and a
+script of the agent's that already runs are not cut short.
+A `wait` by itself also ends when an agent this one works with has written or
+is done; in a list, and for all else, only the person's words count. A drag
+that stands stays its agent's: the end of the call does not let go of it, no
+other agent gets the mouse of that page, and each may have one standing, in a
+page of its own. Whoever is stopped or leaves lets go of the keys at once, and
+its drag is put back, not dropped where it is.
+
+**What happened meanwhile** (`crates/browser/src/sight`). An answer says how
+the page is; what happened in all tabs since the last one stands before it:
+"Since the last answer:", then one line per thing, `- this tab: …` or `- tab
+3F2A "Inbox": …`. Tabs that open, close, crash, go elsewhere or change their
+title, dialogs and what was answered, downloads, sound, texts that came and went
+before anybody looked, notifications and what they say, and what a page asks
+for (camera, microphone, place, clipboard, notifications), which stays refused
+until the person says yes. What only goes on is told once and again when it
+ends, the same several times as one with its number, and when nothing happened
+nothing is said. It is one record per browser; each agent has its own place in
+it, `events` lists all of it, and it stands in memory alone. Chrome tells of
+tabs, dialogs, downloads and sound; the rest is heard by a script in a world the
+page cannot see (`sees.js`) and by one in the page's own (`asks.js`), which wraps
+what a page asks for and which a page can find by looking at those functions.
+The record never acts and asks no page anything when an answer is due. What
+stands in quotes are a page's words, marked as such like its text. Not heard:
+script errors of other tabs until their console was asked for, and
+notifications of service workers. A player a script has silenced may count as
+sound. There is no way yet to pass the person's yes on to what a page asked.
+
+**Nothing is left out in silence** (`src/pilot/page.rs`, `aim.rs`). A list that
+is shortened says how many are missing and the call that gives them: `… 212
+more lines (state{from:188} shows them)`. What could not be looked into, a frame
+that does not answer say, is named with the reason, also where something was not
+found. `shot {full}` takes the whole page, smaller where it is long, and a part
+of it in full size with `clip`; a picture too large to show is shown smaller,
+with the way to its parts. Whatever only looks takes `tab_id` and shows another
+tab, judged by the site that is open there; the agent stays in its own.
+
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What
 is typed into one is dots of a fixed length in the reply, the history and

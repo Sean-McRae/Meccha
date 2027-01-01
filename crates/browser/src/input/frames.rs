@@ -541,13 +541,22 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
         }
         let text = super::secret::text_param(params);
         let secret = super::secret::selected(&ctx.page, frame_id, selector).await;
-        for ch in text.chars() {
+        let hands = ctx.state.ext::<super::hands::Hands>();
+        let mut typed = text.chars().count();
+        for (i, ch) in text.chars().enumerate() {
+            if hands.held() {
+                typed = i;
+                break;
+            }
             hold().await;
             // One unmappable character must not abort the rest.
             let _ = raw_key(&cdp, &sid, &ch.to_string(), 0, None).await;
         }
         if secret {
             super::secret::typed(&ctx.state, &text);
+        }
+        if typed < text.chars().count() {
+            return Ok(ActionResult::content(super::hands::typed_told(typed, text.chars().count())));
         }
         report["typed"] = Value::String(if secret { super::secret::DOTS.into() } else { text });
     }

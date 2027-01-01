@@ -616,6 +616,7 @@ mod tests {
         fn render(self) -> String {
             let tree = DomTree {
                 list_disabled: false,
+                unread: Vec::new(),
                 nodes: self.nodes,
                 root: Some(0),
             };

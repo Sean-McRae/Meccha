@@ -229,6 +229,7 @@ pub fn routes() -> Vec<(&'static str, &'static str, ReadHandler)> {
         ("GET", "/apis", read_handler(apis::apis)),
         ("GET", "/downloads", read_handler(downloads::downloads)),
         ("GET", "/console", read_handler(console::console_log)),
+        ("GET", "/events", read_handler(crate::sight::events)),
         ("POST", "/js", read_handler(pages::js::js)),
         ("GET", "/tabs", read_handler(pages::tabs::tabs)),
         ("GET", "/frames", read_handler(pages::frames::frames)),
@@ -480,6 +481,7 @@ pub async fn on_session_start(
         Arc::downgrade(&net),
         instance.events(),
     )));
+    net.add_task(crate::sight::follow(state, instance, downloads.subscribe()));
     *state.ext::<NetState>().session.lock().unwrap() = Some(net.clone());
 
     // connect(): one TabCreatedEvent per initial tab, handled (bubus FIFO)

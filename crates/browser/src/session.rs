@@ -78,7 +78,7 @@ impl TargetInfo {
         self.kind == "page"
     }
 
-    fn from_cdp(info: &Value) -> Option<TargetInfo> {
+    pub(crate) fn from_cdp(info: &Value) -> Option<TargetInfo> {
         let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_string);
         // What the start screen puts in the window's title bar is no page's title.
         let title = s("title").filter(|t| !super::pages::start::is_title(&s("url").unwrap_or_default(), t));
@@ -431,6 +431,9 @@ async fn prepare_target(
         steps.push(("Page.enable", Value::Null));
         steps.push(("Page.setLifecycleEventsEnabled", json!({"enabled": true})));
         steps.push(("Page.addScriptToEvaluateOnNewDocument", super::input::heard::at_start()));
+        steps.extend(super::sight::at_start().map(|script| ("Page.addScriptToEvaluateOnNewDocument", script)));
+        steps.push(("Media.enable", Value::Null));
+        steps.push(("WebAudio.enable", Value::Null));
     }
     if target.kind == "page" {
         steps.push(("Network.enable", Value::Null));

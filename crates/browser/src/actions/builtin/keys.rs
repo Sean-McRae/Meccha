@@ -5,6 +5,7 @@
 use super::{bu_action, spec};
 use crate::actions::common::{error_result, focused_session, memory_result, with_event_timeout, BuResult, CdpSession};
 use crate::actions::model::{Field, ParamModel, Ty};
+use crate::input::hands::{typed_told, Hands, HELD};
 use crate::traits::{ActionCtx, ActionResult, ParamKind, ParamSpec};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -394,18 +395,20 @@ pub fn is_named(keys: &str) -> bool {
 }
 
 /// browser-use: DefaultActionWatchdog.on_SendKeysEvent, and sequences.
-pub async fn on_send_keys(s: &CdpSession, keys: &str) -> BuResult<()> {
-    let Some(all) = sequence(keys) else { return send_one(s, keys).await };
+/// `Some`: the hands were held on the way, and how far it had come.
+pub async fn on_send_keys(s: &CdpSession, hands: &Hands, keys: &str) -> BuResult<Option<String>> {
+    let Some(all) = sequence(keys) else { return send_one(s, hands, keys).await };
+    let of = all.len();
     for (i, k) in all.into_iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(BETWEEN_KEYS).await;
+        if i > 0 && hands.nap(BETWEEN_KEYS).await {
+            return Ok(Some(format!("{HELD} {i} of {of} keys pressed.")));
         }
-        send_one(s, k).await?;
+        send_one(s, hands, k).await?;
     }
-    Ok(())
+    Ok(None)
 }
 
-async fn send_one(s: &CdpSession, keys: &str) -> BuResult<()> {
+async fn send_one(s: &CdpSession, hands: &Hands, keys: &str) -> BuResult<Option<String>> {
     if let Some((mods, main)) = parse_combination(keys) {
         let bits = mods.iter().filter_map(|m| modifier_bit(m)).fold(0, |a, b| a | b);
         for m in &mods {
@@ -426,7 +429,10 @@ async fn send_one(s: &CdpSession, keys: &str) -> BuResult<()> {
             }
             dispatch_key_event(s, "keyUp", &normalized, 0).await?;
         } else {
-            for c in normalized.chars() {
+            for (i, c) in normalized.chars().enumerate() {
+                if hands.held() {
+                    return Ok(Some(typed_told(i, normalized.chars().count())));
+                }
                 if c == '\n' || c == '\r' {
                     for kind in ["rawKeyDown", "char", "keyUp"] {
                         s.send(
@@ -446,7 +452,7 @@ async fn send_one(s: &CdpSession, keys: &str) -> BuResult<()> {
     if lower.contains("enter") || lower.contains("return") {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// browser-use: Tools.send_keys
@@ -454,11 +460,12 @@ async fn send_keys(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionRes
     let keys = p["keys"].as_str().unwrap_or_default().to_string();
     let r = with_event_timeout("SendKeysEvent", "DefaultActionWatchdog.on_SendKeysEvent", 60.0, async {
         let (_, s) = focused_session(ctx).await?;
-        on_send_keys(&s, &keys).await
+        on_send_keys(&s, &ctx.state.ext::<Hands>(), &keys).await
     })
     .await;
     Ok(match r {
-        Ok(()) => {
+        Ok(Some(held)) => ActionResult::content(held),
+        Ok(None) => {
             let memory = format!("Sent keys: {keys}");
             memory_result(memory.clone(), memory)
         }

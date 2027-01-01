@@ -6,6 +6,8 @@
 //! | [`keys`] | `KEY_MAP`, `_PUNCT_CODE`, `_vk_for`, `_dom_key`, `_raw_key`, `valid_keys`, `_space_from_last_release`, `key_press`, `type_paced`, `key_hold`, `key_down`, `key_up` |
 //! | [`windmouse`] | `_wind_mouse_path` and its constants (seedable generator) |
 //! | [`mouse`] | `MOD_BITS`, `BUTTON_BITS`, `_combined_mods`, `_move_to`, `mouse_move/click/down/up/drag`, `drag_native`, `mouse_hold`, `mouse_wheel` |
+//! | [`drag`] | A thing taken along, which can stand still on its way |
+//! | [`hands`] | What goes on ends where it is when the person writes |
 //! | [`touch`] | `touch_tap`, `touch_swipe` |
 //! | [`targeting`] | `Target`, `_resolve_target`, `_node_for_index`, `_node_connected`, `_main_viewport`, `scroll_offset`, `ensure_foreground`, `_cdp`, browser-use `cdp_client_for_node` |
 //! | [`frames`] | `_OOPIF_PROBE`, `_OOPIF_SESSIONS`, `_frame_world`, `frame_interactive`, `_synthetic_entry`, `_frame_target`, `_descendant_frame_ids`, `_frame_box`, `_deepest_frame_at`, `frame_act` |
@@ -23,6 +25,8 @@
 pub mod keys;
 pub mod windmouse;
 pub mod mouse;
+pub mod drag;
+pub mod hands;
 pub mod reach;
 pub mod touch;
 pub mod together;

@@ -6,6 +6,7 @@
 
 use super::super::cdp::CdpClient;
 use super::super::session::BrowserInstance;
+use super::drag::Grip;
 use super::reach::on_top;
 use super::targeting::send;
 use serde::Deserialize;
@@ -106,14 +107,26 @@ pub trait Gate: Send + Sync {
     fn press(&self, press: &Press) -> Result<(), String>;
 }
 
+/// Where the button went down, and what the place was called.
+#[derive(Clone, Debug)]
+pub(crate) struct Lies {
+    x: f64,
+    y: f64,
+    names: Vec<String>,
+}
+
+impl Lies {
+    pub fn name(&self) -> Option<&str> {
+        self.names.iter().map(|n| n.trim()).find(|n| !n.is_empty())
+    }
+}
+
 /// The gate of one browser, and what is held down.
 #[derive(Default)]
 pub struct Gates {
     inst: Mutex<Weak<BrowserInstance>>,
     gate: Mutex<Option<Arc<dyn Gate>>>,
-    /// Where the button went down, what the place was called, and whether
-    /// that was a press (or only taking something along).
-    down: Mutex<Option<(f64, f64, Vec<String>, bool)>>,
+    down: Mutex<Option<Lies>>,
     /// When a field was seen to have the keyboard, while nothing has moved
     /// it since: spaces in a text need no look each.
     writing: Mutex<Option<std::time::Instant>>,
@@ -163,6 +176,15 @@ impl Gates {
         Along(self.clone())
     }
 
+    /// What is held down is out of the hands for now, and where it was taken.
+    pub(crate) fn lay_down(&self) -> Option<Lies> {
+        self.down.lock().unwrap().take()
+    }
+
+    pub(crate) fn take_up(&self, lies: Option<Lies>) {
+        *self.down.lock().unwrap() = lies;
+    }
+
     async fn look(&self, cdp: &CdpClient, method: &str, params: &Value, sid: Option<&str>) -> Result<(), String> {
         let Some(sid) = sid.filter(|_| method.starts_with("Input.dispatch")) else { return Ok(()) };
         let kind = params["type"].as_str().unwrap_or("");
@@ -173,7 +195,7 @@ impl Gates {
                 "mousePressed" if params["button"] != "right" => (How::Point, at(params)),
                 "mouseReleased" => {
                     let down = self.down.lock().unwrap().clone();
-                    let far = |(x, y): (f64, f64)| down.as_ref().is_some_and(|(dx, dy, ..)| (dx - x).hypot(dy - y) > 4.0);
+                    let far = |(x, y): (f64, f64)| down.as_ref().is_some_and(|d| (d.x - x).hypot(d.y - y) > 4.0);
                     match at(params).filter(|p| far(*p)) {
                         Some(p) => (How::Drop, Some(p)),
                         None => {
@@ -220,7 +242,7 @@ impl Gates {
         }
         if how == How::Drop {
             // What is dragged lies under the pointer too.
-            let held = self.down.lock().unwrap().clone().map(|d| d.2).unwrap_or_default();
+            let held = self.down.lock().unwrap().clone().map(|d| d.names).unwrap_or_default();
             if let Some(u) = &mut under {
                 u.zones.retain(|z| !held.contains(z));
                 u.names.retain(|(_, n)| !held.contains(n));
@@ -232,9 +254,9 @@ impl Gates {
         match (&said, how, place) {
             (Ok(()), How::Point, Some((x, y))) if method == "Input.dispatchMouseEvent" => {
                 let names = press.under.map(|u| u.names.into_iter().map(|(_, n)| n).chain(u.field).collect()).unwrap_or_default();
-                *self.down.lock().unwrap() = Some((x, y, names, !along));
+                *self.down.lock().unwrap() = Some(Lies { x, y, names });
             }
-            (Err(_), How::Drop, _) => self.put_back(cdp, method, params, sid).await,
+            (Err(_), How::Drop, _) => self.put_back(cdp, method, params, sid, &inst).await,
             _ => {}
         }
         gone();
@@ -242,18 +264,22 @@ impl Gates {
     }
 
     /// What was held goes back to where it was taken: no button stays down.
-    /// Where it was only taken along it is let go outside the page, which
-    /// clicks on nothing.
-    async fn put_back(&self, cdp: &CdpClient, method: &str, params: &Value, sid: &str) {
-        let Some((x, y, _, pressed)) = self.down.lock().unwrap().take() else { return };
-        if method == "Input.dispatchDragEvent" {
-            let _ = cdp.send("Input.dispatchDragEvent", json!({"type": "dragCancel", "x": params["x"], "y": params["y"], "data": params["data"]}), Some(sid)).await;
-        }
-        let (ux, uy) = if pressed { (x, y) } else { (-1.0, -1.0) };
-        for (kind, x, y, buttons) in [("mouseMoved", x, y, 1), ("mouseReleased", ux, uy, 0)] {
-            let event = json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1});
-            let _ = cdp.send_timeout("Input.dispatchMouseEvent", event, Some(sid), ASK).await;
-        }
+    async fn put_back(&self, cdp: &CdpClient, method: &str, params: &Value, sid: &str, inst: &BrowserInstance) {
+        let Some(down) = self.lay_down() else { return };
+        let n = |k: &str| params[k].as_f64().unwrap_or(0.0);
+        let button = ["right", "middle"].into_iter().find(|b| params["button"] == **b).unwrap_or("left");
+        let grip = Grip {
+            hand: super::together::Hand { who: cdp.together().whose_turn(), order: false },
+            cdp: cdp.clone(),
+            sid: sid.to_string(),
+            frame: inst.registry().by_session(sid).map(|t| t.target_id).unwrap_or_default(),
+            button,
+            mods: params["modifiers"].as_i64().unwrap_or(0),
+            from: (down.x, down.y),
+            at: (n("x"), n("y")),
+            data: (method == "Input.dispatchDragEvent").then(|| params["data"].clone()),
+        };
+        grip.back().await;
     }
 }
 

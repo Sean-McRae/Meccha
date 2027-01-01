@@ -536,6 +536,7 @@ mod tests {
         nodes.push(text("MX"));
         let t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes,
             root: Some(0),
         };
@@ -553,6 +554,7 @@ mod tests {
         }
         let t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes,
             root: Some(0),
         };
@@ -566,6 +568,7 @@ mod tests {
     fn compound_components_follow_types() {
         let mut t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![el("input", &[("type", "range"), ("min", "x")], vec![])],
             root: Some(0),
         };
@@ -576,6 +579,7 @@ mod tests {
         // date types add nothing and set no flag.
         let mut t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![el("input", &[("type", "date")], vec![])],
             root: Some(0),
         };
@@ -585,6 +589,7 @@ mod tests {
         // select needs AX children.
         let mut t = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![el("select", &[], vec![])],
             root: Some(0),
         };

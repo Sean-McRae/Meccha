@@ -38,8 +38,9 @@ Setup (idempotent):
 Eyes:
 - Every action's reply already shows what changed (or the new page), so most tasks need no separate
   look; `look: false` in its params leaves that out.
+- Whatever only looks (`state`, `shot`, `read`, `find`, `frames`, …) takes `tab_id` and shows that tab; you stay in yours.
 - `state` (GET /state) — the page as one line per control (`[12] button "Save" disabled`) and its
-  text; `{"raw": 1}` gives the engine's own reply instead: url/title/indexed DOM and the fields
+  text (`from: N` goes on at its Nth line, where a long one ended); `{"raw": 1}` gives the engine's own reply instead: url/title/indexed DOM and the fields
   described below. Act on elements by [index], or by `target`: a description (`Save`,
   `Delete Invoice 47`, `#id`). Cross-origin iframe
   contents are indexed too: interactive elements appear as synthetic indices (>= 100000) under
@@ -75,6 +76,8 @@ Eyes:
   `unchanged_shots` (consecutive near-identical shots) and `actions_since_visual_change` (actions
   run since the viewport last looked different); `state` carries the last two as `visual`. Data,
   not a verdict — a game screen that has not changed across many actions is for you to interpret.
+  `full: 1` takes the whole page instead of what is in view, smaller where it is long; with `clip`,
+  counted from the top left of the page, a part of it in full size.
   `marks: 1` draws every indexed element's `[index]` label and box onto the image (Set-of-Mark):
   what you see maps straight onto click{index}/input{index}, and the JSON's `marks` lists each
   drawn index with its viewport box. Combine with clip/clip_index/scale.
@@ -130,6 +133,8 @@ Eyes:
   captured passively the whole session (not an on-demand query) — `js` can evaluate anything but
   can't show you what the page itself already logged. A second tab's output starts with the first
   `console` call there (which also returns what it had logged so far).
+- `events` (GET /events) `{n?}` — what happened in all tabs, oldest first. Every answer begins with what is new
+  in it since the last one ("Since the last answer:"); words in quotes there are the page's.
 - `fetch` (GET /fetch) `{url: ...}` — background HTTP GET with the browser's cookie jar
   (httpOnly included), server-side so CORS never applies: returns {status, url (after
   redirects), content_type, body (truncated at 200 KB), truncated}. The tab NEVER moves — poll

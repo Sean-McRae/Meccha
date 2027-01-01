@@ -19,6 +19,7 @@ use crate::browser::control::act::{action_docs, registry};
 use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request, Response, ROUTES};
+use crate::browser::input::hands::{let_go_told, Hands};
 use crate::browser::net::{self, Provenance};
 use crate::pilot::press::Judged;
 use crate::pilot::OWN;
@@ -90,7 +91,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("mouse_down", "x,y,button"),
     ("mouse_up", "x,y,button"),
     ("mouse_hold", "x,y,index,seconds,button"),
-    ("mouse_drag", "x1,y1,x2,y2"),
+    ("mouse_drag", "x1,y1,x2,y2 | do"),
     ("drag_native", "x1,y1,x2,y2"),
     ("mouse_wheel", "x,y,dx,dy"),
     ("touch_swipe", "x1,y1,x2,y2"),
@@ -110,7 +111,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "clip?,clip_index?,scale?,marks?,full?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A"),
@@ -121,6 +122,7 @@ pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("apis", "", "XHR/fetch calls the page made (HAR), plus failed ones"),
     ("downloads", "", "files the browser downloaded, with paths"),
     ("console", "", "console output and uncaught exceptions from the page"),
+    ("events", "n?", "what happened in all tabs, oldest first; each answer begins with what is new in it"),
     ("fetch", "url", "GET a URL with the session cookies; the tab never moves"),
     ("memory", "key?, value|append|delete", "persisted JSON store that survives restarts; reads without value/append/delete"),
     ("history", "n?", "your last actions + the repetition (loop) signal"),
@@ -182,6 +184,8 @@ pub struct Hub {
     told_of_rest: Mutex<std::collections::HashSet<String>>,
     /// Where every client has cookies of its own.
     apart: Option<Mutex<Places>>,
+    /// Who sees to what a client's last call left down ([`Care`]).
+    cares: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 /// A call as it was judged: when it was first looked at, and last.
@@ -296,10 +300,22 @@ pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserIn
 }
 
 /// The agent of this session lets go of the keys and the button it holds
-/// down in any page. What others hold there stays down.
+/// down in any page. What others hold there stays down. What it drags is put
+/// back, not dropped where it is.
 pub(crate) fn let_go(session_id: &str) {
-    if let Some(inst) = open_hub(session_id).and_then(|h| h.state().instance()).filter(|i| i.is_alive()) {
-        inst.cdp().let_go(&client_id_for(session_id));
+    let Some(hub) = open_hub(session_id) else { return };
+    let Some(inst) = hub.state().instance().filter(|i| i.is_alive()) else { return };
+    let client = Client::for_session(session_id);
+    let holds = hub.state().ext::<Hands>().holds(&client.id);
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) if holds => {
+            inst.cdp().let_go_keys(&client.id);
+            rt.spawn(async move {
+                hub.rests(&client, true).await;
+                inst.cdp().let_go(&client.id);
+            });
+        }
+        _ => inst.cdp().let_go(&client.id),
     }
 }
 
@@ -371,6 +387,7 @@ impl Hub {
         Arc::new(Hub {
             daemon,
             tabs: Mutex::new(HashMap::new()),
+            cares: Mutex::default(),
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
@@ -617,6 +634,8 @@ impl Hub {
             }
         }
         let _turn = self.turn.lock().await;
+        let hands = self.state().ext::<Hands>();
+        let _mine = hands.begin(&client.id);
         let may = rights.map(|r| {
             net::files::allow(self.state(), r.files);
             r.acts
@@ -640,6 +659,16 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        let own = match (self.other_tab(&call), self.state().instance()) {
+            (Some(Err(why)), _) => return Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": why}).to_string()) },
+            (Some(Ok(tab)), Some(inst)) => {
+                call.params.shift_remove("tab_id");
+                let own = self.tab_of(&client.id);
+                inst.set_focus(&tab);
+                own
+            }
+            _ => None,
+        };
         if let Some(inst) = self.state().instance() {
             inst.cdp().together().turn(&client.id);
             let asked = inner(&call).filter(|_| call.action == "act");
@@ -665,10 +694,17 @@ impl Hub {
         } else {
             self.answer(client, &call, had_session).await
         };
+        if let (Some(own), Some(inst)) = (own, self.state().instance()) {
+            self.set_tab(&client.id, own.clone());
+            inst.set_focus(&own);
+        }
         // What nobody asked for but everybody has to know, whatever the call.
         let mut told: Vec<String> = reopened.into_iter().collect();
+        if hands.held() {
+            told.extend(self.let_go(client, &hands).await);
+        }
+        told.extend(hands.told(&client.id));
         if let Some(inst) = self.state().instance() {
-            told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
             told.extend(inst.cdp().together().news(&client.id));
         }
         if let Some(site) = guard.as_ref().and_then(|(_, g)| g.unnamed()) {
@@ -684,6 +720,9 @@ impl Hub {
         if call.action != "stop" {
             // Who asked for the console has them.
             told.extend(net::errors::since(self.state()).await.filter(|_| call.action != "console"));
+            let others: std::collections::HashSet<String> = self.tabs.lock().unwrap().iter().filter(|(who, _)| **who != client.id).map(|(_, (_, tab))| tab.clone()).collect();
+            let said = if call.action == "events" { None } else { Some(format!("{}\n{}", reply.output, told.join("\n"))) };
+            told.extend(said.and_then(|said| crate::browser::sight::since(self.state(), &client.id, &others, &said)));
         }
         if !told.is_empty() {
             // After the line that answers, before what the page says.
@@ -695,6 +734,37 @@ impl Hub {
         reply.looked = crate::pilot::looked(self.state());
         meccha_browser::capture::rest::rest(self.state()).await;
         reply
+    }
+
+    /// The person has written, or stopped the agent, between two calls.
+    pub(crate) async fn rests(self: &Arc<Self>, client: &Client, stopped: bool) {
+        let _turn = self.turn.lock().await;
+        let hands = self.state().ext::<Hands>();
+        let _mine = hands.begin(&client.id);
+        let Some(inst) = self.state().instance() else { return };
+        inst.cdp().together().turn(&client.id);
+        if let Some(said) = self.let_go(client, &hands).await {
+            hands.tell(&client.id, format!("({said})"));
+        }
+        if stopped {
+            hands.put_back(self.state(), &client.id, "when the person stopped you").await;
+        }
+    }
+
+    /// The person has written: no key stays down, and a button the agent had
+    /// left down stands as a drag does.
+    async fn let_go(self: &Arc<Self>, client: &Client, hands: &Arc<Hands>) -> Option<String> {
+        let mut names = Vec::new();
+        for (name, params) in hands.take_keys() {
+            self.answer(client, &Call { action: "key_up".into(), params, timeout: None }, true).await;
+            crate::pilot::film::let_go(self.state(), &name);
+            names.push(name);
+        }
+        let mut said: Vec<String> = meccha_browser::input::drag::button_stands(self.state()).await.into_iter().collect();
+        if !names.is_empty() {
+            said.insert(0, let_go_told(&names));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// Run the call in the live session.
@@ -726,11 +796,21 @@ impl Hub {
         Reply::from_response(&resp)
     }
 
-    /// The address this client's tab is on.
-    fn address(&self, client: &str) -> Option<String> {
+    /// The address of the tab this client's call is for.
+    fn address(&self, client: &str, call: &Call) -> Option<String> {
         let inst = self.state().instance().filter(|i| i.is_alive())?;
-        let tab = self.tab_of(client)?;
+        let tab = self.other_tab(call).and_then(Result::ok).or_else(|| self.tab_of(client))?;
         inst.registry().get(&tab).map(|t| t.url.clone())
+    }
+
+    /// The tab a call that only looks names with `tab_id`: it is looked at,
+    /// and the client stays in its own.
+    fn other_tab(&self, call: &Call) -> Option<Result<String, String>> {
+        let id = call.params.get("tab_id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+        let looks = crate::pilot::press::does(&call.action) == Some(crate::pilot::press::Does::Looks) && crate::browser::beside::leaves_alone(&call.action);
+        let inst = self.state().instance().filter(|_| looks)?;
+        let tab = inst.registry().snapshot_in_order().into_iter().find(|t| t.is_page() && !t.crashed && t.target_id.ends_with(id));
+        Some(tab.map(|t| t.target_id).ok_or_else(|| format!("no open tab is {id} (tabs lists them); nothing was looked at")))
     }
 
     /// `placed` with the page's own names for the elements it points at.
@@ -755,6 +835,16 @@ impl Hub {
         if let Some(just) = just {
             return just;
         }
+        // A drag that stands is let go where the word that is said to it leads.
+        let mut led = call.clone();
+        if let Some(to) = call.params.get("do").and_then(Value::as_str).and_then(|word| self.state().ext::<Hands>().stands(client, word)) {
+            // Put back, it presses nothing.
+            if to[..2] == to[2..] {
+                led.action = "mouse_move".into();
+            }
+            led.params.extend(["x1", "y1", "x2", "y2"].into_iter().zip(to).map(|(k, v)| (k.to_string(), json!(v))));
+        }
+        let call = &led;
         let tab = self.tab_of(client);
         let seen = tab.as_deref().map(|t| crate::pilot::press::Known::of(self.state(), t)).unwrap_or_default();
         let asked = tab.as_ref().and_then(|tab| {
@@ -850,11 +940,14 @@ impl Hub {
     /// A subagent finished: close its tab and revoke its co-driver seat.
     pub async fn release(&self, client_id: &str) {
         let _turn = self.turn.lock().await;
+        // Before its hands are emptied: it is not let go where it stands.
+        self.state().ext::<Hands>().put_back(self.state(), client_id, "at the end").await;
         crate::pilot::order::forget(self.state(), client_id).await;
         if let Some(inst) = self.state().instance() {
             inst.cdp().leaves(client_id);
         }
         let mine = self.tabs.lock().unwrap().remove(client_id);
+        self.state().ext::<crate::browser::sight::Record>().forget(client_id);
         let owner = self.state().owner.lock().unwrap().owner.clone();
         if let (Some((pid, target)), Some(inst)) = (mine, self.state().instance()) {
             let shared = self.tabs.lock().unwrap().values().any(|(p, t)| *p == pid && *t == target);
@@ -1007,7 +1100,7 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
 /// presses there.
 fn page_of(hub: Option<&Arc<Hub>>, client: &str, input: &Value) -> Option<Value> {
     let call = parse_call(input).ok()?;
-    let here = hub.and_then(|h| h.address(client)).as_deref().and_then(site_of);
+    let here = hub.and_then(|h| h.address(client, &call)).as_deref().and_then(site_of);
     let sites = sites_of(&call, here.clone());
     if sites.is_empty() {
         return None;
@@ -1119,7 +1212,7 @@ pub fn acts_on(session_id: &str, tool: &str, input: &Value) -> Value {
 /// asked at all.
 fn leaves_asleep(call: &Call) -> bool {
     match call.action.as_str() {
-        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "history" | "memory" | "fetch" | "stop" => true,
+        "shot" | "navigate" | "tabs" | "apis" | "downloads" | "console" | "events" | "history" | "memory" | "fetch" | "stop" => true,
         "batch" => !call.params.get("film").is_some_and(|f| f != false)
             && call.params.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().all(|s| parse_call(s).is_ok_and(|c| c.action != "batch" && leaves_asleep(&c)))),
         _ => false,
@@ -1465,7 +1558,13 @@ impl Reply {
                     out.output.push_str(&note);
                     out.image = Some(block);
                 }
-                Err(why) => out.output.push_str(&format!("\n\n({why})")),
+                Err(why) => match smaller(&p) {
+                    Some((bytes, (w, h), (width, height))) => {
+                        out.output.push_str(&format!("\n\n{IMAGE_ATTACHED} (Shown at {w}x{h}, the file has {width}x{height}: a point seen here times {:.2} is the point there. shot with clip shows a part in full size.)", f64::from(width) / f64::from(w)));
+                        out.image = Some(super::picture::block(&bytes, "image/png", p.display().to_string(), w, h));
+                    }
+                    None => out.output.push_str(&format!("\n\n({why})")),
+                },
             }
         }
         out
@@ -1541,6 +1640,23 @@ pub fn image_block(path: &Path) -> Result<crate::provider::Block, String> {
     read_image(path).map(|(bytes, media_type, width, height)| super::picture::block(&bytes, media_type, path.display().to_string(), width, height))
 }
 
+/// A picture too large to show, as large as it may be: its bytes, its size
+/// now, and that of the file.
+#[allow(clippy::type_complexity)]
+fn smaller(path: &Path) -> Option<(Vec<u8>, (u32, u32), (u32, u32))> {
+    let file = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
+    let mut side = MAX_IMAGE_SIDE.min(file.width().max(file.height()));
+    loop {
+        let shown = file.resize(side, side, image::imageops::FilterType::Triangle);
+        let mut out = std::io::Cursor::new(Vec::new());
+        shown.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        if out.get_ref().len() <= MAX_IMAGE_BYTES {
+            return Some((out.into_inner(), (shown.width(), shown.height()), (file.width(), file.height())));
+        }
+        side = side * 3 / 4;
+    }
+}
+
 fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let (media_type, width, height) = crate::tools::fs_tools::image_info(&bytes)
@@ -1582,7 +1698,27 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !parse_call(input).is_ok_and(|c| looks_only(&c)) {
         super::record::acts(&ctx.session_id);
     }
-    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
+    let care = Care::new(ctx, &hub, &client);
+    let asks = hub.state().ext::<Hands>().asks(&client.id);
+    let waits = parse_call(input).is_ok_and(|c| inner(&c).filter(|_| c.action == "act").unwrap_or(c).action == "wait");
+    let call = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) })));
+    tokio::pin!(call);
+    // What the person writes meanwhile ends what goes on where it is; the
+    // answer says how far it came. A colleague ends only what merely waits.
+    let reply = tokio::select! {
+        biased;
+        () = crate::agent::person_wrote(ctx) => {
+            asks.hold();
+            call.as_mut().await
+        }
+        () = others_wrote(ctx), if waits => {
+            asks.call();
+            call.as_mut().await
+        }
+        reply = &mut call => reply,
+    };
+    drop(asks);
+    care.goes_on();
     note_provenance(ctx, input, &reply);
     note_pages(ctx, &reply);
     let (picture, failed) = (reply.image_path.clone(), reply.is_error);
@@ -1617,6 +1753,78 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.output.push_str(crate::kept::in_a_step(input).unwrap_or_default());
     out
+}
+
+/// Until a colleague has written or is done.
+async fn others_wrote(ctx: &ToolContext) {
+    while !crate::agent::others_wait(ctx) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What a call left down (a key, a button, a drag that stands) is seen to when
+/// the person writes or stops the agent, also while the agent thinks. Dropped
+/// before it is told that the call ended, it takes that for a stop.
+struct Care {
+    ctx: ToolContext,
+    hub: Arc<Hub>,
+    client: Client,
+    ended: bool,
+}
+
+impl Care {
+    fn new(ctx: &ToolContext, hub: &Arc<Hub>, client: &Client) -> Care {
+        // This call sees to it itself.
+        if let Some(watch) = hub.cares.lock().unwrap().remove(&client.id) {
+            watch.abort();
+        }
+        Care { ctx: ctx.clone(), hub: hub.clone(), client: client.clone(), ended: false }
+    }
+
+    fn goes_on(mut self) {
+        self.ended = true;
+        let hands = self.hub.state().ext::<Hands>();
+        if !hands.holds(&self.client.id) {
+            return;
+        }
+        let (ctx, hub, client) = (self.ctx.clone(), self.hub.clone(), self.client.clone());
+        // Only the agent a person talks to can be stopped between two calls.
+        let turn = crate::input::active_session().filter(|_| ctx.depth == 0);
+        let stopped = async move {
+            match turn {
+                Some(turn) => turn.wait_interrupt().await,
+                None => std::future::pending().await,
+            }
+        };
+        let watch = tokio::spawn(async move {
+            tokio::pin!(stopped);
+            let stop = tokio::select! {
+                biased;
+                () = &mut stopped => true,
+                () = crate::agent::person_wrote(&ctx) => false,
+            };
+            // It is done to its end, also when the next call begins.
+            let rests = |stop: bool| {
+                let (hub, client) = (hub.clone(), client.clone());
+                tokio::spawn(async move { hub.rests(&client, stop).await })
+            };
+            let _ = rests(stop).await;
+            // A drag that stands from now on is put back when it is stopped.
+            if !stop && hands.holds(&client.id) {
+                stopped.await;
+                let _ = rests(true).await;
+            }
+        });
+        self.hub.cares.lock().unwrap().insert(self.client.id.clone(), watch.abort_handle());
+    }
+}
+
+impl Drop for Care {
+    fn drop(&mut self) {
+        let (false, Ok(rt)) = (self.ended, tokio::runtime::Handle::try_current()) else { return };
+        let (hub, client) = (self.hub.clone(), self.client.clone());
+        rt.spawn(async move { hub.rests(&client, true).await });
+    }
 }
 
 /// The local files the browser opens for this agent: those in its working
@@ -1918,7 +2126,7 @@ pub fn is_read_only(input: &Value) -> bool {
 pub(crate) fn looks_only(call: &Call) -> bool {
     match call.action.as_str() {
         "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads"
-        | "console" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
+        | "console" | "events" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
         | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read"
         | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
@@ -2070,6 +2278,16 @@ mod tests {
         }
         assert!(help(reg.as_ref(), "frobnicate").contains("no action, endpoint or section"));
         assert!(description(reg.as_ref()).len() < 1500);
+    }
+
+    // A picture is never refused for its size.
+    #[test]
+    fn a_picture_too_large_is_shown_smaller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.png");
+        image::RgbImage::from_fn(300, 6_000, |x, y| image::Rgb([x as u8, (y / 32) as u8, 90])).save(&path).unwrap();
+        let out = Reply { output: "{}".into(), image_path: Some(path), ..Default::default() }.into_outcome();
+        assert!(out.image.is_some() && out.output.contains("Shown at 102x2048, the file has 300x6000"), "{}", out.output);
     }
 
     #[test]

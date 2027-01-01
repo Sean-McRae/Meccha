@@ -621,6 +621,16 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     if let Some(why) = super::super::beside::theirs(&inst, &name, &params).await {
         return (500, json!({"ok": false, "error": why}));
     }
+    // While a drag stands, first the agent says what becomes of it. (The
+    // steps of a batch come here one by one.)
+    let free = |name: &str| super::super::beside::leaves_alone(name) && name != "mouse_up" || PAST_A_DIALOG.contains(&name) || matches!(name, "batch" | "key_up");
+    if !free(&name) && params.get("do").is_none_or(Value::is_null) {
+        let hands = state.ext::<super::super::input::hands::Hands>();
+        if let Some(why) = hands.in_the_way() {
+            return (500, json!({"ok": false, "error": why}));
+        }
+        hands.goes_on_by_hand();
+    }
     let wiring = state.ext::<Wiring>();
     // ensure_foreground: best effort, not time-bounded.
     for h in wiring.before_dispatch() {
