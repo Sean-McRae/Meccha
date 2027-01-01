@@ -982,6 +982,12 @@ impl Hands {
         Ok(())
     }
 
+    /// For how long the person has not touched mouse and keyboard; none where
+    /// the system does not tell.
+    pub(crate) fn untouched(&mut self) -> Option<Duration> {
+        self.person().ok()?.1.map(Duration::from_millis)
+    }
+
     /// What the person does, and for how many milliseconds they have not
     /// touched mouse and keyboard; none where the system does not tell.
     fn person(&mut self) -> Result<(Person, Option<u64>)> {

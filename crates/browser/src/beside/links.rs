@@ -31,7 +31,8 @@ pub(crate) fn follow(inst: &Arc<BrowserInstance>) {
             }
             let asked: Value = ev.params["payload"].as_str().and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
             if let Some(n) = asked["front"].as_u64() {
-                let told = json!({"expression": format!("told({n}, {})", beside.front())});
+                let nobody = super::alone().await;
+                let told = json!({"expression": format!("told({n}, {}, {nobody})", beside.front())});
                 inst.cdp().send_detached("Runtime.evaluate", told, ev.session_id.as_deref());
             } else if asked["opens"].is_string() {
                 let opening = beside.opening.clone().lock_owned().await;

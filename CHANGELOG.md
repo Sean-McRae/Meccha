@@ -9,6 +9,7 @@ All notable changes to Meccha, newest first.
 - **What is held back, it tells you**, with the reason, and goes on with the rest. It is told not to look for a way around.
 
 ### On the web
+- **Meccha no longer mistakes itself for you.** When it pressed a key in another program, it could take that for yours and keep its hands off its own web page ("the person is in this tab now") though nobody was there. In one recording that cost it several detours.
 - **A command does not pose as a browser.** Meccha is told to go by its own name when it fetches something from a site. Where a site keeps programs out, it uses the way the site offers them, another source, or asks you, and it does not note down a way round.
 
 ### Voice mode

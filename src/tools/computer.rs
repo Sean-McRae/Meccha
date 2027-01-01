@@ -836,6 +836,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(e) => return ToolOutcome::err(e),
     };
     let _ = meccha_desk::MARK.set(crate::pace::mark);
+    // The browser would take what these hands do for the person's.
+    meccha_browser::beside::hands_are(Some(worker::untouched));
     let _ = hands::WATCHING.set(|on| {
         WATCHES.store(on, Ordering::Relaxed);
         crate::live::view::watching("computer", on);

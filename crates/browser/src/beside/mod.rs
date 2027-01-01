@@ -295,7 +295,8 @@ impl Beside {
             let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
             name = told.pointer("/targetInfo/title").cloned().unwrap_or_default();
         }
-        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await;
+        let nobody = alone().await;
+        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name}, {nobody})", json!(target))).await;
         match met.filter(Value::is_object) {
             Some(met) => {
                 self.silent.store(0, Ordering::Relaxed);
@@ -311,7 +312,7 @@ impl Beside {
         let here = match front {
             Value::Null => Some(false),
             // A window that was left in front is nobody's, as in worker.js.
-            _ if away() => Some(false),
+            _ if away() || alone().await => Some(false),
             Value::String(window) => {
                 let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
                 let of = |k: &str| told.pointer(&format!("/targetInfo/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -323,6 +324,26 @@ impl Beside {
         };
         Met { here: here.unwrap_or(true), been: false, unsure: here.is_none() }
     }
+}
+
+/// For how long the person has not touched the computer, asked of whoever
+/// uses their mouse and keyboard beside them; none where that is not known.
+type Untouched = fn() -> Option<Duration>;
+
+static HANDS: std::sync::RwLock<Option<Untouched>> = std::sync::RwLock::new(None);
+
+/// Who can tell the person's hands from Meccha's own. `asked` may take a
+/// moment.
+pub fn hands_are(asked: Option<Untouched>) {
+    *HANDS.write().unwrap_or_else(|p| p.into_inner()) = asked;
+}
+
+/// Whether the person is known not to have touched the computer in the last
+/// minute, whatever Meccha itself did with their mouse and keyboard.
+async fn alone() -> bool {
+    let asked = *HANDS.read().unwrap_or_else(|p| p.into_inner());
+    let Some(asked) = asked else { return false };
+    tokio::task::spawn_blocking(asked).await.ok().flatten().is_some_and(|t| t > Duration::from_secs(60))
 }
 
 /// Whether nobody has touched the computer in the last minute. False where

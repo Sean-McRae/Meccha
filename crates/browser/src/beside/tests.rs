@@ -370,6 +370,13 @@ async fn a_tab_the_person_is_in_is_theirs() {
     let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
     assert!(why.contains("the person is in this tab"), "{why}");
     assert_eq!(desk.ask("seen.clicks").await, 0);
+    // Somebody touched the computer, and it was Meccha itself.
+    super::hands_are(Some(|| Some(Duration::from_secs(120))));
+    let met = desk.inst().met(&tab, true).await.unwrap();
+    super::hands_are(Some(|| Some(Duration::from_secs(1))));
+    let again = desk.inst().met(&tab, false).await.unwrap();
+    super::hands_are(None);
+    assert!(!met.here && again.here, "{met:?} {again:?}");
     // The work goes on in another, and theirs stays before them.
     desk.does("navigate", json!({"url": format!("{}/normal.html", desk.base), "new_tab": true})).await;
     let other = desk.page().await;
