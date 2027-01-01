@@ -4,8 +4,10 @@
 // see. It changes nothing, and keeps quiet about what is still there: that is
 // for whoever looks.
 (function sees(w, secret) {
-  if (w.mecchaSees) return;
+  // A tab that a page opens on its own site keeps its window from the empty
+  // document it begins with: what matters is which document is looked at.
   const d = w.document;
+  if (w.mecchaSees && w.mecchaSees.of === d) return;
   const flat = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   // [what, text, how often], until somebody waits for it.
   const notes = [];
@@ -25,7 +27,7 @@
     else more++;
     if (give && !timer) timer = setTimeout(flush, 50);
   };
-  w.mecchaSees = { next: () => new Promise((r) => { if (give) give(''); give = r; flush(); }) };
+  w.mecchaSees = { of: d, next: () => new Promise((r) => { if (give) give(''); give = r; flush(); }) };
 
   // One place that changes all the time is said to do so, once, until it has
   // rested.
@@ -50,7 +52,16 @@
   const looked = new Set(), left = new Map();
   let look = 0;
   const NONE = /^(script|style|noscript|template|link|meta|title|head)$/i;
-  const words = (n) => n.nodeType === 3 ? n.data : n.nodeType !== 1 || NONE.test(n.localName) ? '' : n.textContent + (n.shadowRoot ? ' ' + n.shadowRoot.textContent : '');
+  // Without what its scripts and styles hold: a message that a script has the
+  // words of would seem to stand there for good.
+  const read = (n) => {
+    if (!n.querySelector('script,style,noscript,template')) return n.textContent;
+    const walk = d.createTreeWalker(n, 5, (o) => o.nodeType === 1 && NONE.test(o.localName) ? 2 : 1);
+    let all = '';
+    while (walk.nextNode()) if (walk.currentNode.nodeType === 3) all += walk.currentNode.data;
+    return all;
+  };
+  const words = (n) => n.nodeType === 3 ? n.data : n.nodeType !== 1 || NONE.test(n.localName) ? '' : read(n) + (n.shadowRoot ? ' ' + read(n.shadowRoot) : '');
   const visible = (n) => { const e = n.nodeType === 1 ? n : n.parentElement; return !!e && n.isConnected && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }); };
   const went = (text, where, hidden) => {
     // Drawn anew, it is still there.

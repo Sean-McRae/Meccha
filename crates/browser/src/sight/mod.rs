@@ -51,11 +51,17 @@ fn secret() -> &'static str {
     NAME.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
 }
 
+/// `sees.js` as it is run. Where it looks at the document already, it does
+/// nothing.
+fn sees() -> String {
+    format!("({})(window, {})", SEES_JS.trim_end(), json!(secret()))
+}
+
 /// What a tab is set up with (`Page.addScriptToEvaluateOnNewDocument`).
 pub(crate) fn at_start() -> [Value; 2] {
     let name = json!(secret());
     [
-        json!({"source": format!("({})(window, {name})", SEES_JS.trim_end()), "worldName": WORLD, "runImmediately": true}),
+        json!({"source": sees(), "worldName": WORLD, "runImmediately": true}),
         json!({"source": format!("({})({name})", ASKS_JS.trim_end()), "runImmediately": true}),
     ]
 }
@@ -495,7 +501,11 @@ async fn listen(record: Arc<Record>, players: Arc<Mutex<Players>>, inst: Weak<Br
     let Some(cdp) = inst.upgrade().map(|i| i.cdp().clone()) else { return };
     let world = json!({"frameId": frame, "worldName": WORLD});
     let Ok(world) = cdp.send("Page.createIsolatedWorld", world, Some(&session)).await else { return };
-    let ask = json!({"expression": "globalThis.mecchaSees && mecchaSees.next()", "contextId": world["executionContextId"], "awaitPromise": true, "returnByValue": true});
+    let here = json!({"expression": format!("{};1", sees()), "contextId": world["executionContextId"]});
+    if cdp.send("Runtime.evaluate", here, Some(&session)).await.is_err() {
+        return;
+    }
+    let ask = json!({"expression": "mecchaSees.next()", "contextId": world["executionContextId"], "awaitPromise": true, "returnByValue": true});
     loop {
         let said = cdp.send_timeout("Runtime.evaluate", ask.clone(), Some(&session), FOR_GOOD).await;
         let Some(said) = said.ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_str).map(str::to_string)).filter(|s| !s.is_empty()) else { return };
