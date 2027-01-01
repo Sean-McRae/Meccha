@@ -12,6 +12,7 @@ All notable changes to Meccha, newest first.
 - **What a message of yours cuts short is not done twice.** Meccha is told that a step it had begun may have had its effect already, and looks first.
 - **What you write while a command runs reaches Meccha sooner.** It waits half as long for the command to end by itself.
 - **A click in the search right after it opened counts.** A moment later the saved chats had been read once more, and every row was drawn anew, though nothing in it had changed: a press that had begun on one was lost. Rows that are the same stay now.
+- **A program that was just installed on Windows is found at once.** In rare cases Meccha did not see it for up to 20 seconds.
 
 ### Any model and server
 - **A reply that goes in circles is ended.** Some models fall into saying the same again and again and then write on for minutes, up to the longest answer they may give. Meccha notices it after about 1,200 characters of the same, keeps what was said once, and has the model go on from there. Where you asked for the same many times you get it, and what is written into files is never judged.

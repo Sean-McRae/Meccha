@@ -161,6 +161,9 @@ struct Listing {
     /// When the folder last changed, as it says itself.
     changed: Option<std::time::SystemTime>,
     listed: std::time::Instant,
+    /// That was a while before. The clock of a disk has steps: what comes in
+    /// the same step as the list leaves the folder's time as it was.
+    settled: bool,
     /// `None`: it does not say.
     names: Option<std::collections::HashSet<String>>,
 }
@@ -169,6 +172,8 @@ struct Listing {
 const FRESH: std::time::Duration = std::time::Duration::from_millis(200);
 /// A disk that does not note when a folder changes is read anew after this.
 const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+/// Longer than such a step, also on a memory stick.
+const STEP: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Held {
     pub(super) fn of(dir: &Path) -> Held {
@@ -187,14 +192,16 @@ impl Held {
         }
         // Not under the lock: a folder on a slow drive holds up nobody else.
         let changed = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-        let same = before.map(|(_, listing)| listing).filter(|l| l.changed == changed && l.listed.elapsed() < LISTED_FOR);
+        let same = before.map(|(_, listing)| listing).filter(|l| l.changed == changed && l.settled && l.listed.elapsed() < LISTED_FOR);
         let listing = same.unwrap_or_else(|| {
+            // A folder that is not there has no time at all.
+            let settled = changed.is_none_or(|at| at.elapsed().is_ok_and(|ago| ago > STEP));
             let names = match std::fs::read_dir(dir) {
                 Ok(all) => Some(all.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Default::default()),
                 Err(_) => None,
             };
-            std::sync::Arc::new(Listing { changed, listed: std::time::Instant::now(), names })
+            std::sync::Arc::new(Listing { changed, listed: std::time::Instant::now(), settled, names })
         });
         known().get_or_insert_with(Known::new).insert(dir.to_path_buf(), (std::time::Instant::now(), listing.clone()));
         Held(Some(listing))
