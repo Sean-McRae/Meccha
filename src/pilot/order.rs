@@ -510,7 +510,7 @@ impl Player {
         if let Some(there) = there {
             return Ok(there);
         }
-        let session = inst.attach(&target).await.map_err(|e| e.to_string())?;
+        let session = inst.attach_beside(&target).await.map_err(|e| e.to_string())?;
         let (cdp, live) = (inst.cdp().clone(), Arc::new(Live::default()));
         tokio::spawn(follow(cdp.clone(), session.clone(), page.session_id().to_string(), Arc::downgrade(&live)));
         let cast = Arc::new(Cast { state: Arc::downgrade(state), cdp, session, rt: Handle::current(), live, on: Mutex::default() });

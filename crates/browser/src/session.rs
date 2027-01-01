@@ -1040,6 +1040,19 @@ impl BrowserInstance {
             })
     }
 
+    /// A session beside the one the tab has, for live pictures of one's own. The
+    /// tab keeps its session, also when this one ends, and nothing is set up
+    /// or started in it. Attached with [`Self::attach`] it would take its place.
+    pub async fn attach_beside(&self, target_id: &str) -> Result<SessionId> {
+        self.registry.expect_guest(target_id);
+        let session = self.attach(target_id).await;
+        if session.is_err() {
+            // None will come.
+            self.registry.is_guest(target_id);
+        }
+        session
+    }
+
     /// A place of its own in this browser: its tabs share no cookies, storage
     /// or logins with any other tab. (A browser context.)
     pub async fn new_place(&self) -> Result<String> {

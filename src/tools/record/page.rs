@@ -45,7 +45,7 @@ impl Shown {
         let cdp = self.inst.cdp();
         self.rt.block_on(async {
             let begins = async {
-                let session = self.inst.attach(&tab).await.map_err(|e| e.to_string())?.to_string();
+                let session = self.inst.attach_beside(&tab).await.map_err(|e| e.to_string())?.to_string();
                 let events = cdp.subscribe(EventFilter::method("Page.screencastFrame").session(session.clone()));
                 let how = json!({"format": "jpeg", "quality": 90, "everyNthFrame": 1});
                 let begun = cdp.send("Page.startScreencast", how, Some(&session)).await;

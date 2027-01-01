@@ -494,6 +494,41 @@ addEventListener('mousemove',e=>{if(down.has('mouse'))said.push('drag '+e.client
         does(d, Some("b"), action, params).await;
     }
 
+    // What watches a tab beside its own session neither takes its place nor
+    // ends the pictures of another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_pictures_of_one_tab_go_on_when_those_of_another_end() {
+        let Some((d, page, _data)) = open().await else { return };
+        let inst = d.state.instance().unwrap();
+        let cdp = inst.cdp().clone();
+        let tab = page.target_id().to_string();
+        let own = |inst: &crate::BrowserInstance| inst.registry().get(&tab).and_then(|t| t.session_id);
+        let had = own(&inst);
+        assert!(had.is_some());
+        page.evaluate("setInterval(()=>b.style.left=(400+Date.now()/10%200)+'px',30),1").await.unwrap();
+        let how = json!({"format": "jpeg", "quality": 50, "everyNthFrame": 1});
+        let first = inst.attach_beside(&tab).await.unwrap();
+        let mut frames = cdp.subscribe(crate::EventFilter::method("Page.screencastFrame").session(first.clone()));
+        cdp.send("Page.startScreencast", how.clone(), Some(&first)).await.unwrap();
+        // Again and again: each begins at once, whatever the one before did.
+        for _ in 0..3 {
+            let other = inst.attach_beside(&tab).await.unwrap();
+            cdp.send("Page.startScreencast", how.clone(), Some(&other)).await.unwrap();
+            cdp.send("Target.detachFromTarget", json!({"sessionId": other}), None).await.unwrap();
+        }
+        while frames.try_recv().is_some_and(|e| cdp.hand("Page.screencastFrameAck", json!({"sessionId": e.params["sessionId"]}), Some(&first)).is_ok()) {}
+        for n in 0..5 {
+            let e = tokio::time::timeout(Duration::from_secs(10), frames.recv()).await.unwrap_or_else(|_| panic!("no more pictures after {n}")).unwrap();
+            cdp.hand("Page.screencastFrameAck", json!({"sessionId": e.params["sessionId"]}), Some(&first)).unwrap();
+        }
+        assert_eq!(own(&inst), had);
+        // The tab is worked in as before, and at once.
+        let from = Instant::now();
+        a(&d, "send_keys", json!({"keys": "Tab"})).await;
+        assert!(from.elapsed() < Duration::from_secs(8), "{:?}", from.elapsed());
+        stop::kill_session_bounded(&d.state, 10.0).await;
+    }
+
     async fn says(page: &Page, code: &str) -> String {
         page.evaluate(code).await.unwrap().as_str().unwrap_or("").to_string()
     }
