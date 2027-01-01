@@ -153,6 +153,7 @@ async fn after_fifty_compactions_the_agent_knows_what_matters() {
         if !now.contains("Sheet ") || at > 0 && !now.contains(", then the next") {
             lost.entry("where the work is").or_insert(at);
         }
+        assert!(!now.contains("What it is for: Make the tide"), "the first request is not said again after what changed it: {now}");
         if let (Some(old), Some(new)) = (now.find("with all times in UTC"), now.find("all times are local time")) {
             assert!(old < new, "the later word stands later");
         }

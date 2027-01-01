@@ -362,7 +362,7 @@ mod tests {
         crate::brain::tool::reported(&first, "one-sub-1", &said, &said);
         let brain = first.state.brain.path().unwrap();
         ways.push(("the brain", std::fs::read_to_string(brain).unwrap()));
-        ways.push(("the names of earlier brains", crate::brain::tool::state_lines(&second, &Default::default())));
+        ways.push(("the names of earlier brains", crate::brain::tool::state_lines(&second, &Default::default(), "")));
 
         for (way, text) in &ways {
             for secret in ["4417-9026", "horse", key.as_str()] {

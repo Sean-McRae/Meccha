@@ -247,7 +247,8 @@ is another finding, so a changed value stands beside the older one, later in
 the list. The person's messages go through as they were said; a short answer
 keeps the question it answered, also when the compaction fell between the two,
 and where room is short a message counts for the words that nothing after it
-says again, so a correction outlives what it corrects. What changes by itself
+says again, so a correction outlives what it corrects, and a brain begun for
+the first request does not say that one again after it. What changes by itself
 is read where it lives: after a compaction the live state names the helpers at
 work and the commands still running in the background. The files edited and a
 note written before the first compaction come back after a restart or a kill.

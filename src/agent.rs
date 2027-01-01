@@ -1285,7 +1285,8 @@ impl Agent {
         }
         let state = self.seen_state();
         let aside = self.facts_aside(&state);
-        for block in [state.prompt_block_without(&aside), crate::brain::tool::state_lines(&self.tool_context(), &aside)] {
+        let asked = crate::compaction::user_requests(self.messages.get(..1).unwrap_or_default());
+        for block in [state.prompt_block_without(&aside), crate::brain::tool::state_lines(&self.tool_context(), &aside, asked.first().map_or("", String::as_str))] {
             if !block.trim().is_empty() {
                 body.push_str("\n\n");
                 body.push_str(block.trim());

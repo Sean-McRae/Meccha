@@ -368,6 +368,11 @@ fn attempts(path: &Path, mission: &Mission, trust: Trust) {
     }
 }
 
+/// What a brain is for that is begun for `asked`.
+pub fn goal_of(asked: &str) -> String {
+    crate::memory::entries::short(&crate::memory::codes::for_another_chat(asked), 600)
+}
+
 /// The notes to self and what failed, as a compaction leaves them: entries
 /// too, so that a later chat or a helper has them. Work that is summed up has
 /// grown: it gets its brain here when it has none, for `asked`, what the
@@ -380,9 +385,8 @@ pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept, asked: &str) {
         if kept.notes.len() + kept.failed.len() < WORTH || asked.trim().is_empty() {
             return None;
         }
-        let asked = &*crate::memory::codes::for_another_chat(asked);
-        let name = crate::memory::entries::short(asked, 60);
-        let path = super::begin(&super::root(&ctx.config_dir), &name, &crate::memory::entries::short(asked, 600), "Meccha", &ctx.cwd).ok()?;
+        let name = crate::memory::entries::short(&crate::memory::codes::for_another_chat(asked), 60);
+        let path = super::begin(&super::root(&ctx.config_dir), &name, &goal_of(asked), "Meccha", &ctx.cwd).ok()?;
         ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), "");
         Some(path)
     };
