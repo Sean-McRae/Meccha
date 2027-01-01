@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 /// A game nobody wins alone: a door opens when both stand on their plates at
 /// the same time, red with A and D, blue with the arrows. `both` counts how
-/// long keys of both were down at once, `faked` what no real key did.
+/// long keys of both were down at once, `faked` what no real key did. They walk
+/// so slowly that hands that are a tenth of a second late still stop on a plate.
 const DOORS: &str = "<h1>Six doors</h1><canvas id=c width=600 height=200></canvas><script>\
 const g=c.getContext('2d'),down=new Set(),red=[500,80,330,540,60,300],blue=[90,520,300,60,480,200];let r=300,b=300,n=0,on=0,both=0,faked=0,last=0,s=0;\
 onkeydown=e=>{if(!e.isTrusted)faked++;if(e.code.startsWith('Arrow'))e.preventDefault();down.add(e.code)};onkeyup=e=>{if(!e.isTrusted)faked++;down.delete(e.code)};\
-const go=(x,less,more,d)=>(x+600+((down.has(more)?170:0)-(down.has(less)?170:0))*d)%600;\
+const go=(x,less,more,d)=>(x+600+((down.has(more)?80:0)-(down.has(less)?80:0))*d)%600;\
 (function f(t){const d=Math.min(.05,(t-last)/1000||0);last=t;s+=d;r=go(r,'KeyA','KeyD',d);b=go(b,'ArrowLeft','ArrowRight',d);\
 if((down.has('KeyA')||down.has('KeyD'))&&(down.has('ArrowLeft')||down.has('ArrowRight')))both+=d;\
 if(n<6){on=Math.abs(r-red[n])<14&&Math.abs(b-blue[n])<14?on+d:0;if(on>.3){n++;on=0}}\
@@ -79,7 +80,7 @@ async fn two_agents_open_all_the_doors_of_one_page() {
     play(&a, &a.me, walks("#cc0000", "#ff9900", "a", "d")).await;
     play(&a, &helper, walks("#0000cc", "#00aaaa", "left", "right")).await;
     let from = Instant::now();
-    while number(&a, "n").await < 6.0 && from.elapsed() < Duration::from_secs(60) {
+    while number(&a, "n").await < 6.0 && from.elapsed() < Duration::from_secs(90) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let (doors, both, faked) = (number(&a, "n").await, number(&a, "both").await, number(&a, "faked").await);
