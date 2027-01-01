@@ -31,6 +31,8 @@ All notable changes to Meccha, newest first.
 - **Empty folders and file permissions come back too.**
 
 ### Agents that work together
+- **Others join by themselves.** You no longer have to ask for it: early in a piece of work Meccha looks at it once from outside, and who would bring something the first agent cannot joins. That is nobody for a small task, one where a rule or a place wants a second person or a wrong result would not show, and as many as your model server takes at once where the work has many parts. In long work it looks again, each time after twice as many steps.
+- **A colleague is no longer sent home in the middle of the work.** When an agent said "I wait for what my colleague finds", that was taken for its answer, and the colleague was stopped. Now whoever has been written to is waited for.
 - **Writing to a colleague is always at hand.** With some models the way to do it had to be looked for first, and a second one, meant for long threads, was found in its place. One agent knew what its colleague was waiting for and looked for ten minutes for a way to say it.
 - **Whoever waits for a colleague can call them by name.** Only the long id was known there, so an agent that waited for "h1" was told that nobody of that name was at work.
 

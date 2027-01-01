@@ -1118,6 +1118,17 @@ pub fn room(config: &ProviderConfig, model: &str) -> Option<order::Room> {
     Some(order::Room { streams: streams.max(1), spare: order::is_spare() })
 }
 
+/// The most agents at once that are of use here, where that is known: set, or
+/// measured. A hosted service takes more the more are wanted, and a server
+/// nobody has measured is measured when several are.
+pub fn most() -> Option<usize> {
+    let control = control().lock().unwrap();
+    match control.limit {
+        Limit::Fixed(n) => Some(n),
+        _ => control.measured.as_ref().filter(|_| !control.remote).map(|measured| measured.k),
+    }
+}
+
 /// Whether it was measured that a second answer beside the first hardly
 /// slows it, on this server.
 pub fn free_beside(config: &ProviderConfig, model: &str) -> bool {

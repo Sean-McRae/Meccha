@@ -377,9 +377,9 @@ pub struct Agent {
     pub slot: Option<Arc<swarm::AgentSlot>>,
     /// The next reply answers what the person has just said.
     their_words: bool,
-    /// Who joined this turn by themselves (see [`colleague`]); empty when
-    /// nobody could.
-    colleague: Option<String>,
+    /// Who joined this turn by themselves and has no share of the work of their
+    /// own (see [`colleague`]).
+    colleagues: Vec<String>,
     /// Whether anybody does: not where a test counts the requests.
     takes_colleagues: bool,
     /// The look from outside that says whether somebody should join, and the
@@ -1116,7 +1116,7 @@ impl Agent {
             agent_label: None,
             slot: None,
             their_words: false,
-            colleague: None,
+            colleagues: Vec::new(),
             takes_colleagues: !cfg!(test),
             colleague_look: Default::default(),
             looked_at: 0,
@@ -4070,7 +4070,7 @@ impl Agent {
         if crate::tools::registry::has_notices(&parent) {
             return true;
         }
-        self.colleague_goes();
+        self.colleagues_go();
         // A monitor waiting for its `until` line keeps the turn open too.
         let monitors = crate::tools::registry::blocking(&parent);
         let helpers = background_state.background_agents.running(&parent);
@@ -4966,7 +4966,7 @@ impl Agent {
         let mut review_after = false;
         let mut citations_checked = false;
         let turn_start = self.messages.len();
-        self.colleague = None;
+        self.colleagues.clear();
         self.colleague_look = Default::default();
         self.looked_at = 0;
         // What has to be looked up on the way, and what goes on for it.
@@ -5140,7 +5140,7 @@ impl Agent {
                     self.push_harness_message(tx, told);
                 }
             }
-            self.colleague_joins(tx, prompt, turn_start, turns).await;
+            self.colleagues_join(tx, prompt, turn_start, turns).await;
             // Skills it named after the start.
             if self.depth == 0 && turns > 0 && !self.state.skills_due.lock().unwrap().is_empty() {
                 let window = self.window();

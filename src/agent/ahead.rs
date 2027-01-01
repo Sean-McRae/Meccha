@@ -301,7 +301,7 @@ impl Agent {
             agent_label: self.agent_label.clone(),
             slot: self.slot.clone(),
             their_words: false,
-            colleague: None,
+            colleagues: Vec::new(),
             takes_colleagues: false,
             colleague_look: Default::default(),
             looked_at: 0,
