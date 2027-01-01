@@ -885,7 +885,9 @@ impl Drive<'_> {
         }
         let path = sheet.and_then(|(_, png)| stored(&png));
         if outcome.ok {
+            let early = outcome.body.shift_remove("held");
             outcome = Outcome::done(said);
+            outcome.body.extend(early.map(|e| ("held".to_string(), e)));
         } else {
             outcome.body.insert("film".into(), json!(said));
         }

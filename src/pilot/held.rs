@@ -172,12 +172,12 @@ async fn a_drag_of_the_browsers_is_broken_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_of_steps_ends_between_two_and_says_how_far_it_came() {
-    let page = "<h1>List</h1><button onclick='window.one=1'>One</button><button onclick='window.two=1'>Two</button><script>window.keys=[];addEventListener('keydown',e=>e.repeat||keys.push('+'+e.key));addEventListener('keyup',e=>keys.push('-'+e.key))</script>";
+    let page = "<h1>List</h1><button onclick='window.one=Date.now()'>One</button><button onclick='window.two=1'>Two</button><script>window.keys=[];addEventListener('keydown',e=>e.repeat||keys.push('+'+e.key));addEventListener('keyup',e=>keys.push('-'+e.key))</script>";
     let Some(a) = Agent::on(&[("/", page)]).await else { return };
     a.go("/").await;
     let mut took = Vec::new();
     let steps = json!([{"action": "click", "target": "One"}, {"action": "wait", "seconds": 20}, {"action": "click", "target": "Two"}, {"action": "state"}]);
-    let (out, _, ms) = held(&a, "batch", json!({"steps": steps}), "window.one === 1").await;
+    let (out, _, ms) = held(&a, "batch", json!({"steps": steps}), "Date.now() - window.one > 4000").await;
     assert!(out.contains("Held: the person wrote. Step 1 done, step 2 ended on its way (") && out.contains("3 to 4 not begun."), "{out}");
     assert_eq!(asks(&a, "window.two").await, Value::Null);
     took.push(ms);
