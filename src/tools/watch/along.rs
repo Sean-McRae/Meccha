@@ -1791,9 +1791,10 @@ pub(super) mod tests {
             false => answer(Duration::from_millis(500), "Line 1: The person waves.\nLine 2: Yes."),
         })).await;
         let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": "Hello, only once!"}], "company": "short remarks"})).unwrap();
-        let one = over(&ctx, "camera", "the room for two".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(0.3)))), wish).await.unwrap();
+        let one = over(&ctx, "camera", "the room for two".into(), true, None, drawn(Instant::now(), |t| Some(room(t, (0.3..0.9).contains(&t).then_some(0.3)))), wish).await.unwrap();
         assert!(until(8.0, || said("Hello, only once!") == 1).await, "{:?}", lock(&voice::SAID));
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // The remark waits for every look at what is waited for; then it is decided.
+        assert!(until(8.0, || one.out[Lane::Company as usize].load(Ordering::SeqCst) == 0).await);
         assert_eq!(said("They are waving at us twice."), 0, "{:?}", lock(&voice::SAID));
         assert!(server.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("They are told of these without you, so if it is one of them, write nothing: a person waves.")));
         one.end();

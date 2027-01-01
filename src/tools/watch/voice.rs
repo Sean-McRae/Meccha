@@ -44,11 +44,10 @@ pub(super) fn not_own(line: String) -> Option<String> {
     }
 }
 
+/// Whoever calls this knows that it still fits; where it is spoken, it is
+/// asked again when its turn comes.
 pub(super) fn say(remark: Remark) {
     let Remark { text, about, answers, until, still } = remark;
-    if Instant::now() >= until || !still() {
-        return;
-    }
     chat(text.clone());
     if voice_mode::on() {
         // Whether it was heard changes nothing here: the chat has it.
