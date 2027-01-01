@@ -235,6 +235,29 @@ that rests on each and must hold all their numbers and names. Compared pairs
 are remembered, so nothing new means no model call. `scripts/remember.mjs`
 measures both on the real program.
 
+Through any number of compactions: a summary retold by a model fifty times
+holds only what the last telling repeats. So what matters does not depend on
+the telling. The lines a summary has under "Key findings and evidence" and
+under "Decisions" join the agent's own notes (`compaction::add_learned`), as
+what did not work already did: word for word, numbered, on disk beside the
+session (`in_view::Kept`), settled by their number, and shown by what bears on
+the work at hand; a call that touches a hidden one brings it along and
+`MemorySearch` finds all of them. A line with another number, name or "not"
+is another finding, so a changed value stands beside the older one, later in
+the list. The person's messages go through as they were said; a short answer
+keeps the question it answered, also when the compaction fell between the two,
+and where room is short a message counts for the words that nothing after it
+says again, so a correction outlives what it corrects. What changes by itself
+is read where it lives: after a compaction the live state names the helpers at
+work and the commands still running in the background. The files edited and a
+note written before the first compaction come back after a restart or a kill.
+An answer to the summary request that says next to nothing while there was a
+full summary before is no summary: the next, smaller request is tried, and
+after that the earlier summary stays, with what was said since, within the
+window. `src/agent/long_memory_tests.rs` drives one agent through fifty
+compactions, with such answers and a restart between them, and looks after
+each one at what the next request holds and what one search finds.
+
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
 default on) and `/memory consolidate`, which afterwards has the agent decide
 about the inbox and say what it kept. The step itself asks the model for at most three learnings only when there are unconsolidated

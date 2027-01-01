@@ -2466,7 +2466,10 @@ impl Agent {
         let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);
         let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
         if split <= 1 {
-            split = self.messages.len();
+            // What the person will answer to stays as it was said.
+            let last = self.messages.last().filter(|m| m.role == "assistant" && !m.content.iter().any(|b| matches!(b, Block::ToolUse { .. })));
+            let stays = self.messages.len() > 2 && last.is_some_and(|m| cmp::approx_tokens(m) <= kept_whole);
+            split = self.messages.len() - usize::from(stays);
         }
         let prefix: Vec<Message> = self.messages[..split].to_vec();
         let tail: Vec<Message> = self.messages[split..].to_vec();

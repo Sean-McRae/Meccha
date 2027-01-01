@@ -317,10 +317,10 @@ async fn the_smallest_window_has_room_after_forty_compactions() {
 #[test]
 fn a_later_word_outlives_an_earlier_one_it_changes() {
     let mut said = crate::compaction::Said { requests: vec!["Plan the garden.".into(), "The fence is blue and the door green, as I said".into()], left_out: 0 };
-    said.requests.push("The fence is green, and the door blue".into());
+    said.requests.push("No, the other way round: the fence is green, and the door blue".into());
     let about = ["rose", "pond", "bench", "gate", "lamp", "path", "hedge", "tree"];
     said.requests.extend((0..60).map(|i| format!("The {} by the {} at row{i} is to stand {i} steps from the fence and the door, as I said", about[i % 8], about[(i / 8 + 1) % 8])));
     said.fit(3_000);
-    assert!(said.requests.iter().any(|r| r.starts_with("The fence is green")), "{:#?}", said.requests);
+    assert!(said.requests.iter().any(|r| r.contains("the fence is green")), "{:#?}", said.requests);
     assert!(said.left_out > 0);
 }
