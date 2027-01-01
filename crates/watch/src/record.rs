@@ -402,7 +402,7 @@ impl Recording {
         }
         // Also what is left of one that broke off.
         if let Some(there) = [path.to_path_buf(), part(path, "mkv"), part(path, "mp4")].iter().find(|p| p.exists()) {
-            return Err(format!("There is a {} already, and it is left as it is. Give another name.", there.display()));
+            return Err(format!("There is a {} already, and it is left as it is. Give this one a name of its own, and keep the earlier one until this one is seen to be better.", there.display()));
         }
         if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
             std::fs::create_dir_all(folder).map_err(|e| format!("The folder {} cannot be made: {e}.", folder.display()))?;
@@ -1693,7 +1693,7 @@ pub struct Hidden {
 /// what is said or written there is not covered.
 pub fn cover(film: &Path, to: &Path, hidden: &[Hidden]) -> Result<(), String> {
     if to.exists() {
-        return Err(format!("There is a {} already, and it is left as it is. Give another name.", to.display()));
+        return Err(format!("There is a {} already, and it is left as it is. Give this one a name of its own, and keep the earlier one until this one is seen to be better.", to.display()));
     }
     let source = Source::open(film, &crate::Options::default(), None)?;
     let Some(sight) = &source.sight else { return Err(format!("{} has no pictures.", film.display())) };
@@ -1702,7 +1702,7 @@ pub fn cover(film: &Path, to: &Path, hidden: &[Hidden]) -> Result<(), String> {
     // Under another name until it is whole: half a film is not one.
     let whole = part(to, "mp4");
     if whole.exists() {
-        return Err(format!("There is a {} already, and it is left as it is. Give another name.", whole.display()));
+        return Err(format!("There is a {} already, and it is left as it is. Give this one a name of its own, and keep the earlier one until this one is seen to be better.", whole.display()));
     }
     let out = ffmpeg()
         .args(["-hide_banner", "-v", "error", "-n", "-protocol_whitelist", "file", "-i"])
