@@ -910,6 +910,7 @@ function show(chat) {
   if (!chat.helper) engine.readHelpers(chat);
 
   views = chat.messages.map((msg) => comeBack(msg) || makeView(msg, chat));
+  for (const msg of left.keys()) if (msg.done) left.delete(msg);
   const place = placeOf(chat);
   const at = place && views[place.index] ? place.index : views.length - 1;
   following = !place;

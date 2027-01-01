@@ -42,6 +42,34 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
     const page = app.getAppMetrics().find((p) => p.pid === win.webContents.getOSProcessId());
     return { heap: Math.round(of.JSHeapUsedSize / 1048576), nodes: of.Nodes, listeners: of.JSEventListeners, page: Math.round((page.memory.privateBytes || page.memory.workingSetSize) / 1024) };
   };
+
+  // A chat that is left while it works: its fox rests and holds nothing, and
+  // moves again when one is back. What is over by then is let go.
+  const moves = () => js(`document.getAnimations().filter((a) => a.effect?.target?.closest?.('.fox-busy')).length`);
+  await call('createChat');
+  const works = await get('chat.id');
+  await call('engine.send', 'PLAY: endless');
+  await until(`document.querySelector('.fox-busy') && m.currentChat().messages.at(-1).blocks.some((b) => b.type === 'tool')`, 15000);
+  await wait(500);
+  const fox = { there: await moves() };
+  await js(`window.__left = new WeakRef(document.querySelector('.msg.reply')); 0`);
+  await call('startNewChat');
+  await wait(2500);
+  fox.left = await moves();
+  await js(`window.__meccha.openChat(${JSON.stringify(works)}); 0`);
+  await wait(500);
+  fox.back = await moves();
+  fox.same = await js(`window.__left.deref() === document.querySelector('.msg.reply')`);
+  await call('startNewChat');
+  await call('engine.stop', works);
+  await until('m.idle()', 15000);
+  await call('createChat');
+  await call('startNewChat');
+  await wait(2500);
+  await cdp.sendCommand('HeapProfiler.collectGarbage');
+  fox.held = await js('!!window.__left.deref()');
+  console.log('A chat left at work:', JSON.stringify(fox));
+
   const at = (numbers.long = { empty: await held() });
 
   await call('createChat', { messages: talk(COUNT), title: 'Tides' });
@@ -140,6 +168,8 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   console.log('Jumping through one long reply:', JSON.stringify(at.parts));
   check('a long reply is never empty where a jump ends', at.parts.jumps > 5 && !at.parts.empty, at.parts);
   cdp.detach();
+  check('the fox of a chat that is left rests, and moves again when one is back', fox.there > 2 && fox.left === 0 && fox.back > 2 && fox.same, fox);
+  check('and nothing of the chat is held once its reply is over', !fox.held, fox);
   check('two thousand messages open at once', middle(at.open) < 400, at.open);
   // Jumps count for the wheel only: the other two move by more than a screen, so nothing seen before is still there to compare.
   check('they scroll without a gap or a jump', ['wheel', 'fast', 'back'].every((n) => !at[n].blank) && !at.wheel.jumps, at);

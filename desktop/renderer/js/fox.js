@@ -145,14 +145,24 @@ const sight = typeof IntersectionObserver === 'function'
         fox.seen = isIntersecting;
         fox.rest();
         // Taken from the page: forgotten, until does() is called again.
-        if (!target.isConnected) forget(target);
+        if (!target.isConnected) forget(fox);
       }
     })
   : null;
 
-function forget(el) {
-  foxes.delete(el);
-  sight.unobserve(el);
+function forget(fox) {
+  foxes.delete(fox.el);
+  sight.unobserve(fox.el);
+  fox.ends();
+}
+
+// One that was out of sight already is not told of when it is taken away.
+let looking = 0;
+function lookAround() {
+  looking ||= setTimeout(() => {
+    looking = 0;
+    for (const fox of foxes.values()) if (!fox.el.isConnected) forget(fox);
+  }, 2000);
 }
 
 /** The window is hidden or minimised: no fox moves for nobody. */
@@ -190,6 +200,12 @@ function living(el, moves) {
       });
       if (still) for (const a of running) a.pause();
     },
+    /** A movement without an end, also one that is paused, holds the whole reply it stood in. */
+    ends() {
+      for (const a of running) a.cancel();
+      running = [];
+      doing = '';
+    },
     rest() {
       const next = away || !fox.seen;
       if (next === still) return;
@@ -201,6 +217,7 @@ function living(el, moves) {
         foxes.set(el, fox);
         fox.seen = true;
         sight.observe(el);
+        lookAround();
       }
       if (doing === what) return;
       doing = what;

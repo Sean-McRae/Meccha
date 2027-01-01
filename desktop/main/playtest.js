@@ -251,7 +251,7 @@ async function run(win) {
     if (!image.isEmpty()) fs.writeFileSync(path.join(dir, `${name}.png`), image.toPNG());
   };
   const t = { win, dir, js, call, get, until, shot, check, wait, project, model, numbers: {} };
-  const part = (name) => !playtestPart || playtestPart === name;
+  const part = (name) => !playtestPart || playtestPart.split(',').includes(name);
   try {
     check('the window starts', await until(`document.documentElement.dataset.ready !== undefined`, 30000), problems);
     // From the start of the program, as a click on its icon makes one, without what only a playtest does.

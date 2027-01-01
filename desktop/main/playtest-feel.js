@@ -123,6 +123,7 @@ async function feel({ win, js, call, get, until, check, wait, project, model, nu
   const went = await js(`({ closed: !document.querySelector('.palette'), opened: !!document.querySelector('.shortcuts') })`);
   for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'Escape' });
   await wait(250);
+  await js('delete window.__rows');
   Object.assign(at.search, later, went);
   console.log('The search as it opens, and with a press that is held:', JSON.stringify(at.search));
   check('what the search shows first stays, also under a press', at.search.first.length > 2 && at.search.stayed === at.search.first.length && went.closed && went.opened, at.search);
