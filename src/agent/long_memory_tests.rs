@@ -243,7 +243,7 @@ async fn nothing_is_cleared_that_no_summary_has_read() {
         for n in 0..40 {
             std::fs::write(dir.path().join(format!("page{n}.txt")), format!("{}Crate {n} bears the number {}.\n{}", line.repeat(8 + n % 20), 4_711 + n * 13, line.repeat(70 - n % 20))).unwrap();
             let input = if tool_name == "Bash" { json!({"command": format!("cat page{n}.txt")}) } else { json!({"file_path": dir.path().join(format!("page{n}.txt"))}) };
-            script.lock().unwrap().extend([tool(tool_name, input), Reply::Text("Read.".into())]);
+            *script.lock().unwrap() = [tool(tool_name, input), Reply::Text("Read.".into())].into();
             agent.run_turn("The next page.", &None).await;
             read = n + 1;
             if serde_json::to_string(&agent.messages).unwrap().contains(crate::compaction::MASKED_PREFIX) {
@@ -274,6 +274,8 @@ async fn what_was_found_holds_however_a_model_shapes_its_summaries() {
         let server = MockServer::start_with(script.clone()).await;
         let store = SessionStore::create(dir.path(), "test", None, None, None).unwrap();
         let mut agent = agent_on(dir.path(), &server.url, 32_000, store, Vec::new());
+        *script.lock().unwrap() = [Reply::Text("Begun.".into())].into();
+        agent.run_turn("Make the calendar.", &None).await;
         for n in 1..=12 {
             let summary = if n == 1 { first.clone() } else { later.replace("{n}", &n.to_string()) };
             step(&mut agent, &server, &script, "Go on.", vec![Reply::Text(format!("Sheet {n} is done."))], Reply::Text(summary)).await;
