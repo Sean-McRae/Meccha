@@ -965,7 +965,7 @@ fn clear_brains(config_dir: &Path, brains: Vec<Arc<Brain>>, done: &mut Done) {
         return;
     }
     // What the logs say of them, wherever they were worked on.
-    let stores = dirs(&config_dir.join("projects")).iter().flat_map(|project| dirs(project)).map(|place| place.join("memory"));
+    let stores = dirs(&config_dir.join("projects")).into_iter().flat_map(|project| dirs(&project)).map(|place| place.join("memory"));
     for log in stores.flat_map(|store| files(&store.join("episodes"))).filter(|p| p.extension().is_some_and(|x| x == "jsonl")) {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         if ids.iter().any(|id| text.contains(id.as_str())) {

@@ -107,7 +107,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Watch",
-        summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other; or watch along live: the person's camera, which it finds and opens itself, a window, the screen, a film, a stream, and tell them at once what they wait for",
+        summary: "see a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; hold two against each other; or watch along live (camera, window, screen, film, stream) and tell at once what is waited for",
         def: super::watch::tool_def,
         run: super::watch::run,
         access: super::watch::access,
@@ -143,7 +143,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: super::mark::NAME,
-        summary: "show in a picture for a report or guide where to press or look, wherever a reader would have to search (box, circle, arrow, number, label, inset), cover what others must not read, or save an earlier one",
+        summary: "show in a picture where to press or look, wherever a reader would have to search (box, circle, arrow, number, label, inset), cover what others must not read, or save an earlier one",
         def: super::mark::tool_def,
         run: super::mark::run,
         access: super::mark::access,

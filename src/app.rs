@@ -784,7 +784,7 @@ fn said_yes(question: &str, yes: bool) -> Result<bool> {
 }
 
 /// `meccha memory clear [WHAT …]`.
-fn clear_memory(cwd: &Path, what: &[String], yes: bool, json: bool, color: bool) -> Result<()> {
+fn clear_memory(cwd: &Path, what: &[String], yes: bool, json: bool) -> Result<()> {
     use crate::memory::clear;
     let config = config_dir();
     // What the shell gave as one word is one.
@@ -2532,7 +2532,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Memory { .. }) => {
             quiet_broken_pipes();
             let Some(CliCommand::Memory { action: MemoryAction::Clear { what, yes, json } }) = command else { unreachable!() };
-            clear_memory(&resolve_cwd(&cli)?, &what, yes, json, color)?;
+            clear_memory(&resolve_cwd(&cli)?, &what, yes, json)?;
             return Ok(0);
         }
         Some(CliCommand::Sessions { .. }) | Some(CliCommand::Config { .. }) => {
