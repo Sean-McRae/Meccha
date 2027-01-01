@@ -1413,7 +1413,7 @@ async fn begin(ctx: &ToolContext, input: &Value, source: Source, wish: Wish) -> 
         }
         Source::Screen(_) | Source::Window(_) => {
             let crop: Option<[i32; 4]> = input["crop"].as_array().and_then(|c| c.iter().map(|v| v.as_i64().map(|n| n as i32)).collect::<Option<Vec<i32>>>()?.try_into().ok());
-            let (name, opens, _) = shown::find(&source, crop, Some(shown::WIDE)).await.map_err(|why| if why.ends_with('.') { format!("{why} A film can also be watched by its file or address.") } else { why })?;
+            let shown::Found { name, opens, .. } = shown::find(&source, crop, Some(shown::WIDE)).await.map_err(|why| if why.ends_with('.') { format!("{why} A film can also be watched by its file or address.") } else { why })?;
             (name, None, opens)
         }
     };

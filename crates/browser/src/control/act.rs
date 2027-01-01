@@ -601,6 +601,12 @@ async fn dispatch_inner(
     reg.execute(&name, coerced, &ctx).await
 }
 
+/// Actions after which something is held down on purpose. (The steps of a
+/// batch come here one by one.)
+const STAYS_DOWN: &[&str] = &["key_down", "mouse_down", "batch"];
+/// Actions that write for a while in the field that has the keyboard.
+const WRITES: &[&str] = &["input", "type_paced", "send_keys"];
+
 /// `_dispatch_single(name, params, timeout)` -> `(status, body)`.
 pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
     let Some(inst) = state.instance() else {
@@ -620,6 +626,9 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     for h in wiring.before_dispatch() {
         h(state.clone()).await;
     }
+    let cdp = inst.cdp().clone();
+    let _action = (!STAYS_DOWN.contains(&name.as_str())).then(|| cdp.together().action());
+    let _writing = WRITES.contains(&name.as_str()).then(|| inst.focused_target()).flatten().map(|tab| cdp.together().writing(&tab));
     let keyed = params.as_object().and_then(|p| secret::keyed_text(&name, p)).map(str::to_string);
     let mut hush = keyed.is_some() && secret::focused(&state, &inst).await;
     let fut = dispatch_inner(state.clone(), inst.clone(), name.clone(), params.clone());
@@ -726,8 +735,11 @@ pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
 // ---------------------------------------------------------------------------
 // POST /act
 
-async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
+async fn act_locked(state: Arc<DaemonState>, who: String, name: String, params: Value, timeout: f64) -> (u16, Value) {
     let _act = state.locks.act.lock().await;
+    if let Some(inst) = state.instance() {
+        inst.cdp().together().turn(&who);
+    }
     let (status, out) = dispatch_single(state.clone(), name.clone(), params, timeout).await;
     if status != 200 {
         return (status, out);
@@ -781,7 +793,7 @@ pub async fn act(state: Arc<DaemonState>, req: Request) -> Response {
     let name = action_name(&name_v);
     let wiring = state.ext::<Wiring>();
     let t0 = Instant::now();
-    let fut = act_locked(state.clone(), name, params.clone(), timeout);
+    let fut = act_locked(state.clone(), super::lock::client_id(&req).to_string(), name, params.clone(), timeout);
     let ((status, out), stealth_s) = with_stealth(&wiring, fut).await;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     log_latency(

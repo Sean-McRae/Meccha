@@ -699,6 +699,16 @@ impl BrowserInstance {
         if let Some(stand) = stand.clone() {
             cdp.on_input(move || stand.acts());
         }
+        let tabs = Arc::downgrade(&registry);
+        cdp.tabs_by(move |session| {
+            let tabs = tabs.upgrade()?;
+            let mut target = tabs.by_session(session)?;
+            // A frame of another process hangs on the page it is in.
+            while !target.is_page() {
+                target = tabs.by_session(target.parent_session_id.as_deref()?)?;
+            }
+            Some(target.target_id)
+        });
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
             pid,
@@ -928,10 +938,11 @@ impl BrowserInstance {
         self.headless
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
-    /// The cursor drawn over the window; `None` without one to draw on, or
+    /// The cursor drawn over the window, that of the agent whose turn it is;
+    /// `None` without one to draw on, or
     /// when it is turned off.
-    pub fn cursor(&self) -> Option<&Arc<Cursor>> {
-        self.cursor.as_ref()
+    pub fn cursor(&self) -> Option<Arc<Cursor>> {
+        self.cursor.as_ref().map(Cursor::mine)
     }
     pub fn version(&self) -> &Value {
         &self.version
@@ -1027,6 +1038,19 @@ impl BrowserInstance {
                 target_id: target_id.into(),
                 reason: "attachToTarget returned no session".into(),
             })
+    }
+
+    /// A session beside the one the tab has, for live pictures of one's own. The
+    /// tab keeps its session, also when this one ends, and nothing is set up
+    /// or started in it. Attached with [`Self::attach`] it would take its place.
+    pub async fn attach_beside(&self, target_id: &str) -> Result<SessionId> {
+        self.registry.expect_guest(target_id);
+        let session = self.attach(target_id).await;
+        if session.is_err() {
+            // None will come.
+            self.registry.is_guest(target_id);
+        }
+        session
     }
 
     /// A place of its own in this browser: its tabs share no cookies, storage

@@ -394,7 +394,8 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
     let (st, b) = post(&d, "/start", None, json!({})).await;
     assert_eq!(st, 200, "{b}");
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
-    assert!(processes_with(&needle).is_empty());
+    // Chrome's own helpers end a moment after it.
+    assert!(wait_until(|| processes_with(&needle).is_empty(), 10).await, "left after /stop: {:?}", processes_with(&needle));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

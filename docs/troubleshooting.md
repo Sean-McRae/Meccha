@@ -38,7 +38,8 @@ Nothing here helps? [Open an issue](https://github.com/Sean-McRae/Meccha/issues/
 - In desktop lists that change all the time, a press is often held back because the row has moved. Pausing or filtering the list first helps.
 - Real games in the browser are still played badly.
 - In a game, a button that looks just like the target and comes up in the moment of a click can still be pressed.
-- When several agents want to play or work with keys at once, the newest order takes the hands. The one that has to give way is told, but two cannot play side by side yet.
+- Several agents can work in one page at once, each with its own keys, but a page has one mouse and one place for the keyboard: they drag and write in turns, and two cannot hover at once. The same key pressed by two is one key for the page. Their pointers in the window differ by color, without names, and are not drawn while one of them plays.
+- When several agents want to play in one window of a desktop program, the newest order takes the hands. The one that has to give way is told.
 
 ### Models and context
 

@@ -31,19 +31,33 @@ pub(super) fn means(name: &str, asked: &str) -> bool {
 /// Where on the desktop the newest picture is from, and how large it is.
 pub(in crate::tools) type Sits = Arc<Mutex<Option<(Rect, (u32, u32))>>>;
 
-/// The window or screen a call names, by its name for the person, and how it
-/// is opened. Its pictures are at most `wide`; `None`: as large as it is.
-pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<(String, Opens, Sits), String> {
+/// A window or a screen that was found.
+pub(in crate::tools) struct Found {
+    /// Its name for the person. Of several windows that are called the same,
+    /// with a number.
+    pub name: String,
+    pub opens: Opens,
+    pub sits: Sits,
+    /// The window's own number; none for a screen.
+    pub window: Option<u64>,
+    /// Other windows the same words would have fitted.
+    pub others: Vec<String>,
+}
+
+/// The window or screen a call names, and how it is opened. Its pictures are
+/// at most `wide`; `None`: as large as it is.
+pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<Found, String> {
     let backend = computer::pick(&serde_json::json!({}))?;
     if backend == Backend::Wayland {
         return Err("This desktop (Wayland) lets no program look at windows all the time.".into());
     }
     let (source, on) = (source.clone(), backend.clone());
     // A desktop stays on the thread it was opened on.
-    let (name, what) = tokio::task::spawn_blocking(move || {
+    let (name, what, others) = tokio::task::spawn_blocking(move || {
         let mut desk = meccha_desk::open(&on)?;
         choose(desk.as_mut(), &source)
     }).await.map_err(|e| e.to_string())??;
+    let window = if let What::Window(id) = what { Some(id) } else { None };
     let sits = Sits::default();
     let tells = sits.clone();
     let opens: Opens = Box::new(move || {
@@ -51,10 +65,10 @@ pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide
         let own = desk.own();
         Ok(Box::new(Shown { desk, own, what, crop, wide, sits: tells, next: Instant::now() }) as Box<dyn Views>)
     });
-    Ok((name, opens, sits))
+    Ok(Found { name, opens, sits, window, others })
 }
 
-fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What), String> {
+fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What, Vec<String>), String> {
     if let Source::Screen(name) = source {
         let screens = desk.screens()?;
         let found = if name.is_empty() { screens.iter().find(|s| s.main).or(screens.first()) } else { screens.iter().find(|s| s.name.to_lowercase().contains(name)).or_else(|| screens.get(name.parse::<usize>().ok()?.checked_sub(1)?)) };
@@ -62,23 +76,63 @@ fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What), String
             return Err(format!("There is no screen \"{name}\". There are: {}.", screens.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
         };
         let which = if screens.len() > 1 { format!("the screen {}", screen.name) } else { "the screen".into() };
-        return Ok((which, What::Screen(screen.rect)));
+        return Ok((which, What::Screen(screen.rect), Vec::new()));
     }
     let Source::Window(asked) = source else { return Err("That is no window.".into()) };
     let own = desk.own();
     let windows: Vec<Window> = desk.windows()?.into_iter().filter(|w| !w.shell && !w.popup && !own.contains(&w.pid)).collect();
-    let wanted = asked.trim().to_lowercase();
-    let found = windows.iter().find(|w| w.title.to_lowercase() == wanted)
-        .or_else(|| windows.iter().find(|w| guard::same_program(&w.program, asked)))
-        .or_else(|| windows.iter().find(|w| w.title.to_lowercase().contains(&wanted)));
-    let Some(window) = found else {
-        let names: Vec<String> = windows.iter().take(20).map(called).collect();
+    let hits = fitting(&windows, asked);
+    let Some(window) = hits.first().copied() else {
+        let names: Vec<String> = windows.iter().take(20).map(|w| told_apart(w, &windows)).collect();
         return Err(format!("No window is called \"{asked}\". Open are: {}.", if names.is_empty() { "none".into() } else { names.join("; ") }));
     };
     if let Some(why) = guard::persons(window) {
         return Err(format!("{why}."));
     }
-    Ok((called(window), What::Window(window.id)))
+    let others = hits[1..].iter().take(20).map(|w| told_apart(w, &windows)).collect();
+    Ok((told_apart(window, &windows), What::Window(window.id), others))
+}
+
+/// The windows these words fit best, the topmost first: a title, a program,
+/// or both as they are told. "#2" behind it means the second of them.
+fn fitting<'a>(windows: &'a [Window], asked: &str) -> Vec<&'a Window> {
+    let asked = asked.trim();
+    let (asked, number) = match asked.rsplit_once(" #").and_then(|(name, n)| Some((name.trim(), n.parse::<usize>().ok()?))) {
+        Some((name, n)) if !windows.iter().any(|w| w.title == asked) => (name, Some(n)),
+        _ => (asked, None),
+    };
+    let wanted = asked.to_lowercase();
+    let plain = wanted.replace(['"', '(', ')'], " ");
+    let several = plain.split_whitespace().count() > 1;
+    let tests: [&dyn Fn(&Window) -> bool; 6] = [
+        &|w| w.title.to_lowercase() == wanted,
+        &|w| called(w).to_lowercase() == wanted,
+        &|w| w.program.to_lowercase() == wanted,
+        &|w| several && plain.split_whitespace().all(|word| w.title.to_lowercase().contains(word) || w.program.to_lowercase().contains(word)),
+        &|w| guard::same_program(&w.program, asked),
+        &|w| w.title.to_lowercase().contains(&wanted),
+    ];
+    if plain.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut hits = tests.iter().map(|fits| windows.iter().filter(|w| fits(w)).collect::<Vec<_>>()).find(|hits| !hits.is_empty()).unwrap_or_default();
+    if let Some(n) = number {
+        // They keep their numbers, whichever lies on top.
+        hits.sort_by_key(|w| w.id);
+        return hits.get(n.wrapping_sub(1)).copied().into_iter().collect();
+    }
+    hits
+}
+
+/// What a window is called; with a number where others are called the same.
+fn told_apart(w: &Window, all: &[Window]) -> String {
+    let name = called(w);
+    let mut same: Vec<u64> = all.iter().filter(|o| called(o) == name).map(|o| o.id).collect();
+    same.sort_unstable();
+    match same.iter().position(|id| *id == w.id) {
+        Some(n) if same.len() > 1 => format!("{name} #{}", n + 1),
+        _ => name,
+    }
 }
 
 fn called(w: &Window) -> String {
@@ -208,6 +262,17 @@ impl Views for Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_that_are_called_the_same_are_told_apart() {
+        let one = |id, title: &str, program: &str| Window { id, title: title.into(), program: program.into(), ..Window::default() };
+        // The topmost first.
+        let all = [one(9, "Letter", "Writer"), one(3, "Notes", "Writer"), one(4, "Letter", "Writer"), one(5, "Letter to Ada", "Mail"), one(6, "", "Player")];
+        let ids = |asked: &str| fitting(&all, asked).iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!([ids("letter"), ids("writer"), ids("Letter (Writer)"), ids("to ada"), ids("Writer \"Notes\""), ids("player")], [vec![9, 4], vec![9, 3, 4], vec![9, 4], vec![5], vec![3], vec![6]]);
+        assert_eq!([ids("Letter (Writer) #1"), ids("Letter (Writer) #2"), ids("Letter #3"), ids("Editor"), ids(" ")], [vec![4], vec![9], vec![], vec![], vec![]]);
+        assert_eq!([told_apart(&all[0], &all), told_apart(&all[1], &all), told_apart(&all[2], &all)], ["Letter (Writer) #2", "Notes (Writer)", "Letter (Writer) #1"]);
+    }
 
     #[test]
     fn a_menu_is_laid_into_its_window_also_on_a_fine_screen() {

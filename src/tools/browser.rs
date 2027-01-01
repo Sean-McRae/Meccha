@@ -236,6 +236,7 @@ pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
         crate::browser::host::on_capture(crate::security::browser_capture);
         crate::browser::host::cursor_travels(crate::motion::travels);
+        crate::browser::host::agents_are_called(called);
         let state = DaemonState::new(Browser::global());
         wire(&state.ext::<Wiring>());
         Hub::new(state)
@@ -292,6 +293,20 @@ pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserIn
     let tab = hub.tab_of(&client_id_for(session_id))?;
     let address = inst.registry().get(&tab)?.url.clone();
     Some((inst, address, tab))
+}
+
+/// The agent of this session lets go of the keys and the button it holds
+/// down in any page. What others hold there stays down.
+pub(crate) fn let_go(session_id: &str) {
+    if let Some(inst) = open_hub(session_id).and_then(|h| h.state().instance()).filter(|i| i.is_alive()) {
+        inst.cdp().let_go(&client_id_for(session_id));
+    }
+}
+
+/// What agents call each other: the one the person talks to is main.
+fn called(client: &str) -> String {
+    let session = client.strip_prefix(client_id_for("").as_str()).unwrap_or(client);
+    crate::tools::tell::name_of(session).unwrap_or_else(|| session.rsplit_once("-sub-").map_or_else(|| "main".into(), |(_, helper)| format!("the helper {helper}")))
 }
 
 /// The hub this session's calls go to.
@@ -507,6 +522,22 @@ impl Hub {
         (r.status != 200).then_some(r)
     }
 
+    /// `switch` also takes the name of another agent, for the tab that one is
+    /// in. Who goes there at once needs none of its own first.
+    fn goes_to(&self, client: &Client, call: &mut Call) {
+        if call.action != "switch" {
+            return;
+        }
+        let Some(wish) = call.params.get("tab_id").and_then(Value::as_str).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else { return };
+        let others: Vec<String> = self.tabs.lock().unwrap().keys().cloned().collect();
+        let of = others.iter().find(|c| c.starts_with(&client.owner) && called(c).eq_ignore_ascii_case(&wish)).and_then(|c| self.tab_of(c));
+        let Some(target) = of else { return };
+        call.params.insert("tab_id".into(), json!(crate::browser::session::tab_id(&target)));
+        if self.tab_of(&client.id).is_none() {
+            self.set_tab(&client.id, target);
+        }
+    }
+
     /// Focus the client's own tab, opening one for a co-driver.
     async fn focus_tab(&self, client: &Client) -> Result<(), Response> {
         let Some(inst) = self.state().instance() else {
@@ -604,11 +635,13 @@ impl Hub {
             if let Some(r) = self.admit(client).await {
                 return Reply::from_response(&r);
             }
+            self.goes_to(client, &mut call);
             if let Err(r) = self.focus_tab(client).await {
                 return Reply::from_response(&r);
             }
         }
         if let Some(inst) = self.state().instance() {
+            inst.cdp().together().turn(&client.id);
             let asked = inner(&call).filter(|_| call.action == "act");
             let asked = asked.as_ref().unwrap_or(&call);
             if let Some(why) = meccha_browser::beside::theirs(&inst, &asked.action, &Value::Object(asked.params.clone())).await {
@@ -636,6 +669,7 @@ impl Hub {
         let mut told: Vec<String> = reopened.into_iter().collect();
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
+            told.extend(inst.cdp().together().news(&client.id));
         }
         if let Some(site) = guard.as_ref().and_then(|(_, g)| g.unnamed()) {
             if self.told_unnamed.lock().unwrap().insert((client.id.clone(), site.clone())) {
@@ -816,6 +850,10 @@ impl Hub {
     /// A subagent finished: close its tab and revoke its co-driver seat.
     pub async fn release(&self, client_id: &str) {
         let _turn = self.turn.lock().await;
+        crate::pilot::order::forget(self.state(), client_id).await;
+        if let Some(inst) = self.state().instance() {
+            inst.cdp().leaves(client_id);
+        }
         let mine = self.tabs.lock().unwrap().remove(client_id);
         let owner = self.state().owner.lock().unwrap().owner.clone();
         if let (Some((pid, target)), Some(inst)) = (mine, self.state().instance()) {

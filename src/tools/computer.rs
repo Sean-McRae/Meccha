@@ -677,8 +677,8 @@ impl Watch for Guard {
         Err(format!("{what} {}, and the person was not asked about that. {look}; if it is right, make it a call of its own: then they are asked", new.join(" and ")))
     }
 
-    fn at(&mut self, x: i32, y: i32, pressed: bool) {
-        super::record::pointer(&self.ctx.session_id, x, y, pressed);
+    fn at(&mut self, window: u64, x: i32, y: i32, pressed: bool) {
+        super::record::pointer(&self.ctx.session_id, window, x, y, pressed);
     }
 
     fn shown(&mut self, shown: &hands::Shown) {
