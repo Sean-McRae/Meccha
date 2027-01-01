@@ -516,7 +516,8 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
     if let Some(dir) = git.as_ref().filter(|git| git.repo.dir.ends_with(".git") && git.is_deleted_by(command, &ctx.cwd)).map(|git| git.repo.dir.clone()) {
         // Git knows a repository by folders that may be empty.
         dirs.extend(walkdir::WalkDir::new(&dir).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
-        ignored.push(ignored_folder(dir, &links, &mut usize::MAX, Instant::now() + time()));
+        let mut no_end = usize::MAX;
+        ignored.push(ignored_folder(dir, &links, &mut no_end, Instant::now() + time()));
     }
     cache().lock().unwrap_or_else(|p| p.into_inner()).insert(ctx.cwd.clone(), now.clone());
     pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key(ctx), Snapshot { files: now, dirs, ignored, cut: cut || late, rest, only, at, git, had_git });

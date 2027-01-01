@@ -108,6 +108,7 @@ jobs:
           key: undo-${{ matrix.os }}
       - run: cargo test --locked -p meccha --lib --no-fail-fast -- --nocapture --test-threads=2 rewind rehearse code::checkpoint snapshot::tests
       - run: cargo test --locked -p meccha --test print_cli a_rehearsed_command
+        if: ${{ !cancelled() }}
 
   # A browser with a window, and a person typing in another beside it.
   beside:

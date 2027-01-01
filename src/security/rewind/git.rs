@@ -453,6 +453,9 @@ pub(crate) mod tests {
         for (name, value) in [("user.name", "Me"), ("user.email", "me@localhost"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
             git(&work, &["config", name, value]);
         }
+        // What the test's own Meccha keeps is no part of the project.
+        std::fs::create_dir_all(work.join(".git/info")).unwrap();
+        std::fs::write(work.join(".git/info/exclude"), ".meccha-test/\n").unwrap();
         std::fs::write(work.join("a.txt"), "one\n").unwrap();
         std::fs::write(work.join("b.txt"), "one\n").unwrap();
         git(&work, &["add", "."]);
