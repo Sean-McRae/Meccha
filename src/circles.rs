@@ -50,7 +50,10 @@ pub fn once(text: &mut String) {
     // It may have begun before what was looked at.
     let further = bytes[..bytes.len() - same].iter().rev().zip(bytes[..bytes.len() - same + length].iter().rev()).take_while(|(a, b)| a == b).count();
     let mut end = bytes.len() - same - further + length;
-    while !text.is_char_boundary(end) {
+    // What stands before the circle may end as a round does, so the one that is
+    // left would lack its last full stop.
+    let most = end + length.min(4);
+    while !text.is_char_boundary(end) || end < text.len().min(most) && bytes[end].is_ascii() && !bytes[end].is_ascii_alphanumeric() {
         end += 1;
     }
     text.truncate(end);
@@ -157,6 +160,8 @@ mod tests {
                     if !name.starts_with('.') && !["target", "node_modules"].contains(&name.as_str()) {
                         folders.push(path);
                     }
+                } else if name.ends_with(".jsonl") {
+                    // Recordings of a stand-in that says the same on purpose.
                 } else if let Some(text) = std::fs::read_to_string(&path).ok().filter(|t| t.len() < 60_000) {
                     files += 1;
                     alarms.extend(found(&text).map(|at| (path, at)));
