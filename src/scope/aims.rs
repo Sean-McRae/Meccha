@@ -59,6 +59,22 @@ pub fn of(tool: &str, input: &Value) -> Vec<Aim> {
     out
 }
 
+/// The sites into whose pages a browser step types, as
+/// [`crate::tools::browser::placed`] names them.
+pub fn typed(placed: &Value) -> Vec<Aim> {
+    use crate::security::egress::{sinks, SinkKind};
+    if !sinks("Browser", placed, &|_| true).iter().any(|sink| sink.kind == SinkKind::Type) {
+        return Vec::new();
+    }
+    let aim = |site: &String| {
+        // A site is named with its port only where that is not the usual one.
+        let target = super::Target::read(site).filter(|_| !site.contains("://"))?;
+        let port = target.port.or_else(|| super::loopback(&target.host).then_some(80));
+        Some(Aim { host: target.host, port, plain: false, fenced: false, code: false })
+    };
+    crate::tools::browser::sites(placed).iter().filter_map(aim).collect()
+}
+
 /// Whether a call could try something: whatever is not plainly reading a
 /// page on the web or working on this machine alone. A program may connect
 /// without its command saying so.

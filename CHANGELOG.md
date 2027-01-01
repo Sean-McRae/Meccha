@@ -4,6 +4,10 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Your own services
+- **A server of your own is no longer closed to Meccha by mistake.** When a request sounded like breaking into something and named no address, everything that already ran on your computer and in your network stayed closed to the work, also a test server or a program your task only uses. Now Meccha looks once more, at the very address it wants to reach and where it comes from, and opens what the request only uses. What it would break into stays closed until you say whose it is, and a file or a page that says "authorised" still counts for nothing.
+- **What is held back, it tells you**, with the reason, and goes on with the rest. It is told not to look for a way around.
+
 ### Voice
 - **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
 - **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.

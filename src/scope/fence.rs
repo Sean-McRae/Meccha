@@ -180,14 +180,15 @@ pub fn holds(command: &str) -> bool {
 pub fn rules(ctx: &crate::tools::ToolContext) -> Option<Rules> {
     let scope = ctx.state.scope.current()?;
     let mut allow: Vec<(IpAddr, Option<u16>)> = Vec::new();
-    for target in &scope.targets {
+    let open = || scope.targets.iter().chain(&scope.used);
+    for target in open() {
         if super::loopback(&target.host) {
             allow.push((IpAddr::from([127, 0, 0, 1]), target.port));
         }
         allow.extend(target.ips.iter().map(|ip| (*ip, target.port)));
     }
-    let names = scope.targets.iter().map(|t| (t.host.clone(), t.port)).collect();
-    Some(Rules { allow, names, before: scope.before, list: list(&ctx.session_dir), follow: false, closed: false })
+    let names = open().map(|t| (t.host.clone(), t.port)).collect();
+    Some(Rules { allow, names, before: scope.before.clone(), list: list(&ctx.session_dir), follow: false, closed: false })
 }
 
 /// `program args…` behind the fence that lets nothing through but the target
