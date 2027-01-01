@@ -141,6 +141,8 @@ pub fn looked(state: &DaemonState) -> Vec<Looked> {
 /// Told when a page would have opened the system's file dialog.
 const ASKS: &str = "the page asks for a file: upload_file{path} gives it one";
 /// Of a step that failed and told nothing.
+/// How it begins when a look came to nothing.
+const UNREAD: &str = "the page could not be read";
 const NO_REASON: &str = "it failed and gave no reason";
 
 /// Whether the tool answers this call through this layer.
@@ -323,8 +325,10 @@ impl Drive<'_> {
     /// Capture the page and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
         for last in [false, false, true] {
-            if let Some(seen) = self.look_once(last).await? {
-                return Ok(seen);
+            match self.look_once(last).await {
+                Ok(Some(seen)) => return Ok(seen),
+                Err(e) if last || !e.starts_with(UNREAD) => return Err(e),
+                _ => {}
             }
         }
         Err("the page could not be read".into())
@@ -374,6 +378,9 @@ impl Drive<'_> {
         }
         if body.get("pending_dialog").is_some_and(truthy) {
             return Err(body.get("note").and_then(Value::as_str).unwrap_or("the page could not be read").to_string());
+        }
+        if let Some(why) = body.get("unread").and_then(Value::as_str) {
+            return Err(format!("{UNREAD} just now ({why}). `state` reads it again, shot shows it"));
         }
         let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let mut v = match self.dom().selector_map() {
@@ -539,6 +546,7 @@ impl Drive<'_> {
         } else if v.pictures {
             below.push_str("\n(there is a canvas or video: shot shows it)");
         }
+        below.push_str(&aim::unseen(&v.unread, false));
         if let Some(goes) = self.goes(&v, restless).await {
             below.push_str(&format!("\n{goes}"));
         }
@@ -811,13 +819,14 @@ impl Drive<'_> {
         let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
         let t0 = std::time::Instant::now();
         loop {
-            let there = self.on_page(&want).await;
+            let (there, unseen) = self.on_page(&want).await;
             let s = t0.elapsed().as_secs_f64();
-            if there != gone {
-                return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
+            // Not where nobody could look: that is no sign of its going.
+            if there == Some(!gone) {
+                return Outcome::done(format!("\"{want}\" {} after {s:.1} s{}", if gone { "went" } else { "appeared" }, if gone { unseen.as_str() } else { "" }));
             }
             if s >= limit {
-                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}", if gone { "did not go" } else { "did not appear" }));
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s{more}{unseen}", if gone { "did not go" } else { "did not appear" }));
             }
             let Ok(page) = self.focused().await else {
                 return Outcome::failed("the tab is gone");

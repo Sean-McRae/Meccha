@@ -631,6 +631,8 @@ pub struct StateSummary {
     pub url: String,
     pub title: String,
     pub text: String,
+    /// Why there is no text, where the page could not be read.
+    pub unread: Option<String>,
 }
 
 /// The DOM service config for this daemon (browser-use profile defaults,
@@ -705,6 +707,7 @@ fn state_request_timed_out(inst: &Arc<BrowserInstance>, dom: &DomState) -> State
         url,
         title,
         text: EMPTY_DOM_TEXT.into(),
+        unread: None,
     }
 }
 
@@ -726,6 +729,7 @@ async fn on_browser_state_request(
             url: page_url,
             title: "Empty Tab".into(),
             text: EMPTY_DOM_TEXT.into(),
+            unread: None,
         });
     }
     let settled = dom.settled.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -739,6 +743,7 @@ async fn on_browser_state_request(
     let previous: HashSet<NodeKey> = dom.cached_summary().map(|s| s.selector_ids).unwrap_or_default();
     let cfg = dom_config(st);
     let session_uuid = dom.session_uuid();
+    let mut unread = None;
     let built = match build_enhanced_tree(inst, cfg, &target_id).await {
         Ok(tree) => Some(serialize_accessible_elements(
             DomTree { list_disabled: cfg.list_disabled, ..tree },
@@ -748,6 +753,7 @@ async fn on_browser_state_request(
         )),
         Err(e) => {
             log::debug!("dom: state build failed: {e}");
+            unread = Some(e);
             None
         }
     };
@@ -779,6 +785,7 @@ async fn on_browser_state_request(
         url: page_url,
         title,
         text,
+        unread,
     })
 }
 
@@ -810,6 +817,7 @@ mod tests {
         // Two buttons with the same backend id from different sessions.
         let tree = DomTree {
             list_disabled: false,
+            unread: Vec::new(),
             nodes: vec![
                 el("div", 1, "A", vec![1, 2, 3]),
                 el("button", 7, "A", vec![]),

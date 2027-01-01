@@ -1,8 +1,9 @@
-(q, limit) => {
+(q, limit, ...shut) => {
   const W = WHO;
   // Everything on the page, on screen or not, that answers to `q`:
   // controls by their name, and text. Ranked; elements come back as objects,
   // each with what it is at this moment.
+  // `shut`: only in these, the parts of the page its scripts keep closed.
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const want = norm(q), words = want.split(' ').filter(Boolean);
   const control = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],[tabindex]:not([tabindex="-1"]),' +
@@ -88,7 +89,7 @@
     }
   };
   if (!want) return [0];
-  visit(document);
+  shut.length ? shut.forEach(visit) : visit(document);
   out.sort((a, b) => a.k - b.k || (b.c - a.c) || a.n - b.n);
   const best = out.slice(0, 400);
   // Of a match inside another that is no better, the inner one. Text that

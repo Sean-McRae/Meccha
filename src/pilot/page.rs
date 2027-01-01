@@ -123,6 +123,8 @@ pub struct View {
     pub cells: Vec<Line>,
     /// There is a canvas or video: what it shows is not in the lines.
     pub pictures: bool,
+    /// What is on the page and not in the lines, each with why.
+    pub unread: Vec<String>,
 }
 
 pub fn squash(s: &str) -> String {
@@ -740,6 +742,7 @@ impl View {
             covered,
             cells,
             pictures,
+            unread: map.tree.unread.iter().map(|(name, why)| format!("{name} ({why})")).collect(),
             ..View::default()
         }
     }

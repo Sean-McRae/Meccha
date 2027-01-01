@@ -976,7 +976,7 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
             })));
         }
     };
-    let StateSummary { url, title, mut text } = summary;
+    let StateSummary { url, title, mut text, unread } = summary;
     let url = Some(url).filter(|u| !u.is_empty());
     let mut title = Some(title);
     if let Some(u) = url.as_ref().filter(|u| u.starts_with("http")) {
@@ -1041,6 +1041,9 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
         "cross_origin_frames".into(),
         Value::Array(xorigin.into_iter().map(Value::Object).collect()),
     );
+    if let Some(why) = unread {
+        out.insert("unread".into(), json!(why));
+    }
     out.insert("synthetic_index_base".into(), json!(SYNTHETIC_BASE));
     out.insert(
         "tab_lost".into(),

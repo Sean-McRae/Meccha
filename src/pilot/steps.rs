@@ -325,7 +325,8 @@ impl Drive<'_> {
         let time = c.timeout.as_ref().and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(LOOK_FOR);
         let (t0, mut steps, mut end, mut quiet) = (Instant::now(), 0, None, false);
         loop {
-            if self.on_page(text).await {
+            let (there, unseen) = self.on_page(text).await;
+            if there == Some(true) {
                 let to = call("find_text", json!({"text": text}));
                 let mut o = self.find_text(&to).await;
                 if !o.ok {
@@ -343,7 +344,7 @@ impl Drive<'_> {
                 return Outcome::done(format!("{HELD} \"{text}\" had not come up after scrolling {way} {steps} times; the same call goes on from here."));
             }
             if t0.elapsed().as_secs_f64() > time {
-                return Outcome::failed(format!("\"{text}\" did not come up in {steps} steps {way} ({time} s), and there is more: the same call goes on from here"));
+                return Outcome::failed(format!("\"{text}\" did not come up in {steps} steps {way} ({time} s), and there is more: the same call goes on from here{unseen}"));
             }
             let o = self.scroll_once(&c).await;
             if !o.ok {
@@ -353,7 +354,7 @@ impl Drive<'_> {
             watch.settle(self.state).await;
             if o.text().starts_with(NOTHING_SCROLLED) {
                 if quiet {
-                    return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times"));
+                    return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times{unseen}"));
                 }
                 let since: Instant = *end.get_or_insert_with(Instant::now);
                 let left = MORE_COMES.saturating_sub(since.elapsed());

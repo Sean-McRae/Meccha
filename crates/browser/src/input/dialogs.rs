@@ -111,9 +111,9 @@ pub fn dialog_mode_of(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Strin
 }
 
 /// The tab a session belongs to, its own or that of a frame in it.
-pub(crate) fn tab_of(inst: &BrowserInstance, session: &str) -> Option<String> {
+pub fn tab_of(inst: &BrowserInstance, session: &str) -> Option<String> {
     let mut at = inst.registry().by_session(session)?;
-    for _ in 0..6 {
+    for _ in 0..100 {
         if at.is_page() {
             return Some(at.target_id);
         }

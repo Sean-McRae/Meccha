@@ -162,7 +162,7 @@ impl Drive<'_> {
             Picked::One(i) => known(i),
             Picked::Many(ls) => ls.iter().any(|l: &page::Line| l.secret),
             // Not seen yet: the page is asked for it by its words.
-            Picked::None if live => self.search(q, 12).await.is_ok_and(|(_, hits)| hits.iter().any(|h| secret::is_secret_node(&h.node))),
+            Picked::None if live => self.search(q, 12).await.is_ok_and(|f| f.hits.iter().any(|h| secret::is_secret_node(&h.node))),
             Picked::None => false,
         }
     }

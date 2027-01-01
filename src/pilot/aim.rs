@@ -11,13 +11,16 @@
 
 use super::page::{cap, squash, Line, View};
 use super::{Drive, Outcome};
+use crate::browser::dom::collect::FRAME_ANSWERS;
+use crate::browser::input::dialogs::tab_of;
 use crate::browser::input::heard::{fits, Fits, Meant, MOVED};
 use crate::browser::input::targeting::node_connected;
 use crate::browser::session::Page;
 use crate::browser::traits::{EnhancedNode, IndexSource};
 use crate::tools::browser::Call;
+use futures_util::future::join_all;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// What the last search found stays known until the next one, also where the
@@ -280,6 +283,8 @@ pub struct Hit {
     pub node: EnhancedNode,
     /// What it was when it was found, as the listener keeps it.
     pub is: Value,
+    /// The address of the frame it stands in, where that is another site's.
+    pub frame: Option<String>,
 }
 
 impl Drive<'_> {
@@ -365,14 +370,14 @@ impl Drive<'_> {
         let w = wanted(q);
         for words in [&w.full, &w.bare] {
             let words = if q.starts_with(['#', '.', '[']) { q } else { words };
-            let (_, hits) = self.search(words, 12).await.ok()?;
+            let hits = self.search(words, 12).await.ok()?.hits;
             let mut hits = hits.into_iter().filter(|h| want.takes(&h.node)).peekable();
             let Some(top) = hits.peek().map(|h| (h.rank, h.control)) else { continue };
             let mut best = hits.filter(|h| (h.rank, h.control) == top);
             let (Some(one), None) = (best.next(), best.next()) else { return None };
             let name = was.line.as_ref().map(|l| low(&l.name)).unwrap_or_default();
             let named = low(&one.about).contains(&name.chars().take(80).collect::<String>());
-            if !named || !one.is.is_object() || is_field(&one.node) && !written_in(&one.node) {
+            if !named || one.frame.is_some() || !one.is.is_object() || is_field(&one.node) && !written_in(&one.node) {
                 return None;
             }
             let id = one.node.backend_node_id;
@@ -404,7 +409,7 @@ impl Drive<'_> {
         }
         let about = seen.line.as_ref().map(|l| l.name.clone()).unwrap_or_default();
         let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
-        self.adopt(&Hit { rank: 0, control: true, about, node, is: Value::Null }).await.map(Some)
+        self.adopt(&Hit { rank: 0, control: true, about, node, is: Value::Null, frame: None }).await.map(Some)
     }
 
     /// An index as the last view has it.
@@ -495,9 +500,19 @@ impl Drive<'_> {
                 Picked::None => {}
             }
             let w = wanted(q);
+            let mut unread = Vec::new();
             for words in [&w.full, &w.bare] {
                 let words = if q.starts_with(['#', '.', '[']) { q } else { words };
-                let hits = self.search(words, 12).await.map(|(_, h)| h).unwrap_or_default();
+                let hits = match self.search(words, 12).await {
+                    Ok(found) => {
+                        unread = found.unread;
+                        found.hits
+                    }
+                    Err(e) => {
+                        unread = vec![format!("the whole page ({e})")];
+                        Vec::new()
+                    }
+                };
                 let mut hits: Vec<&Hit> = hits.iter().filter(|h| want.takes(&h.node)).collect();
                 let Some(top) = hits.first().map(|h| (h.rank, h.control)) else { continue };
                 hits.retain(|h| (h.rank, h.control) == top);
@@ -507,12 +522,12 @@ impl Drive<'_> {
                 // Several texts: none of them is plainly meant.
                 let mut list = Vec::new();
                 for h in hits.iter().take(8) {
-                    list.push(format!("[{}] {}", h.node.backend_node_id, cap(&h.about, 160)));
+                    list.push(self.label(h, 160));
                 }
                 return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", hits.len(), list.join("\n")));
             }
             if t0.elapsed() >= APPEAR {
-                return Err(format!("{}{}", self.nothing(q, &view, want), self.more_below(q).await));
+                return Err(format!("{}{}{}", self.nothing(q, &view, want), self.more_below(q).await, unseen(&unread, view.pictures)));
             }
             let page = self.focused().await?;
             if super::watch::change_within(&page, Duration::from_millis(400)).await.is_none() {
@@ -661,7 +676,7 @@ impl Drive<'_> {
                 notes.push(format!("[{index}] was rendered anew: used [{i}] {}", cap(&l.text, 100)));
                 Ok(i)
             }
-            [] => Err(format!("[{index}] {} is no longer on the page; nothing done", cap(&was.text, 100))),
+            [] => Err(format!("[{index}] {} is no longer on the page; nothing done{}", cap(&was.text, 100), unseen(&view.unread, false))),
             many => {
                 let list: Vec<String> = many.iter().take(8).map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
                 Err(format!("[{index}] {} is gone and {} elements look like it; nothing done:\n{}", cap(&was.text, 100), many.len(), list.join("\n")))
@@ -692,8 +707,7 @@ impl Drive<'_> {
     /// Bring a found element into view and give it an index.
     async fn adopt(&self, h: &Hit) -> Result<u64, String> {
         let id = h.node.backend_node_id;
-        let page = self.focused().await?;
-        if h.is.is_object() {
+        if h.is.is_object() && h.frame.is_none() {
             self.state.ext::<Meant>().put(id, h.is.clone());
         }
         let of = |d: &crate::browser::dom::selector_map::DomState| {
@@ -702,41 +716,123 @@ impl Drive<'_> {
         if let Some(i) = of(&self.dom()) {
             return Ok(i);
         }
-        let _ = page.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": id})).await;
+        self.to_view(h).await;
         // What is typed into, chosen from or uploaded to needs its place in
-        // the tree (its options, the file input behind it); a click does not.
-        if is_field(&h.node) {
+        // the tree (its options, the file input behind it), and so does what
+        // stands in another site's frame; a click does not.
+        if is_field(&h.node) || h.frame.is_some() {
             self.look().await?;
             if let Some(i) = of(&self.dom()) {
                 return Ok(i);
             }
+        }
+        if let Some(at) = &h.frame {
+            return Err(format!("{} is in the frame {at} and could not be reached there; nothing done", cap(&h.about, 100)));
         }
         self.dom().adopt(id as u64, h.node.clone());
         self.found.lock().unwrap().push((id as u64, h.node.clone()));
         Ok(id as u64)
     }
 
-    /// Everything in the document that matches `q`, best first.
-    pub(super) async fn search(&self, q: &str, limit: usize) -> Result<(usize, Vec<Hit>), String> {
-        let page = self.focused().await?;
-        let e = |e: crate::browser::BrowserError| e.to_string();
-        let _ = page.send("Runtime.releaseObjectGroup", json!({"objectGroup": FOUND})).await;
-        let world = page
-            .send("Page.createIsolatedWorld", json!({"frameId": page.target_id(), "worldName": "meccha"}))
-            .await
-            .map_err(e)?;
-        let found = page
-            .send(
-                "Runtime.evaluate",
-                json!({"expression": format!("({})({},{limit})", find_js(), json!(q)), "contextId": world["executionContextId"], "objectGroup": FOUND}),
-            )
-            .await
-            .map_err(e)?;
+    /// The documents of the page a script of its own cannot reach from each
+    /// other: the page, and every frame of another origin.
+    async fn places(&self, page: &Page) -> Result<(Vec<Place>, Vec<String>), String> {
+        let frames = self.inst.registry().snapshot().into_iter().filter(|t| t.kind == "iframe");
+        let of_it = frames.filter_map(|t| {
+            let session = t.session_id?;
+            (tab_of(&self.inst, &session).as_deref() == Some(page.target_id())).then_some((session, t.url))
+        });
+        let all: Vec<(String, String)> = std::iter::once((page.session_id().to_string(), String::new())).chain(of_it).collect();
+        let mut asked = Vec::new();
+        for (session, _) in &all {
+            asked.push(self.inst.cdp().send_timeout("Page.getFrameTree", Value::Null, Some(session), FRAME_ANSWERS));
+        }
+        let (mut places, mut unread) = (Vec::new(), Vec::new());
+        for ((session, url), tree) in all.iter().zip(join_all(asked).await) {
+            let tree = match tree {
+                Ok(tree) => tree,
+                Err(e) if session == page.session_id() => return Err(format!("the page could not be searched: {e}")),
+                Err(_) => {
+                    unread.push(format!("the frame {} (it does not answer)", cap(url, 200)));
+                    continue;
+                }
+            };
+            let mut left = vec![(&tree["frameTree"], None)];
+            while let Some((node, above)) = left.pop() {
+                let frame = &node["frame"];
+                let origin = frame["securityOrigin"].as_str().filter(|o| o.contains("://") && o.len() > 3);
+                if above.is_none() || origin.is_none() || above != Some(origin) {
+                    places.push(Place {
+                        session: session.clone(),
+                        frame: frame["id"].as_str().unwrap_or("").to_string(),
+                        url: frame["url"].as_str().unwrap_or("").to_string(),
+                    });
+                }
+                left.extend(node["childFrames"].as_array().into_iter().flatten().map(|child| (child, Some(origin))));
+            }
+        }
+        Ok((places, unread))
+    }
+
+    /// The parts of the page its scripts keep closed, by the document they
+    /// are in. What could not be asked for them goes to `unread`.
+    async fn closed(&self, places: &[Place], unread: &mut Vec<String>) -> Vec<(Place, Vec<i64>)> {
+        let mut sessions: Vec<&Place> = Vec::new();
+        for p in places {
+            if !sessions.iter().any(|s| s.session == p.session) {
+                sessions.push(p);
+            }
+        }
+        let mut asked = Vec::new();
+        for p in &sessions {
+            asked.push(self.inst.cdp().send_timeout("DOM.getDocument", json!({"depth": -1, "pierce": true}), Some(&p.session), FRAME_ANSWERS * 4));
+        }
+        let mut out: Vec<(Place, Vec<i64>)> = Vec::new();
+        for (place, doc) in sessions.iter().zip(join_all(asked).await) {
+            let Ok(doc) = doc else {
+                unread.push(format!("closed parts of {} (it does not answer)", cap(&place.url, 200)));
+                continue;
+            };
+            let mut left = vec![(&doc["root"], place.frame.as_str(), place.url.as_str())];
+            while let Some((node, frame, url)) = left.pop() {
+                if node["shadowRootType"] == "closed" {
+                    let id = node["backendNodeId"].as_i64().unwrap_or(0);
+                    match out.iter_mut().find(|(p, _)| p.frame == frame) {
+                        Some((_, ids)) => ids.push(id),
+                        None => out.push((Place { session: place.session.clone(), frame: frame.into(), url: url.into() }, vec![id])),
+                    }
+                }
+                for k in ["children", "shadowRoots"] {
+                    left.extend(node[k].as_array().into_iter().flatten().map(|n| (n, frame, url)));
+                }
+                if let (Some(inner), Some(frame)) = (node.get("contentDocument"), node["frameId"].as_str()) {
+                    left.push((inner, frame, inner["documentURL"].as_str().unwrap_or("")));
+                }
+            }
+        }
+        out
+    }
+
+    async fn ask(&self, place: &Place, method: &str, params: Value) -> Result<Value, String> {
+        self.inst.cdp().send(method, params, Some(&place.session)).await.map_err(|e| e.to_string())
+    }
+
+    /// Everything in one document that matches `q`, or in the closed parts
+    /// of it.
+    async fn search_in(&self, page: &Page, place: &Place, closed: &[i64], q: &str, limit: usize) -> Result<(usize, Vec<Hit>), String> {
+        let world = self.ask(place, "Page.createIsolatedWorld", json!({"frameId": place.frame, "worldName": "meccha"})).await?;
+        let world = &world["executionContextId"];
+        let mut arguments = vec![json!({"value": q}), json!({"value": limit})];
+        for id in closed {
+            let part = self.ask(place, "DOM.resolveNode", json!({"backendNodeId": id, "executionContextId": world})).await?;
+            arguments.push(json!({"objectId": part["object"]["objectId"]}));
+        }
+        let found = self.ask(place, "Runtime.callFunctionOn", json!({"functionDeclaration": find_js(), "arguments": arguments, "executionContextId": world, "objectGroup": FOUND})).await?;
         let Some(list) = found.pointer("/result/objectId").and_then(Value::as_str) else {
             let why = found.pointer("/exceptionDetails/exception/description").and_then(Value::as_str).unwrap_or("no answer");
-            return Err(format!("the page could not be searched: {why}"));
+            return Err(why.to_string());
         };
-        let props = page.send("Runtime.getProperties", json!({"objectId": list, "ownProperties": true})).await.map_err(e)?;
+        let props = self.ask(place, "Runtime.getProperties", json!({"objectId": list, "ownProperties": true})).await?;
         let mut items: Vec<(usize, Value)> = props["result"]
             .as_array()
             .into_iter()
@@ -751,22 +847,102 @@ impl Drive<'_> {
             let [rank, control, about, el, is] = c else { break };
             let Some(oid) = el["objectId"].as_str() else { continue };
             let about = about["value"].as_str().unwrap_or("").to_string();
-            let node = self.node(&page, page.session_id(), json!({"objectId": oid}), &about).await?;
+            let node = self.node(page, &place.session, json!({"objectId": oid}), &about).await?;
             let is = is["value"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node, is });
+            let frame = (place.session != page.session_id()).then(|| cap(&place.url, 200));
+            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node, is, frame });
         }
         Ok((total, hits))
     }
 
-    /// Whether `text` is on the page now, in any frame.
-    pub(super) async fn on_page(&self, text: &str) -> bool {
-        if self.search(text, 1).await.is_ok_and(|(n, _)| n > 0) {
-            return true;
+    /// [`Drive::search_in`] of several at once, each with what came of it.
+    async fn search_all(&self, page: &Page, places: Vec<(Place, Vec<i64>)>, q: &str, limit: usize) -> Vec<(Place, usize, Got)> {
+        let mut runs = Vec::new();
+        for (place, closed) in &places {
+            runs.push(async move {
+                let search = self.search_in(page, place, closed, q, limit);
+                // The page itself has the time it needs.
+                if place.session == page.session_id() {
+                    return search.await;
+                }
+                tokio::time::timeout(FRAME_ANSWERS, search).await.unwrap_or_else(|_| Err("it does not answer".into()))
+            });
         }
-        // Frames of another origin: only the capture reads them.
-        let foreign = self.inst.registry().snapshot().iter().any(|t| t.kind == "iframe");
-        let want = low(text);
-        foreign && self.look().await.is_ok_and(|(v, _)| v.lines.iter().any(|l| low(&l.text).contains(&want)))
+        let got = join_all(runs).await;
+        places.into_iter().zip(got).map(|((place, closed), got)| (place, closed.len(), got)).collect()
+    }
+
+    /// Everything on the page that matches `q`, best first: in all its
+    /// frames, and where there is nothing, in the parts its scripts keep
+    /// closed. What could not be looked into is named.
+    pub(super) async fn search(&self, q: &str, limit: usize) -> Result<Found, String> {
+        let page = self.focused().await?;
+        let (places, unread) = self.places(&page).await?;
+        let mut sessions: Vec<&str> = places.iter().map(|p| p.session.as_str()).collect();
+        sessions.dedup();
+        join_all(sessions.into_iter().map(|s| self.inst.cdp().send_timeout("Runtime.releaseObjectGroup", json!({"objectGroup": FOUND}), Some(s), FRAME_ANSWERS))).await;
+        let mut found = Found { unread, ..Found::default() };
+        let all: Vec<(Place, Vec<i64>)> = places.iter().map(|p| (p.clone(), Vec::new())).collect();
+        let mut runs = self.search_all(&page, all, q, limit).await;
+        if let Some((_, _, Err(e))) = runs.first() {
+            return Err(format!("the page could not be searched: {e}"));
+        }
+        if runs.iter().all(|(_, _, got)| !matches!(got, Ok((n, _)) if *n > 0)) {
+            let closed = self.closed(&places, &mut found.unread).await;
+            runs.extend(self.search_all(&page, closed, q, limit).await);
+        }
+        for (place, closed, got) in runs {
+            match got {
+                Ok((total, hits)) => {
+                    found.total += total;
+                    found.hits.extend(hits);
+                }
+                Err(why) if closed > 0 => found.unread.push(format!("{closed} closed parts of {} ({})", cap(&place.url, 200), cap(&squash(&why), 100))),
+                Err(why) => found.unread.push(format!("the frame {} ({})", cap(&place.url, 200), cap(&squash(&why), 100))),
+            }
+        }
+        // A frame without an origin of its own can be reached from the page too.
+        let (all, mut seen) = (found.hits.len(), HashSet::new());
+        found.hits.retain(|h| seen.insert((h.node.session_id.clone(), h.node.backend_node_id)));
+        found.total -= all - found.hits.len();
+        found.hits.sort_by_key(|h| (h.rank, !h.control));
+        found.hits.truncate(limit);
+        Ok(found)
+    }
+
+    /// The index of what was found, where the last look has one for it.
+    fn index_of(&self, h: &Hit) -> Option<u64> {
+        let known = || self.dom().engine_items().into_iter().find(|(_, n)| n.backend_node_id == h.node.backend_node_id && n.session_id == h.node.session_id).map(|(i, _)| i);
+        if h.frame.is_none() { Some(h.node.backend_node_id as u64) } else { known() }
+    }
+
+    /// What was found, for the agent.
+    fn label(&self, h: &Hit, most: usize) -> String {
+        let place = match (self.index_of(h), &h.frame) {
+            (Some(i), _) => format!("[{i}] "),
+            (None, at) => format!("in the frame {}: ", at.as_deref().unwrap_or("")),
+        };
+        format!("{place}{}{}", if h.control { "" } else { "text: " }, cap(&h.about, most))
+    }
+
+    async fn to_view(&self, h: &Hit) {
+        let _ = self.inst.cdp().send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": h.node.backend_node_id}), h.node.session_id.as_deref()).await;
+    }
+
+    /// Whether `text` is on the page now, in any frame; none where that
+    /// could not be seen. With it, what could not be looked into.
+    pub(super) async fn on_page(&self, text: &str) -> (Option<bool>, String) {
+        match self.search(text, 1).await {
+            Ok(found) => (Some(found.total > 0), unseen(&found.unread, false)),
+            Err(e) => (None, unseen(&[format!("the whole page ({e})")], false)),
+        }
+    }
+
+    /// That something is not there, and where nobody could look.
+    async fn missing(&self, what: &str, q: &str, unread: &[String]) -> Outcome {
+        let pictures = self.look().await.is_ok_and(|(v, _)| v.pictures);
+        let end = if unread.is_empty() { "is not on the page, on screen or off" } else { "is not in what could be read of the page" };
+        Outcome::failed(format!("{what} {end}{}{}", self.more_below(q).await, unseen(unread, pictures)))
     }
 
     pub(super) async fn find_reply(&self, call: &Call) -> crate::tools::browser::Reply {
@@ -777,62 +953,48 @@ impl Drive<'_> {
         let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(12).clamp(1, 50) as usize;
         let mut got = self.search(&q, limit).await;
         let bare = wanted(&q).bare;
-        if bare != low(&q) && got.as_ref().is_ok_and(|(n, _)| *n == 0) {
+        if bare != low(&q) && got.as_ref().is_ok_and(|f| f.total == 0) {
             got = self.search(&bare, limit).await;
         }
-        let (mut total, hits) = match got {
+        let found = match got {
             Ok(x) => x,
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
         };
-        let mut lines: Vec<String> = Vec::new();
-        for h in &hits {
-            lines.push(if h.control { format!("[{}] {}", h.node.backend_node_id, h.about) } else { format!("[{}] text: {}", h.node.backend_node_id, h.about) });
-        }
-        // Frames of another site: only a capture reads them.
-        let foreign = self.inst.registry().snapshot().iter().any(|t| t.kind == "iframe");
-        let view = if foreign { self.look().await.map(|(v, _)| v) } else { self.view().await };
-        if let (Ok(v), Ok(page)) = (view, self.focused().await) {
+        let mut lines: Vec<String> = found.hits.iter().map(|h| self.label(h, 400)).collect();
+        let mut total = found.total;
+        if lines.is_empty() {
+            // Names only the browser itself works out.
             let want = low(&q);
-            let elsewhere = |i: u64| {
-                let dom = self.dom();
-                dom.is_synthetic(i) || dom.engine_node(i).is_ok_and(|n| n.session_id.is_some_and(|s| s != page.session_id()))
-            };
-            let said = |l: &&Line| low(&l.text).contains(&want);
-            let mut also: Vec<&Line> = v.lines.iter().filter(said).filter(|l| l.index.is_some_and(elsewhere)).collect();
-            if foreign && lines.is_empty() && also.is_empty() {
-                also = v.lines.iter().filter(said).collect();
+            if let Ok((v, _)) = self.look().await {
+                lines = v.lines.iter().filter(|l| low(&l.text).contains(&want)).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+                total = lines.len();
             }
-            total += also.len();
-            lines.extend(also.into_iter().map(|l| Line { depth: 0, ..l.clone() }.show()));
         }
         crate::browser::net::report_provenance(self.state, "GET /state", vec![crate::browser::net::focused_url(&self.inst)]);
         if lines.is_empty() {
-            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off{}", self.more_below(&q).await)), String::new());
+            return self.reply(self.missing(&format!("\"{q}\""), &q, &found.unread).await, String::new());
         }
-        let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it)", total - lines.len()) } else { String::new() };
-        crate::tools::browser::Reply { output: format!("{}\n{}{more}", json!({"ok": true, "matches": total}), lines.join("\n")), ..Default::default() }
+        let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it, limit shows up to 50)", total - lines.len()) } else { String::new() };
+        let output = format!("{}\n{}{more}{}", json!({"ok": true, "matches": total}), lines.join("\n"), unseen(&found.unread, false));
+        crate::tools::browser::Reply { output, ..Default::default() }
     }
 
     /// `find_text`: scroll to it, if it is there.
     pub(super) async fn find_text(&self, call: &Call) -> Outcome {
         let q = call.params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-        match self.search(&q, 8).await {
-            Err(e) => Outcome::failed(e),
-            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off{}", self.more_below(&q).await)),
-            Ok((n, hits)) => {
-                // Text as it reads, before a control that is named by it.
-                let Some(h) = hits.iter().find(|h| !h.control).or(hits.first()) else {
-                    return Outcome::failed(format!("Text '{q}' is not on the page"));
-                };
-                if let Ok(page) = self.focused().await {
-                    let _ = page.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": h.node.backend_node_id})).await;
-                }
-                let more = if n > 1 { format!(" (first of {n}; find lists them)") } else { String::new() };
-                let mut o = Outcome::done(format!("Scrolled to \"{}\"{more}", cap(&h.about, 120)));
-                o.body.insert("found".into(), json!(h.about));
-                o
-            }
-        }
+        let found = match self.search(&q, 8).await {
+            Ok(found) => found,
+            Err(e) => return Outcome::failed(e),
+        };
+        // Text as it reads, before a control that is named by it.
+        let Some(h) = found.hits.iter().find(|h| !h.control).or(found.hits.first()) else {
+            return self.missing(&format!("Text '{q}'"), &q, &found.unread).await;
+        };
+        self.to_view(h).await;
+        let more = if found.total > 1 { format!(" (first of {}; find lists them)", found.total) } else { String::new() };
+        let mut o = Outcome::done(format!("Scrolled to \"{}\"{more}", cap(&h.about, 120)));
+        o.body.insert("found".into(), json!(h.about));
+        o
     }
 }
 
@@ -844,6 +1006,39 @@ fn written_in(n: &EnhancedNode) -> bool {
         "input" => matches!(of("type").as_str(), "" | "text" | "search" | "email" | "url" | "tel" | "number" | "password") && of("role").is_empty() && of("list").is_empty(),
         _ => false,
     }
+}
+
+/// A document of the page.
+#[derive(Clone)]
+struct Place {
+    session: String,
+    frame: String,
+    url: String,
+}
+
+/// How many match in one document, and the best of them.
+type Got = Result<(usize, Vec<Hit>), String>;
+
+/// What [`Drive::search`] came to.
+#[derive(Default)]
+pub(super) struct Found {
+    pub(super) total: usize,
+    pub(super) hits: Vec<Hit>,
+    /// What could not be looked into, each with why.
+    unread: Vec<String>,
+}
+
+/// The lines that say what nobody could look into.
+pub(super) fn unseen(unread: &[String], pictures: bool) -> String {
+    const SHOWN: usize = 8;
+    let mut out: String = unread.iter().take(SHOWN).map(|u| format!("\ncould not look into: {u}")).collect();
+    if unread.len() > SHOWN {
+        out.push_str(&format!("\n… {} more could not be looked into (frames shows all frames)", unread.len() - SHOWN));
+    }
+    if pictures {
+        out.push_str("\n(there is a canvas or video: shot shows it)");
+    }
+    out
 }
 
 fn is_field(n: &EnhancedNode) -> bool {

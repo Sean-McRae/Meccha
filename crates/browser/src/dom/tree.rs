@@ -225,6 +225,8 @@ pub struct DomTree {
     /// Disabled controls count as interactive, so they are listed (marked
     /// `disabled`) instead of silently missing ([`DomConfig::list_disabled`]).
     pub list_disabled: bool,
+    /// Frames that are on the page and not in this tree: which, and why.
+    pub unread: Vec<(String, String)>,
 }
 
 /// Python `max(0, x)`: the int 0 unless `x > 0`.
@@ -777,7 +779,10 @@ impl TargetBuild {
 
         if self.cfg.cross_origin_iframes && upper == "IFRAME" && node.get("contentDocument").is_none_or(Value::is_null) {
             if self.iframe_depth >= self.cfg.max_iframe_depth {
-                log::debug!("dom: skipping iframe at depth {} (max {})", self.iframe_depth, self.cfg.max_iframe_depth);
+                if visible {
+                    let name = frame_name(&tree.nodes[idx]);
+                    tree.unread.push((name, format!("it stands more than {} frames deep", self.cfg.max_iframe_depth)));
+                }
             } else if visible {
                 if let Some(b) = snapshot.as_ref().and_then(|s| s.bounds) {
                     if b.width >= MIN_CROSS_ORIGIN_IFRAME_EDGE && b.height >= MIN_CROSS_ORIGIN_IFRAME_EDGE {
@@ -792,6 +797,15 @@ impl TargetBuild {
         Ok(idx)
     }
 }
+
+/// What a frame is called where it could not be read.
+fn frame_name(n: &DomNode) -> String {
+    let src = n.attr_or_empty("src");
+    let src: String = src.chars().take(200).collect();
+    if src.is_empty() { "a frame without an address".into() } else { format!("the frame {src}") }
+}
+
+const NO_ANSWER: &str = "it does not answer";
 
 /// The arguments of one `get_dom_tree` level that recursion passes down.
 pub struct DomTreeRequest<'a> {
@@ -851,6 +865,9 @@ pub fn get_dom_tree<'a>(
             .ok_or_else(|| "KeyError: 'root'".to_string())?;
         let html_frames = initial_html_frames.unwrap_or_default();
         let root = build.construct(tree, root_json, &html_frames, initial_total_frame_offset)?;
+        if trees.left_out > 0 {
+            tree.unread.push((format!("{} frames of this page", trees.left_out), format!("more than {} are not read at once", req.cfg.max_iframes)));
+        }
         drop(trees);
 
         for cand in std::mem::take(&mut build.oopifs) {
@@ -877,7 +894,9 @@ pub fn get_dom_tree<'a>(
                     }
                 }
             }
+            let name = frame_name(&tree.nodes[cand.iframe]);
             let Some(fid) = frame_id else {
+                tree.unread.push((name, NO_ANSWER.into()));
                 continue;
             };
             let Some(child_target_id) = frames
@@ -885,10 +904,14 @@ pub fn get_dom_tree<'a>(
                 .map(|f| f.frame_target_id.clone())
                 .filter(|t| !t.is_empty())
             else {
+                tree.unread.push((name, NO_ANSWER.into()));
                 continue;
             };
-            let traversed = visited.len().saturating_sub(1);
-            if visited.contains(&child_target_id) || traversed >= req.cfg.max_iframes {
+            if visited.contains(&child_target_id) {
+                continue;
+            }
+            if visited.len() > req.cfg.max_iframes {
+                tree.unread.push((name, format!("more than {} are not read at once", req.cfg.max_iframes)));
                 continue;
             }
             visited.insert(child_target_id.clone());
@@ -908,7 +931,10 @@ pub fn get_dom_tree<'a>(
                     tree.nodes[cand.iframe].content_document = Some(cd);
                     tree.nodes[cd].parent = Some(cand.iframe);
                 }
-                Err(e) => log::debug!("dom: cross-origin iframe {fid} skipped: {e}"),
+                Err(e) => {
+                    log::debug!("dom: cross-origin iframe {fid} skipped: {e}");
+                    tree.unread.push((name, NO_ANSWER.into()));
+                }
             }
         }
         Ok(root)
