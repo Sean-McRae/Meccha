@@ -395,11 +395,23 @@ pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<St
 /// not, which the work's own call says better. Where a server does one thing
 /// at a time it goes out when the work needs nothing of the model, and is
 /// dropped and asked anew when it does.
-async fn asked(ctx: &ToolContext, mut request: ChatRequest, mut options: CallOptions, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
+async fn asked(ctx: &ToolContext, request: ChatRequest, options: CallOptions, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
+    let in_line = !ctx.runtime.provider.at_once(&request.model);
+    asked_in(in_line, ctx, request, options, heard).await
+}
+
+/// [`answered`] where there is room for somebody beside the work, and the
+/// question is whether they come: it takes that room, and is not put off
+/// until the work needs nothing of the model. Work in short steps never does.
+pub(crate) async fn answered_beside(ctx: &ToolContext, request: ChatRequest) -> Option<String> {
+    let options = briefly(ctx, &request.model);
+    asked_in(false, ctx, request, options, None).await.ok().flatten()
+}
+
+async fn asked_in(in_line: bool, ctx: &ToolContext, mut request: ChatRequest, mut options: CallOptions, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
     let mut last = Err(());
     let until = Instant::now() + ASK_TIME;
     let provider = &ctx.runtime.provider;
-    let in_line = !provider.at_once(&request.model);
     for _ in 0..2 {
         let text = Mutex::new(String::new());
         let on_delta = |delta: Delta| {
