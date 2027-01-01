@@ -23,7 +23,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
 - Act: click, input {text, clear?} (without a target: where the focus is), fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
   upload_file {path: one or a list} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
-  next click), mouse_drag {target, to} (sliders, canvas, cards),
+  next click), mouse_drag {target, to} (sliders, canvas, cards; one that stands still because the person wrote: {do: "go on" | "put back" | "drop"}),
   scroll {down?, pages?, index?, until?: words to scroll on for, also where more loads on the way}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},

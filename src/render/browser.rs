@@ -116,6 +116,11 @@ pub fn action_phrase(input: &Value) -> String {
         "send_keys" if crate::browser::input::secret::keyed_text("send_keys", p).is_some() => "Type into the page".into(),
         "send_keys" => with("Press", s("keys").map(|k| keycaps(&short(k, 60)))),
         "key_press" | "key_hold" => with(if call.action == "key_hold" { "Hold" } else { "Press" }, p.get("key").and_then(Value::as_str).map(keycaps)),
+        "mouse_drag" if s("do").is_some() => match s("do").unwrap_or_default().to_lowercase().replace(['_', '-'], " ").trim() {
+            "go on" => "Go on with the drag".into(),
+            "put back" => "Put back what was dragged".into(),
+            _ => "Let go of what is dragged".into(),
+        },
         "mouse_drag" | "drag_native" => match (on, s("to").map(words)) {
             (Some(a), Some(b)) => format!("Drag {a} to {b}"),
             (a, _) => with("Drag", a.or(between)),
@@ -748,6 +753,7 @@ mod tests {
         assert_eq!(said("send_keys", json!({"keys": "ArrowUp Control+a Enter"})), "Press ↑ Ctrl+A Enter");
         assert_eq!(said("key_press", json!({"key": "Escape"})), "Press Esc");
         assert_eq!(said("drag_native", json!({"target": "Card", "to": "Done"})), "Drag \"Card\" to \"Done\"");
+        assert_eq!(said("drag", json!({"do": "put back"})), "Put back what was dragged");
         assert_eq!(said("state", json!({})), "Look at the page");
         assert_eq!(said("batch", json!({"steps": [{"action": "click", "params": {"target": "A"}}, {"action": "go_back"}]})), "Click \"A\", Go back");
         // What was typed may be a secret.

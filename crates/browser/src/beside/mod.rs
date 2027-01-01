@@ -403,6 +403,11 @@ const LEAVES_ALONE: &[&str] = &[
     "batch", "act",
 ];
 
+/// Whether `action` changes nothing on a page.
+pub fn leaves_alone(action: &str) -> bool {
+    LEAVES_ALONE.contains(&action)
+}
+
 /// Why `action` is not done now: the person is in the tab it is for, or was
 /// since the agent last looked at it. The tab is theirs then.
 pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Option<String> {

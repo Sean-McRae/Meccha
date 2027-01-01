@@ -134,21 +134,21 @@ impl Agent {
         self.hub.call(&self.me, &json!({"action": action, "params": params})).await
     }
 
-    async fn go(&self, path: &str) -> String {
+    pub(super) async fn go(&self, path: &str) -> String {
         let r = self.call("navigate", json!({"url": format!("{}{path}", self.base)})).await;
         assert!(!r.is_error, "{}", r.output);
         r.output
     }
 
     /// The reply of a call that must succeed.
-    async fn ok(&self, action: &str, params: Value) -> String {
+    pub(super) async fn ok(&self, action: &str, params: Value) -> String {
         let r = self.call(action, params).await;
         assert!(!r.is_error, "{action}: {}", r.output);
         r.output
     }
 
     /// The reply of a call that must fail.
-    async fn no(&self, action: &str, params: Value) -> String {
+    pub(super) async fn no(&self, action: &str, params: Value) -> String {
         let r = self.call(action, params).await;
         assert!(r.is_error, "{action} should have failed: {}", r.output);
         r.output

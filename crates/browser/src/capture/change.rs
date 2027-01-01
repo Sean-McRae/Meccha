@@ -126,11 +126,16 @@ impl<'a> Lookout<'a> {
     }
 
     pub async fn look(&self) -> Result<Pixels, ActionError> {
+        let png = self.raw().await?;
+        img::open(&png).map(|o| o.rgb()).map_err(|e| ActionError::new(e.type_name, e.message))
+    }
+
+    /// The same as a PNG.
+    pub async fn raw(&self) -> Result<Vec<u8>, ActionError> {
         let [x, y, w, h] = self.region;
         // A clip counts from the top of the document.
         let clip = json!({"x": x + self.scroll.0, "y": y + self.scroll.1, "width": w, "height": h, "scale": 1});
-        let png = capture(self.page, json!({"format": "png", "clip": clip})).await?;
-        img::open(&png).map(|o| o.rgb()).map_err(|e| ActionError::new(e.type_name, e.message))
+        capture(self.page, json!({"format": "png", "clip": clip})).await
     }
 }
 

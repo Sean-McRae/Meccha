@@ -18,6 +18,8 @@ use super::super::capture::change::{change, mean, Lookout};
 use super::super::capture::shot::ScreenshotAction;
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
 use super::ground::Ground;
+use super::hands::{list_told, part_of, Hands, HELD};
+use super::drag;
 use super::frames::synthetic_entry;
 use super::keys::{key_down, key_hold, key_press, key_up, type_paced};
 use super::mouse::{drag_native, mouse_click, mouse_down, mouse_drag, mouse_hold, mouse_move, mouse_up, mouse_wheel, TargetArgs};
@@ -323,7 +325,7 @@ pub const MOUSE_UP_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-pub const MOUSE_DRAG_DESCRIPTION: &str = "Drag between two points, each an indexed element (index1/index2), coords (x1,y1 / x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair for a target inside a cross-origin frame the indexed DOM cannot enumerate (e.g. a drag source/target that only has mouse handlers, not a click listener, so it is correctly absent from the click-indexed list -- same resolver mouse_click/mouse_down/mouse_up already use for this, see GET /frames for frame_id), with intermediate moves. For drag-drop AND game swipes. The drag itself travels a human-like curved path by default; straight=True keeps the old fixed-`steps` straight-line interpolation (still needed if a drop target only responds to perfectly steady dragover events). modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held. What the page itself lets be dragged (draggable cards, links, pictures) is dragged and dropped for real, with the data the page gave it.";
+pub const MOUSE_DRAG_DESCRIPTION: &str = "Drag between two points, each an indexed element (index1/index2), coords (x1,y1 / x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair for a target inside a cross-origin frame the indexed DOM cannot enumerate (e.g. a drag source/target that only has mouse handlers, not a click listener, so it is correctly absent from the click-indexed list -- same resolver mouse_click/mouse_down/mouse_up already use for this, see GET /frames for frame_id), with intermediate moves. For drag-drop AND game swipes. The drag itself travels a human-like curved path by default; straight=True keeps the old fixed-`steps` straight-line interpolation (still needed if a drop target only responds to perfectly steady dragover events). modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held. What the page itself lets be dragged (draggable cards, links, pictures) is dragged and dropped for real, with the data the page gave it. A drag that stands still, because the person wrote in the middle of it, takes only do: go on, put back, or drop (let go where it is).";
 pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, true, Some("null")),
     p("y1", ParamKind::Int, true, Some("null")),
@@ -338,6 +340,7 @@ pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("selector2", ParamKind::Str, true, Some("null")),
     p("straight", ParamKind::Bool, false, Some("false")),
     p("modifiers", ParamKind::List, true, Some("null")),
+    p("do", ParamKind::Str, true, Some("null")),
 ];
 
 pub const DRAG_NATIVE_DESCRIPTION: &str = "REAL HTML5 drag-and-drop (spec #46) between two points, each an indexed element (index1/index2), coords (x1,y1/x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair -- same target resolver mouse_drag uses, see GET /frames. mouse_drag does the same where the page starts a drag of its own; this one also sends the drag events where it starts none. It drives Chromium's own HTML5 drag machinery via CDP Input.setInterceptDrags + Input.dispatchDragEvent, with a synthesized DataTransfer (one text/plain item) fed into every dragEnter/dragOver/drop -- for draggable=\"true\" sources and drop zones that only respond to the real drag event family. steps (default 10) is the number of intermediate dragOver points between the two ends. Interception is always disabled again before returning, including on failure, so it is never left armed.";
@@ -776,8 +779,11 @@ pub async fn wait_for_visual_change(
     let first = on.look().await?;
     let start = Instant::now();
     let mut seen = None;
+    let hands = ctx.state.ext::<Hands>();
     while seen.is_none() && start.elapsed() < timeout {
-        tokio::time::sleep(Duration::from_millis(poll_ms.max(20) as u64)).await;
+        if hands.nap(Duration::from_millis(poll_ms.max(20) as u64)).await {
+            return Ok(ActionResult::content(format!("{HELD} Nothing had changed after {:.1} s of waiting.", start.elapsed().as_secs_f64())));
+        }
         seen = change(&first, &on.look().await?, on.region, threshold.clamp(1, 255) as u8);
     }
     let elapsed_ms = py_round_int(start.elapsed().as_secs_f64() * 1000.0);
@@ -804,7 +810,8 @@ pub async fn wait_for_visual_change(
 /// (the same path a lone /act takes), aborting on the first failing step.
 /// `fast=true` forces `straight=true` on WindMouse actions. A step
 /// `timeout` that is truthy is passed through (`None` = the dispatcher's
-/// 60 s default). `{ok, steps: [{action, ...body}, ...]}`.
+/// 60 s default). `{ok, steps: [{action, ...body}, ...]}`, and `held` where
+/// the hands were held between two of them.
 pub async fn batch(ctx: &ActionCtx, steps: &[Value], fast: bool) -> Result<ActionResult, ActionError> {
     let Some(dispatch) = ctx.dispatch.clone() else {
         return Err(ActionError::runtime("batch is unavailable: no step dispatcher was wired up"));
@@ -818,7 +825,13 @@ pub async fn batch(ctx: &ActionCtx, steps: &[Value], fast: bool) -> Result<Actio
 /// what the steps left cannot have reckoned with (see [`Ground`]).
 pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool, mut ground: Option<(&DaemonState, Ground)>) -> Result<ActionResult, ActionError> {
     let mut results: Vec<Value> = Vec::new();
+    let hands = ground.as_ref().map(|(state, _)| state.ext::<Hands>());
+    let mut held = None;
     for step in steps {
+        if hands.as_ref().is_some_and(|h| h.held()) {
+            held = Some(list_told(results.len(), None, steps.len()));
+            break;
+        }
         let Value::Object(step) = step else {
             return Err(ActionError::new(
                 "AttributeError",
@@ -861,13 +874,23 @@ pub async fn batch_with(dispatch: &dyn ActDispatch, steps: &[Value], fast: bool,
                 entry.insert(k, v);
             }
         }
+        let part = entry.get("extracted_content").and_then(Value::as_str).and_then(part_of).map(str::to_string);
         results.push(Value::Object(entry));
         if !ok {
             break;
         }
+        // One that was ended on its way, and there may be no more after it.
+        if let Some(part) = part {
+            held = Some(list_told(results.len() - 1, Some(&part), steps.len()));
+            break;
+        }
     }
-    let ok = results.len() == steps.len() && results.iter().all(|r| r.get("ok").is_some_and(truthy));
-    Ok(ActionResult::content(py_json(&json!({"ok": ok, "steps": results}))))
+    let fine = results.iter().all(|r| r.get("ok").is_some_and(truthy));
+    let ok = fine && (results.len() == steps.len() || held.is_some());
+    Ok(ActionResult::content(py_json(&match held {
+        Some(said) => json!({"ok": ok, "held": said, "steps": results}),
+        None => json!({"ok": ok, "steps": results}),
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +957,9 @@ run_fn!(run_mouse_up, |ctx, a| {
     .await
 });
 run_fn!(run_mouse_drag, |ctx, a| {
+    if let Some(word) = a.str("do") {
+        return drag::told(ctx, word).await;
+    }
     mouse_drag(
         ctx,
         &a.target("x1", "y1", "index1", "frame_id1", "selector1"),

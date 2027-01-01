@@ -19,6 +19,7 @@ use crate::browser::control::act::{action_docs, registry};
 use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request, Response, ROUTES};
+use crate::browser::input::hands::{let_go_told, Hands};
 use crate::browser::net::{self, Provenance};
 use crate::pilot::press::Judged;
 use crate::pilot::OWN;
@@ -90,7 +91,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("mouse_down", "x,y,button"),
     ("mouse_up", "x,y,button"),
     ("mouse_hold", "x,y,index,seconds,button"),
-    ("mouse_drag", "x1,y1,x2,y2"),
+    ("mouse_drag", "x1,y1,x2,y2 | do"),
     ("drag_native", "x1,y1,x2,y2"),
     ("mouse_wheel", "x,y,dx,dy"),
     ("touch_swipe", "x1,y1,x2,y2"),
@@ -182,6 +183,8 @@ pub struct Hub {
     told_of_rest: Mutex<std::collections::HashSet<String>>,
     /// Where every client has cookies of its own.
     apart: Option<Mutex<Places>>,
+    /// Who sees to what a client's last call left down ([`Care`]).
+    cares: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 /// A call as it was judged: when it was first looked at, and last.
@@ -296,10 +299,22 @@ pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserIn
 }
 
 /// The agent of this session lets go of the keys and the button it holds
-/// down in any page. What others hold there stays down.
+/// down in any page. What others hold there stays down. What it drags is put
+/// back, not dropped where it is.
 pub(crate) fn let_go(session_id: &str) {
-    if let Some(inst) = open_hub(session_id).and_then(|h| h.state().instance()).filter(|i| i.is_alive()) {
-        inst.cdp().let_go(&client_id_for(session_id));
+    let Some(hub) = open_hub(session_id) else { return };
+    let Some(inst) = hub.state().instance().filter(|i| i.is_alive()) else { return };
+    let client = Client::for_session(session_id);
+    let holds = hub.state().ext::<Hands>().holds(&client.id);
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) if holds => {
+            inst.cdp().let_go_keys(&client.id);
+            rt.spawn(async move {
+                hub.rests(&client, true).await;
+                inst.cdp().let_go(&client.id);
+            });
+        }
+        _ => inst.cdp().let_go(&client.id),
     }
 }
 
@@ -371,6 +386,7 @@ impl Hub {
         Arc::new(Hub {
             daemon,
             tabs: Mutex::new(HashMap::new()),
+            cares: Mutex::default(),
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
@@ -617,6 +633,8 @@ impl Hub {
             }
         }
         let _turn = self.turn.lock().await;
+        let hands = self.state().ext::<Hands>();
+        let _mine = hands.begin(&client.id);
         let may = rights.map(|r| {
             net::files::allow(self.state(), r.files);
             r.acts
@@ -667,6 +685,10 @@ impl Hub {
         };
         // What nobody asked for but everybody has to know, whatever the call.
         let mut told: Vec<String> = reopened.into_iter().collect();
+        if hands.held() {
+            told.extend(self.let_go(client, &hands).await);
+        }
+        told.extend(hands.told(&client.id));
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
             told.extend(inst.cdp().together().news(&client.id));
@@ -695,6 +717,37 @@ impl Hub {
         reply.looked = crate::pilot::looked(self.state());
         meccha_browser::capture::rest::rest(self.state()).await;
         reply
+    }
+
+    /// The person has written, or stopped the agent, between two calls.
+    pub(crate) async fn rests(self: &Arc<Self>, client: &Client, stopped: bool) {
+        let _turn = self.turn.lock().await;
+        let hands = self.state().ext::<Hands>();
+        let _mine = hands.begin(&client.id);
+        let Some(inst) = self.state().instance() else { return };
+        inst.cdp().together().turn(&client.id);
+        if let Some(said) = self.let_go(client, &hands).await {
+            hands.tell(&client.id, format!("({said})"));
+        }
+        if stopped {
+            hands.put_back(self.state(), &client.id, "when the person stopped you").await;
+        }
+    }
+
+    /// The person has written: no key stays down, and a button the agent had
+    /// left down stands as a drag does.
+    async fn let_go(self: &Arc<Self>, client: &Client, hands: &Arc<Hands>) -> Option<String> {
+        let mut names = Vec::new();
+        for (name, params) in hands.take_keys() {
+            self.answer(client, &Call { action: "key_up".into(), params, timeout: None }, true).await;
+            crate::pilot::film::let_go(self.state(), &name);
+            names.push(name);
+        }
+        let mut said: Vec<String> = meccha_browser::input::drag::button_stands(self.state()).await.into_iter().collect();
+        if !names.is_empty() {
+            said.insert(0, let_go_told(&names));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// Run the call in the live session.
@@ -755,6 +808,16 @@ impl Hub {
         if let Some(just) = just {
             return just;
         }
+        // A drag that stands is let go where the word that is said to it leads.
+        let mut led = call.clone();
+        if let Some(to) = call.params.get("do").and_then(Value::as_str).and_then(|word| self.state().ext::<Hands>().stands(client, word)) {
+            // Put back, it presses nothing.
+            if to[..2] == to[2..] {
+                led.action = "mouse_move".into();
+            }
+            led.params.extend(["x1", "y1", "x2", "y2"].into_iter().zip(to).map(|(k, v)| (k.to_string(), json!(v))));
+        }
+        let call = &led;
         let tab = self.tab_of(client);
         let seen = tab.as_deref().map(|t| crate::pilot::press::Known::of(self.state(), t)).unwrap_or_default();
         let asked = tab.as_ref().and_then(|tab| {
@@ -850,6 +913,8 @@ impl Hub {
     /// A subagent finished: close its tab and revoke its co-driver seat.
     pub async fn release(&self, client_id: &str) {
         let _turn = self.turn.lock().await;
+        // Before its hands are emptied: it is not let go where it stands.
+        self.state().ext::<Hands>().put_back(self.state(), client_id, "at the end").await;
         crate::pilot::order::forget(self.state(), client_id).await;
         if let Some(inst) = self.state().instance() {
             inst.cdp().leaves(client_id);
@@ -1582,7 +1647,27 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !parse_call(input).is_ok_and(|c| looks_only(&c)) {
         super::record::acts(&ctx.session_id);
     }
-    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
+    let care = Care::new(ctx, &hub, &client);
+    let asks = hub.state().ext::<Hands>().asks(&client.id);
+    let waits = parse_call(input).is_ok_and(|c| inner(&c).filter(|_| c.action == "act").unwrap_or(c).action == "wait");
+    let call = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) })));
+    tokio::pin!(call);
+    // What the person writes meanwhile ends what goes on where it is; the
+    // answer says how far it came. A colleague ends only what merely waits.
+    let reply = tokio::select! {
+        biased;
+        () = crate::agent::person_wrote(ctx) => {
+            asks.hold();
+            call.as_mut().await
+        }
+        () = others_wrote(ctx), if waits => {
+            asks.call();
+            call.as_mut().await
+        }
+        reply = &mut call => reply,
+    };
+    drop(asks);
+    care.goes_on();
     note_provenance(ctx, input, &reply);
     note_pages(ctx, &reply);
     let (picture, failed) = (reply.image_path.clone(), reply.is_error);
@@ -1617,6 +1702,78 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.output.push_str(crate::kept::in_a_step(input).unwrap_or_default());
     out
+}
+
+/// Until a colleague has written or is done.
+async fn others_wrote(ctx: &ToolContext) {
+    while !crate::agent::others_wait(ctx) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What a call left down (a key, a button, a drag that stands) is seen to when
+/// the person writes or stops the agent, also while the agent thinks. Dropped
+/// before it is told that the call ended, it takes that for a stop.
+struct Care {
+    ctx: ToolContext,
+    hub: Arc<Hub>,
+    client: Client,
+    ended: bool,
+}
+
+impl Care {
+    fn new(ctx: &ToolContext, hub: &Arc<Hub>, client: &Client) -> Care {
+        // This call sees to it itself.
+        if let Some(watch) = hub.cares.lock().unwrap().remove(&client.id) {
+            watch.abort();
+        }
+        Care { ctx: ctx.clone(), hub: hub.clone(), client: client.clone(), ended: false }
+    }
+
+    fn goes_on(mut self) {
+        self.ended = true;
+        let hands = self.hub.state().ext::<Hands>();
+        if !hands.holds(&self.client.id) {
+            return;
+        }
+        let (ctx, hub, client) = (self.ctx.clone(), self.hub.clone(), self.client.clone());
+        // Only the agent a person talks to can be stopped between two calls.
+        let turn = crate::input::active_session().filter(|_| ctx.depth == 0);
+        let stopped = async move {
+            match turn {
+                Some(turn) => turn.wait_interrupt().await,
+                None => std::future::pending().await,
+            }
+        };
+        let watch = tokio::spawn(async move {
+            tokio::pin!(stopped);
+            let stop = tokio::select! {
+                biased;
+                () = &mut stopped => true,
+                () = crate::agent::person_wrote(&ctx) => false,
+            };
+            // It is done to its end, also when the next call begins.
+            let rests = |stop: bool| {
+                let (hub, client) = (hub.clone(), client.clone());
+                tokio::spawn(async move { hub.rests(&client, stop).await })
+            };
+            let _ = rests(stop).await;
+            // A drag that stands from now on is put back when it is stopped.
+            if !stop && hands.holds(&client.id) {
+                stopped.await;
+                let _ = rests(true).await;
+            }
+        });
+        self.hub.cares.lock().unwrap().insert(self.client.id.clone(), watch.abort_handle());
+    }
+}
+
+impl Drop for Care {
+    fn drop(&mut self) {
+        let (false, Ok(rt)) = (self.ended, tokio::runtime::Handle::try_current()) else { return };
+        let (hub, client) = (self.hub.clone(), self.client.clone());
+        rt.spawn(async move { hub.rests(&client, true).await });
+    }
 }
 
 /// The local files the browser opens for this agent: those in its working

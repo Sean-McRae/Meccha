@@ -66,6 +66,9 @@ struct Mouse {
     session: String,
     button: String,
     at: (Value, Value),
+    /// It is a drag that stands still until its agent decides: the end of the
+    /// call does not let go of it ([`super::drag`]).
+    stands: bool,
 }
 
 #[derive(Default)]
@@ -222,7 +225,15 @@ impl Together {
             let had = |method: &str, code: &str| held.iter().any(|u| u.tab == *tab && u.method == method && code_of(&u.params) == code);
             t.keys.iter_mut().filter(|k| !had(KEY, &k.code)).for_each(|k| k.by.retain(|b| *b != hand));
             t.keys.retain(|k| !k.by.is_empty());
-            t.mouse = t.mouse.take().filter(|m| m.by != hand || had(MOUSE, ""));
+            t.mouse = t.mouse.take().filter(|m| m.stands || m.by != hand || had(MOUSE, ""));
+        }
+    }
+
+    /// The button that is down in this tab stays down after the call, or is in
+    /// the hands of its agent again.
+    pub(crate) fn stands(&self, tab: &str, stands: bool) {
+        if let Some(m) = self.lock().tabs.get_mut(tab).and_then(|t| t.mouse.as_mut()) {
+            m.stands = stands;
         }
     }
 
@@ -282,7 +293,7 @@ impl Tab {
             }
             (MOUSE, "mousePressed") => {
                 let at = (params["x"].clone(), params["y"].clone());
-                self.mouse = Some(Mouse { by: hand.clone(), session: session.into(), button: word(&params, "button").into(), at });
+                self.mouse = Some(Mouse { by: hand.clone(), session: session.into(), button: word(&params, "button").into(), at, stands: false });
                 (Goes::On(params), None)
             }
             (MOUSE, "mouseReleased") => {

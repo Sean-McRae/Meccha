@@ -20,7 +20,7 @@
 pub mod aim;
 mod board;
 mod chooser;
-mod film;
+pub(crate) mod film;
 mod goes;
 pub mod order;
 pub mod hide;
@@ -40,6 +40,7 @@ use crate::browser::pyfmt::truthy;
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::traits::{EnhancedNode, IndexSource};
 use crate::browser::actions::builtin::click::{Watched, LEFT};
+use crate::browser::input::hands::{Hands, HELD};
 use crate::browser::input::heard::{AtOnce, Meant, MOVED, MOVED_ON, UNANSWERED};
 use crate::tools::browser::{Call, Reply};
 use page::{Change, Line, View};
@@ -647,7 +648,7 @@ impl Drive<'_> {
             }
         }
         match call.action.as_str() {
-            "wait" => self.wait(&call).await,
+            "wait" => self.wait_or_held(&call).await,
             "find_text" => self.find_text(&call).await,
             "scroll" => self.scroll(&call).await,
             "select_dropdown" => self.select(&call, notes).await,
@@ -774,6 +775,18 @@ impl Drive<'_> {
         let [(id, _)] = new.as_slice() else { return None };
         let tab = crate::browser::session::tab_id(id);
         self.send(&Call { action: "switch".into(), params: json!({"tab_id": tab}).as_object().cloned().unwrap_or_default(), timeout: None }).await.ok.then_some(tab)
+    }
+
+    /// [`Self::wait`], which ends when the person writes, and when an agent
+    /// this one works with does or is done: only time passes here.
+    async fn wait_or_held(&self, call: &Call) -> Outcome {
+        let (hands, from) = (self.state.ext::<Hands>(), Instant::now());
+        tokio::select! {
+            biased;
+            o = self.wait(call) => o,
+            () = hands.until_held() => Outcome::done(format!("{HELD} The wait ended after {:.1} s.", from.elapsed().as_secs_f64())),
+            () = hands.until_called() => Outcome::done(format!("The wait ended after {:.1} s: an agent you work with wrote to you or is done, and that follows. Call wait again if it still matters.", from.elapsed().as_secs_f64())),
+        }
     }
 
     /// `wait`: for something to appear or go, for the page or a part of it to
@@ -966,6 +979,8 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
 
 #[cfg(test)]
 mod hard;
+#[cfg(test)]
+mod held;
 #[cfg(test)]
 mod moving;
 #[cfg(test)]

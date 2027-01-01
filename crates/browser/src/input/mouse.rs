@@ -17,6 +17,8 @@ use super::stealth_timer::report_stealth_delay;
 use super::targeting::{cdp_for, resolve_target_ctx, send};
 use super::windmouse::{tick_delay, wind_mouse_path};
 use super::keys::MAX_HOLD_SECONDS;
+use super::drag::{Before, Drag, Grip};
+use super::hands::{Hands, HELD};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -96,7 +98,7 @@ pub(super) async fn mouse_event(cdp: &super::super::cdp::CdpClient, sid: &str, p
     send(cdp, "Input.dispatchMouseEvent", params, Some(sid)).await.map(|_| ())
 }
 
-async fn sleep_s(s: f64) {
+pub(super) async fn sleep_s(s: f64) {
     if s > 0.0 && s.is_finite() {
         tokio::time::sleep(Duration::from_secs_f64(s)).await;
     }
@@ -143,6 +145,7 @@ pub async fn move_to(
         .await?;
     }
     set_mouse_pos(ctx, ex, ey);
+    ctx.state.ext::<Hands>().button_at(ex.f(), ey.f());
     Ok(())
 }
 
@@ -222,7 +225,7 @@ pub async fn mouse_click(
 
 /// Whether the button that is down now was taken by what was meant. If not,
 /// it is let go again, of which the page hears as little.
-async fn came(cdp: &super::super::cdp::CdpClient, sid: &str, heard: &Option<Heard>, button: &str, x: PyNum, y: PyNum) -> Result<(), ActionError> {
+pub(super) async fn came(cdp: &super::super::cdp::CdpClient, sid: &str, heard: &Option<Heard>, button: &str, x: PyNum, y: PyNum) -> Result<(), ActionError> {
     let Some(h) = heard else { return Ok(()) };
     let Err(why) = h.arrived().await else { return Ok(()) };
     let up = json!({"type": "mouseReleased", "x": x.to_json(), "y": y.to_json(), "button": button, "buttons": 0, "clickCount": 1});
@@ -257,6 +260,9 @@ pub async fn mouse_down(
     pressed(&ear, cx, cy).await?;
     // Whether it was a whole click is seen when it is let go.
     listening(&ctx.state, heard);
+    let at = (cx.f(), cy.f());
+    let button_name = BUTTON_BITS.iter().find(|(_, b)| *b == bit).map_or("left", |(n, _)| *n);
+    ctx.state.ext::<Hands>().button_down(Grip { hand: super::together::Hand { who: cdp.together().whose_turn(), order: false }, cdp: cdp.clone(), sid, frame: ctx.page.target_id().to_string(), button: button_name, mods, from: at, at, data: None });
     Ok(ActionResult::content(format!("mouse {button} down at ({cx},{cy})")))
 }
 
@@ -281,6 +287,7 @@ pub async fn mouse_up(
         json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    ctx.state.ext::<Hands>().button_up();
     let after = after(listening(&ctx.state, None)).await.map_err(ActionError::value)?;
     Ok(ActionResult::content(format!("mouse {button} up at ({cx},{cy}){after}")))
 }
@@ -312,102 +319,29 @@ pub async fn mouse_drag(
     let heard = listen(ctx, &cdp, &sid, from, sx.f(), sy.f(), true).await;
     // The end first: with the button down it is too late to wait for it.
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, mods).await?;
+    let before = (!straight).then(|| Before::take(&ctx.page));
     move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, sx, sy, 0, mods).await?;
-    let _along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
-    let mut hold = Hold::arm(&cdp, &sid, mods).await?;
-    let body = async {
-        mouse_event(
-            &cdp,
-            &sid,
-            json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": mods}),
-        )
-        .await?;
-        came(&cdp, &sid, &heard, "left", sx, sy).await?;
-        if straight {
-            for i in 1..=steps.max(2) {
-                hold.to(lerp(sx, ex, i, steps)?.to_json(), lerp(sy, ey, i, steps)?.to_json()).await?;
-            }
-        } else {
-            let mut dispatched = false;
-            for (px, py) in wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()) {
-                hold.to(json!(px), json!(py)).await?;
-                let delay = tick_delay();
-                sleep_s(delay).await;
-                report_stealth_delay(delay);
-                dispatched = true;
-            }
-            if !dispatched {
-                hold.to(ex.to_json(), ey.to_json()).await?;
-            }
-            set_mouse_pos(ctx, ex, ey);
-        }
-        hold.release(ex.to_json(), ey.to_json()).await
+    if ctx.state.ext::<Hands>().held() {
+        return Ok(ActionResult::content(NOT_PICKED_UP));
     }
-    .await;
-    hold.disarm().await?;
-    body?;
-    pressed(&ear, sx, sy).await?;
-    let took = if hold.data.is_some() { "; the page took it as its own drag and drop" } else { "" };
-    Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey}){took}")))
+    let way: Result<Vec<_>, ActionError> = if straight {
+        (1..=steps.max(2)).map(|i| Ok((lerp(sx, ex, i, steps)?, lerp(sy, ey, i, steps)?, 0.0))).collect()
+    } else {
+        let mut way: Vec<(PyNum, PyNum, f64)> = wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()).into_iter().map(|(x, y)| (PyNum::Int(x), PyNum::Int(y), tick_delay())).collect();
+        if way.is_empty() {
+            way.push((ex, ey, 0.0));
+        }
+        Ok(way)
+    };
+    let along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
+    let drag = Drag::press(ctx, &cdp, &sid, mods, (sx, sy), (ex, ey), heard, ear, before).await?;
+    drop(along);
+    drag.along(way?, !straight).carry(ctx).await
 }
 
-/// A button held down while the pointer moves. What the page lets be dragged
-/// (a `draggable` card, a link, a picture) the browser drags itself: it sends
-/// no more mouse events then, and with a window the system would take the
-/// drag over. So the drag is caught where it starts and carried to its end.
-struct Hold<'a> {
-    cdp: &'a super::super::cdp::CdpClient,
-    sid: &'a str,
-    mods: i64,
-    events: super::super::cdp::EventStream,
-    /// What the page put into its drag, once it has started one.
-    data: Option<Value>,
-}
-
-impl<'a> Hold<'a> {
-    async fn arm(cdp: &'a super::super::cdp::CdpClient, sid: &'a str, mods: i64) -> Result<Hold<'a>, ActionError> {
-        let events = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.to_string()));
-        send(cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(sid)).await?;
-        Ok(Hold { cdp, sid, mods, events, data: None })
-    }
-
-    async fn disarm(&self) -> Result<(), ActionError> {
-        send(self.cdp, "Input.setInterceptDrags", json!({"enabled": false}), Some(self.sid)).await.map(|_| ())
-    }
-
-    async fn drag(&self, kind: &str, x: &Value, y: &Value) -> Result<(), ActionError> {
-        let event = json!({"type": kind, "x": x, "y": y, "data": self.data, "modifiers": self.mods});
-        send(self.cdp, "Input.dispatchDragEvent", event, Some(self.sid)).await.map(|_| ())
-    }
-
-    async fn to(&mut self, x: Value, y: Value) -> Result<(), ActionError> {
-        if self.data.is_some() {
-            return self.drag("dragOver", &x, &y).await;
-        }
-        mouse_event(self.cdp, self.sid, json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1, "modifiers": self.mods})).await?;
-        self.data = self.events.try_recv().and_then(|e| e.params.get("data").cloned());
-        if self.data.is_some() {
-            self.drag("dragEnter", &x, &y).await?;
-        }
-        Ok(())
-    }
-
-    async fn release(&mut self, x: Value, y: Value) -> Result<(), ActionError> {
-        if self.data.is_none() {
-            // One that started with the last move.
-            self.data = self.events.wait_for(Duration::from_millis(30), |_| true).await.ok().flatten().and_then(|e| e.params.get("data").cloned());
-            if self.data.is_some() {
-                self.drag("dragEnter", &x, &y).await?;
-            }
-        }
-        if self.data.is_some() {
-            self.drag("dragOver", &x, &y).await?;
-            self.drag("drop", &x, &y).await?;
-        }
-        mouse_event(self.cdp, self.sid, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1, "modifiers": self.mods})).await
-    }
-}
+/// The person wrote before the button went down.
+const NOT_PICKED_UP: &str = "Held: the person wrote. Nothing was picked up yet";
 
 /// What the page put into its drag (`dataTransfer.setData` and the rest),
 /// as Chromium hands it over when the drag starts; `None` when no drag
@@ -437,95 +371,27 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     let heard = listen(ctx, &cdp, &sid, from, start.cx.f(), start.cy.f(), true).await;
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, 0).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, start.cx, start.cy, 0, 0).await?;
-    let steps = steps.max(2);
-    let _along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
-    let mut drags = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.clone()));
-    let mut own = false;
-    send(&cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(&sid)).await?;
-    let body = async {
-        mouse_event(
-            &cdp,
-            &sid,
-            json!({"type": "mouseMoved", "x": sx.to_json(), "y": sy.to_json(), "buttons": 0, "modifiers": 0}),
-        )
-        .await?;
-        mouse_event(
-            &cdp,
-            &sid,
-            json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": 0}),
-        )
-        .await?;
-        came(&cdp, &sid, &heard, "left", sx, sy).await?;
-        let dirx = if ex.f() >= sx.f() { 1 } else { -1 };
-        let diry = if ey.f() >= sy.f() { 1 } else { -1 };
-        let (mx, my) = (sx.py_add(PyNum::Int(dirx * 15)), sy.py_add(PyNum::Int(diry * 15)));
-        for i in 1..=3 {
-            let px = lerp(sx, mx, i, 3)?;
-            let py = lerp(sy, my, i, 3)?;
-            mouse_event(
-                &cdp,
-                &sid,
-                json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "button": "left", "buttons": 1, "modifiers": 0}),
-            )
-            .await?;
-            sleep_s(0.03).await;
-        }
-        let data = match intercepted(&mut drags).await {
-            Some(d) => {
-                own = true;
-                d
-            }
-            None => drag_data(),
-        };
-        send(
-            &cdp,
-            "Input.dispatchDragEvent",
-            json!({"type": "dragEnter", "x": mx.to_json(), "y": my.to_json(), "data": data, "modifiers": 0}),
-            Some(&sid),
-        )
-        .await?;
-        for i in 1..=steps {
-            let px = lerp(sx, ex, i, steps)?;
-            let py = lerp(sy, ey, i, steps)?;
-            // What follows the mouse is moved by the mouse.
-            if !own {
-                let held = json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "button": "left", "buttons": 1, "modifiers": 0});
-                mouse_event(&cdp, &sid, held).await?;
-            }
-            send(
-                &cdp,
-                "Input.dispatchDragEvent",
-                json!({"type": "dragOver", "x": px.to_json(), "y": py.to_json(), "data": data, "modifiers": 0}),
-                Some(&sid),
-            )
-            .await?;
-        }
-        send(
-            &cdp,
-            "Input.dispatchDragEvent",
-            json!({"type": "drop", "x": ex.to_json(), "y": ey.to_json(), "data": data, "modifiers": 0}),
-            Some(&sid),
-        )
-        .await?;
-        mouse_event(
-            &cdp,
-            &sid,
-            json!({"type": "mouseReleased", "x": ex.to_json(), "y": ey.to_json(), "button": "left", "buttons": 0, "clickCount": 1, "modifiers": 0}),
-        )
-        .await
+    if ctx.state.ext::<Hands>().held() {
+        return Ok(ActionResult::content(NOT_PICKED_UP));
     }
-    .await;
-    // `finally:` an error here replaces the body's, as in Python.
-    send(&cdp, "Input.setInterceptDrags", json!({"enabled": false}), Some(&sid)).await?;
-    body?;
-    pressed(&ear, sx, sy).await?;
-    set_mouse_pos(ctx, ex, ey);
-    Ok(ActionResult::content(py_json(&json!({
-        "from": [sx.to_json(), sy.to_json()],
-        "to": [ex.to_json(), ey.to_json()],
-        "steps": steps,
-        "page_started_drag": own,
-    }))))
+    let steps = steps.max(2);
+    let way: Result<Vec<_>, ActionError> = (1..=steps).map(|i| Ok((lerp(sx, ex, i, steps)?, lerp(sy, ey, i, steps)?, 0.0))).collect();
+    let along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
+    mouse_event(&cdp, &sid, json!({"type": "mouseMoved", "x": sx.to_json(), "y": sy.to_json(), "buttons": 0, "modifiers": 0})).await?;
+    let mut drag = Drag::press(ctx, &cdp, &sid, 0, (sx, sy), (ex, ey), heard, ear, None).await?;
+    drop(along);
+    let dirx = if ex.f() >= sx.f() { 1 } else { -1 };
+    let diry = if ey.f() >= sy.f() { 1 } else { -1 };
+    let (mx, my) = (sx.py_add(PyNum::Int(dirx * 15)), sy.py_add(PyNum::Int(diry * 15)));
+    for i in 1..=3 {
+        drag.pull((lerp(sx, mx, i, 3)?, lerp(sy, my, i, 3)?)).await?;
+        sleep_s(0.03).await;
+    }
+    let data = match drag.drags() {
+        Some(events) => intercepted(events).await,
+        None => None,
+    };
+    drag.native(steps, data, drag_data(), (mx, my)).await?.along(way?, false).carry(ctx).await
 }
 
 /// Approach on the same curve, press, hold dead still
@@ -556,7 +422,7 @@ pub async fn mouse_hold(
     .await?;
     let secs = PyNum::py_min(PyNum::py_max(seconds, PyNum::Int(0)), PyNum::Int(MAX_HOLD_SECONDS));
     let start = Instant::now();
-    sleep_s(secs.f()).await;
+    let early = ctx.state.ext::<Hands>().nap(Duration::try_from_secs_f64(secs.f()).unwrap_or_default()).await;
     let held = start.elapsed().as_secs_f64();
     report_stealth_delay(held);
     mouse_event(
@@ -570,6 +436,9 @@ pub async fn mouse_hold(
         h.arrived().await.map_err(ActionError::value)?;
     }
     pressed(&ear, cx, cy).await?;
+    if early {
+        return Ok(ActionResult::content(format!("{HELD} The button was let go at ({cx},{cy}) after {held:.1} of {secs} s.")));
+    }
     Ok(ActionResult::content(py_json(&json!({
         "held": py_round(held, 3),
         "x": cx.to_json(),

@@ -15,6 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
+use crate::input::hands::{typed_told, Hands};
 use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, MOVED, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
@@ -94,6 +95,9 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         if secret {
             crate::input::secret::typed(&ctx.state, &text);
         }
+        if let Some(held) = metadata.as_ref().and_then(|m| m.get(HOW_FAR)).and_then(Value::as_str) {
+            return Ok(ActionResult::content(held));
+        }
         let quoted = |t: &str| if secret { DOTS.to_string() } else { format!("'{t}'") };
         let mut msg = format!("Typed {}", quoted(&text));
         let actual = metadata.as_mut().and_then(|m| m.remove("actual_value"));
@@ -133,6 +137,14 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     }
 }
 
+/// Where the answer has how far a text came whose typing was held.
+const HOW_FAR: &str = "held";
+
+/// What [`type_to_page`] says, as an answer has it.
+fn how_far(typed: Option<usize>, text: &str) -> Option<Map<String, Value>> {
+    typed.map(|n| [(HOW_FAR.to_string(), json!(typed_told(n, text.chars().count())))].into_iter().collect())
+}
+
 /// Whether something has the keyboard.
 const FOCUS_JS: &str = "!!document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement";
 
@@ -144,7 +156,9 @@ async fn type_where_the_focus_is(ctx: &ActionCtx, text: &str) -> BuResult<Action
     }
     let page = &ctx.page;
     let heard = Heard::active(page.cdp(), &ctx.instance, page.session_id()).await;
-    type_guarded(ctx, text, &heard).await?;
+    if let Some(typed) = type_guarded(ctx, text, &heard).await? {
+        return Ok(ActionResult::content(typed_told(typed, text.chars().count())));
+    }
     let said = if secret { DOTS.to_string() } else { format!("'{text}'") };
     Ok(ActionResult::content(format!("Typed {said} where the focus was")))
 }
@@ -162,8 +176,7 @@ pub async fn on_type_text(
     clear: bool,
 ) -> BuResult<Option<Map<String, Value>>> {
     if node.backend_node_id == 0 {
-        type_to_page(ctx, text).await?;
-        return Ok(None);
+        return Ok(how_far(type_to_page(ctx, text).await?, text));
     }
     match input_text_element_node_impl(ctx, node, text, clear || text.is_empty()).await {
         Ok(m) => Ok(m),
@@ -181,8 +194,7 @@ pub async fn on_type_text(
             if heard.is_none() && matches!(node.tag.as_str(), "input" | "textarea") && !something_has_the_focus(page).await {
                 return Err(moved(format!("{MOVED}typed: nothing has the keyboard after a click on the field. Look at the page as it is now and decide")));
             }
-            type_guarded(ctx, text, &heard).await?;
-            Ok(None)
+            Ok(how_far(type_guarded(ctx, text, &heard).await?, text))
         }
     }
 }
@@ -198,19 +210,25 @@ fn moved(why: String) -> BuError {
 
 /// [`type_to_page`], where the listener keeps the text out of another field
 /// than the one that is meant.
-async fn type_guarded(ctx: &ActionCtx, text: &str, heard: &Option<Heard>) -> BuResult<()> {
-    type_to_page(ctx, text).await?;
-    match heard {
-        Some(h) => h.written(text.chars().count()).await.map_err(moved),
-        None => Ok(()),
+async fn type_guarded(ctx: &ActionCtx, text: &str, heard: &Option<Heard>) -> BuResult<Option<usize>> {
+    let typed = type_to_page(ctx, text).await?;
+    if let Some(h) = heard {
+        h.written(text.chars().count()).await.map_err(moved)?;
     }
+    Ok(typed)
 }
 
 /// browser-use: DefaultActionWatchdog._type_to_page
-pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
-    let r: BuResult<()> = async {
+///
+/// `Some`: the hands were held after so many characters.
+pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<Option<usize>> {
+    let hands = ctx.state.ext::<Hands>();
+    let r: BuResult<Option<usize>> = async {
         let (_, s) = focused_session(ctx).await?;
-        for c in text.chars() {
+        for (i, c) in text.chars().enumerate() {
+            if hands.held() {
+                return Ok(Some(i));
+            }
             if c == '\n' {
                 s.send(
                     "Input.dispatchKeyEvent",
@@ -228,7 +246,7 @@ pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
             }
             sleep(0.001).await;
         }
-        Ok(())
+        Ok(None)
     }
     .await;
     r.map_err(|e| BuError::exception(format!("Failed to type to page: {}", e.message())))
@@ -494,7 +512,12 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
             h.put_in().await.map_err(moved)?;
         }
     }
+    let (hands, mut held) = (ctx.state.ext::<Hands>(), None);
     for (i, c) in text.chars().enumerate().filter(|_| !at_once) {
+        if hands.held() {
+            held = Some(i);
+            break;
+        }
         if c == '\n' {
             s.send(
                 "Input.dispatchKeyEvent",
@@ -545,6 +568,9 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
         if !actual.is_null() {
             coords.get_or_insert_with(Map::new).insert("actual_value".into(), actual);
         }
+    }
+    if let Some(far) = how_far(held, text) {
+        return Ok(Some(far));
     }
     if clear {
         if let Some(m) = coords.as_mut() {
