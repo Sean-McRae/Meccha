@@ -217,7 +217,7 @@ pub async fn recover(ctx: &ToolContext, messages: &mut [Message]) -> Vec<String>
     for message in messages.iter() {
         for block in &message.content {
             if let Block::ToolUse { id, name, input } = block {
-                calls.insert(id.clone(), (name.clone(), crate::expect::without(name, input).into_owned()));
+                calls.insert(id.clone(), (name.clone(), input.clone()));
             }
         }
     }

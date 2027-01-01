@@ -77,7 +77,7 @@ fn what_was_done(messages: &[Message]) -> String {
             _ => None,
         })
         .map(|(name, input, came)| {
-            (format!("- {name} {}", crate::tools::truncate_text(&crate::expect::without(name, input).to_string(), OF_A_CALL)), came.trim())
+            (format!("- {name} {}", crate::tools::truncate_text(&input.to_string(), OF_A_CALL)), came.trim())
         })
         .collect();
     let told = |(call, came): &(String, &str), of: usize| format!("{call}\n  came back: {}", crate::tools::truncate_text(came, of).replace('\n', "\n  "));
@@ -184,8 +184,10 @@ impl Agent {
             return;
         }
         // At hand from the next step on: looked for first, it costs one.
-        self.state.loaded_tools.lock().unwrap().insert("AgentWait".into());
-        self.listed_tools.insert("AgentWait".into());
+        for name in ["AgentWait", crate::tools::tell::TOOL] {
+            self.state.loaded_tools.lock().unwrap().insert(name.into());
+            self.listed_tools.insert(name.into());
+        }
         self.push_harness_message(
             tx,
             format!("<others_join>\nFrom now on these work on this with you, and what each can bring:\n{}\nThey know the task and what you did, not what you think of it, and see it with their own eyes. They can be where you cannot, take a part, find your answer again without knowing it, and bring in others. Tell reaches them: say what you would be glad of, and what you find that changes their work. Go on meanwhile with what they do not do; what they find comes to you. What is closed to one of you may be open to another by its own rules; none of you takes what lies behind it from the keeper's files, program or memory. Hold no answer back for them: what you have and have checked goes to its place at once, and what they find after that is put right then.\n</others_join>", who.join("\n")),

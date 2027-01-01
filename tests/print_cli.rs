@@ -101,18 +101,12 @@ fn send(stream: &mut TcpStream, body: &str) {
 
 /// The binary with these arguments in a folder of its own, asking `url`.
 fn meccha(url: &str, args: &[&str]) -> (std::process::Output, tempfile::TempDir) {
-    meccha_trying(url, args, "")
-}
-
-/// The same, with remarks that are not measured yet.
-fn meccha_trying(url: &str, args: &[&str], remarks: &str) -> (std::process::Output, tempfile::TempDir) {
     let (config, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::write(config.path().join("config.json"), json!({"provider": {"protocol": "anthropic", "base_url": url, "model": "test", "auth": "none"}}).to_string()).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_meccha"))
         .args(args)
         .current_dir(work.path())
         .env("MECCHA_CONFIG_DIR", config.path())
-        .env("MECCHA_TRY_REMARK", remarks)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -134,29 +128,6 @@ fn a_prompt_runs_a_command_writes_a_file_and_answers() {
     if cfg!(windows) {
         assert!(bodies.recv().unwrap().contains("- Shell: "), "the model is told which shell it has");
     }
-}
-
-/// Not measured yet: the tools are as they were, and a call is what it was,
-/// unless it is asked for.
-#[test]
-fn a_call_says_what_it_should_show_only_where_that_is_tried() {
-    let sent = |remarks: &str| -> (Value, String) {
-        let (url, bodies) = model(vec![tool("Bash", json!({"command": "echo seven", "expect": "eight"})), text("Done.")]);
-        let (out, _work) = meccha_trying(&url, &["-p", "say it", "--dangerously-skip-permissions"], remarks);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let body = |asked: String| serde_json::from_str::<Value>(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
-        let first = body(bodies.recv().unwrap());
-        (first["tools"].clone(), body(bodies.recv().unwrap())["messages"].to_string())
-    };
-    let (plain, came) = sent("");
-    assert!(!plain.to_string().contains("What you expect to see") && came.contains("seven") && !came.contains("[You expected"), "{came}");
-    let (mut tools, came) = sent("expect");
-    assert!(came.contains("[You expected: eight]"), "{came}");
-    for tool in tools.as_array_mut().unwrap() {
-        let had = tool["input_schema"]["properties"].as_object_mut().and_then(|fields| fields.remove("expect"));
-        assert_eq!(had.is_some(), ["Bash", "Browser", "Computer", "Script"].contains(&tool["name"].as_str().unwrap()), "{tool}");
-    }
-    assert_eq!(tools, plain);
 }
 
 /// A rehearsal in the program itself: what reaches back for the real folder

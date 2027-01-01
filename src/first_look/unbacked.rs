@@ -407,7 +407,7 @@ impl Seen {
                     self.steps += 1;
                     self.calls.insert(id.clone(), name.clone());
                     out.extend(self.written(name, input));
-                    self.read(&crate::expect::without(name, input).to_string());
+                    self.read(&input.to_string());
                 }
                 _ => {}
             }

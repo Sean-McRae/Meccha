@@ -130,7 +130,7 @@ impl Tried {
                 Block::ToolUse { id, name, input } if is_a_way(name) => {
                     let brief = call_brief(name, input);
                     // Two long commands may begin alike.
-                    let mark = if brief.contains("[clipped]") { format!(" #{:04x}", crate::again::hash(crate::expect::without(name, input).to_string()) & 0xffff) } else { String::new() };
+                    let mark = if brief.contains("[clipped]") { format!(" #{:04x}", crate::again::hash(input.to_string()) & 0xffff) } else { String::new() };
                     open.insert(id.as_str(), format!("`{brief}`{mark}"));
                 }
                 Block::ToolResult { tool_use_id, content, is_error } => {

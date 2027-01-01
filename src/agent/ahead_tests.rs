@@ -332,20 +332,6 @@ async fn steps_are_done_once_however_their_reply_ends() {
 }
 
 #[tokio::test]
-async fn steps_that_say_what_they_should_show_are_done_while_written_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let written = steps(0, "\"one\", \"two\"], \"expect\": \"both are there\", \"args\": [", true);
-    let server = MockServer::start(vec![breaks_off(&[head(), written, tail()]), Reply::Text("Done.".into())]).await;
-    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
-    agent.expects = true;
-    agent.run_turn("do it", &None).await;
-    assert_eq!(log_of(dir.path()), "one\ntwo\n");
-    whole(&agent.messages);
-    assert!(!result_of(&agent.messages, "s").contains("expected"));
-    assert!(result_of(&agent.build_request().messages, "s").starts_with("[You expected: both are there]\n"));
-}
-
-#[tokio::test]
 async fn what_is_still_written_after_a_surprise_is_cut_off() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![never_ends(vec![head(), steps(0, "\"one\", \"stop\", \"two\", \"thr", false)]), Reply::Text("Done.".into())]).await;

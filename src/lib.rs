@@ -34,7 +34,6 @@ pub mod dictate;
 pub mod durable;
 pub mod envsnap;
 pub mod evolve;
-pub mod expect;
 pub mod evidence;
 pub mod fieldnotes;
 pub mod discreet;

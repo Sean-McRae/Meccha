@@ -460,7 +460,6 @@ pub fn call_brief(tool: &str, input: &serde_json::Value) -> String {
         "file_path", "notebook_path", "path", "pattern", "command", "url", "query", "task_id", "glob", "type",
         "output_mode", "offset", "limit", "head_limit",
     ];
-    let input = crate::expect::without(tool, input);
     let Some(object) = input.as_object() else { return tool.to_string() };
     let mut keys: Vec<&str> = KEYS.iter().copied().filter(|k| object.contains_key(*k)).collect();
     if keys.is_empty() {

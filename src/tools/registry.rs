@@ -652,7 +652,8 @@ impl Profile {
     /// MCP tools connected.
     pub fn deferred(&self, def: &ToolDef, tier: &crate::models::tier::TierSpec, mcp_tools: usize) -> bool {
         let name = def.name.as_str();
-        if ALWAYS.contains(&name) {
+        // In the smallest window Tell comes with those it reaches.
+        if ALWAYS.contains(&name) && !(tier.bare_schemas && name == super::tell::TOOL) {
             return false;
         }
         if Self::listed(&self.load, name) || (name == "Script" && self.script_mode == Some(true)) {
