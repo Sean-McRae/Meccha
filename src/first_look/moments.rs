@@ -464,6 +464,27 @@ struct Going {
 #[derive(Default)]
 pub struct Beside(Vec<Going>);
 
+/// So many helpers a minute are looked for before they begin. Of a swarm that
+/// starts at once the rest begin right away: thousands of searches within
+/// seconds get the person's address turned away everywhere, and then nobody
+/// can look anything up. Each of them still searches for itself.
+const HELPERS_A_MINUTE: usize = 12;
+
+/// Whether one more helper that begins now is looked for.
+pub fn helper_has_room() -> bool {
+    static BEGUN: std::sync::Mutex<std::collections::VecDeque<Instant>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    has_room(&mut BEGUN.lock().unwrap_or_else(|p| p.into_inner()), Instant::now())
+}
+
+fn has_room(begun: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
+    begun.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+    let room = begun.len() < HELPERS_A_MINUTE;
+    if room {
+        begun.push_back(now);
+    }
+    room
+}
+
 /// For whom is looked.
 pub struct For<'a> {
     pub ctx: ToolContext,
@@ -765,6 +786,14 @@ pub fn keep(ctx: &ToolContext, part: &str, note: &str, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swarm_that_starts_at_once_does_not_search_at_once() {
+        let (mut begun, now) = (Default::default(), Instant::now());
+        assert_eq!((0..5_000).filter(|_| has_room(&mut begun, now)).count(), HELPERS_A_MINUTE);
+        assert!(!has_room(&mut begun, now + Duration::from_secs(59)));
+        assert!(has_room(&mut begun, now + Duration::from_secs(61)), "a small team later is looked for again");
+    }
 
     #[test]
     fn an_error_is_told_without_the_machine_it_happened_on() {

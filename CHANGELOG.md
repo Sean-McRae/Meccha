@@ -47,6 +47,7 @@ All notable changes to Meccha, newest first.
 
 ### Agents that work together
 - **Helpers tell each other what they find while they work**, not only in the report at the end. Each knows from the start that others are at work and on what, and writes to the one whose work it changes. Who sees something differently brings what shows it. How often this happens on ordinary requests is not measured yet.
+- **Thousands of helpers can be started in one go.** Meccha no longer keeps a copy of the whole reply for each of them, which filled the memory with a few thousand. As many work at once as your model server takes; the rest wait their turn. A swarm no longer begins with a web search by every single helper, which got your address turned away by the search services; each still searches when it needs to.
 
 ### Agents that check each other
 - **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.

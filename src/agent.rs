@@ -4931,7 +4931,7 @@ impl Agent {
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
         let mut on_the_way = crate::first_look::moments::Beside::default();
         self.moments.lock().unwrap().begin(&self.messages);
-        if looks_on && self.depth > 0 && self.may_use("Write") {
+        if looks_on && self.depth > 0 && self.may_use("Write") && crate::first_look::moments::helper_has_room() {
             // A helper's whole task is a part of the work.
             let name: String = request.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
             self.look_beside(&mut on_the_way, prompt, vec![crate::first_look::moments::Moment::Part { name, search: None, now: true }]);
