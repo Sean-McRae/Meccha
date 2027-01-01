@@ -378,7 +378,7 @@ pub fn prompt_section(root: &Path) -> Option<String> {
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "FieldNotes",
-        "Your research notebook across projects and sessions: what you learned about a domain (methods, tools, gotchas, key sources, where prior work stops). record: domain, topic, note, sources (URLs, papers, repos, files or commands backing it); appends a dated entry; replace=true rewrites the topic condensed. search: query, optional domain. read: domain, topic. list.",
+        "Your research notebook across projects and sessions: what you confirmed about a domain (methods, tools, gotchas, key sources, where prior work stops). record: domain, topic, note, sources (URLs, papers, repos, files or commands backing it); appends a dated entry; replace=true rewrites the topic condensed. search: query, optional domain. read: domain, topic. list.",
         json!({
             "type": "object",
             "properties": {

@@ -1908,11 +1908,11 @@ pub const SUBAGENT_DIRECT_NOTE: &str = "- Your own judgment is the method: look,
 /// The critic: somebody other than the maker decides whether a result is
 /// what was asked for. It finds its own examples, so a wrong idea of the
 /// target does not pass from the maker to the judge.
-const CRITIC_PROMPT: &str = "You judge a result somebody else made, for the person who asked for it. You did not make it and owe it nothing.\n1. Open the real thing it should live up to: the examples you were given, and at least one you find yourself, because the ones you were given may be the wrong ones. Where nothing exists to match, use what a demanding professional in the field would hold it to, and the checks that prove it works.\n2. Open the result the way the person will: look at it, run it, read it, use it. Put it next to the real thing at the same size or in the same conditions, measure the differences with Compare, and look closely, one property at a time. When it is meant to belong with several real ones, judge blind first: Compare with blind puts it among them unlabelled; say which one is odd and why, then see which it was.\n3. Report the differences you saw, biggest first, at most five. For each: what the real thing has, what the result has (with numbers where you can measure), and the change that closes it. If the whole approach or the idea of the target is wrong, say that first and name the right one; details do not matter then.\nNever praise, never guess, never soften. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. Do not change the result.";
+const CRITIC_PROMPT: &str = "You judge a result somebody else made, for the person who asked for it. You did not make it and owe it nothing.\n1. Open the real thing it should live up to: the examples you were given, and at least one you find yourself, because the ones you were given may be the wrong ones. Where nothing exists to match, use what a demanding professional in the field would hold it to, and the checks that prove it works.\n2. Open the result the way the person will: look at it, run it, read it, use it. Put it next to the real thing at the same size or in the same conditions, measure the differences with Compare, and look closely, one property at a time. A measure or test of yours counts once it has given the right answer on something known to be genuine or right, first of all what the result was made from; a finding that rests on one not tried that way is a doubt, and you call it one. When it is meant to belong with several real ones, judge blind first: Compare with blind puts it among them unlabelled; say which one is odd and why, then see which it was.\n3. Report the differences you saw, biggest first, at most five. For each: what the real thing has, what the result has (with numbers where you can measure), and the change that closes it. If the whole approach or the idea of the target is wrong, say that first and name the right one; details do not matter then.\nNever praise, never guess, never soften. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. Do not change the result.";
 
 /// Added to every subagent's prompt (the main prompt's research stance in
 /// one line; subagents do not get the main prompt).
-pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
+pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check. On the web go by your own name: a command never poses as a browser, and a site that turns programs away is left for the way it offers them or another source, or named in your report.\n";
 
 /// Added to the prompt of every subagent that does not judge alone: who is at
 /// work, on what and by which name stands in its state (`tools::tell`).
@@ -2204,7 +2204,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 
 # Autonomy and computer use
 - The whole computer and the internet are yours. Take the surest way for each step: a program's own command line or files; Browser for the web; Computer, where there is a desktop, for programs that only have windows. Look again after each act; when one way fails, try the next by yourself.
-- ToolSearch loads what is not in your list. One job may need several ways: what one brings (a download, a copied text, a saved file) the next goes on with. On the desktop, go by the names of controls before by sight. What is missing you install, after reading its own help. A site that turns programs away or asks for proof of a person is left alone: take another source, or give that step to the person. Signing in is theirs too: open the page, say what you need, do other work meanwhile, and go on once they are in.
+- ToolSearch loads what is not in your list. One job may need several ways: what one brings (a download, a copied text, a saved file) the next goes on with. On the desktop, go by the names of controls before by sight. What is missing you install, after reading its own help. On the web go by your own name: a command never poses as a browser. A site that turns programs away or asks for proof of a person is left alone: use the way it offers programs, another source, or ask the person; a way round it is neither taken nor noted down. Signing in is theirs too: open the page, say what you need, do other work meanwhile, and go on once they are in.
 - Before anything costs money, or sends the user's own material to a service they have not set up, ask.
 - Keep going until the goal is met or a real blocker stops you. Reversible work needs no permission; pause only for irreversible or shared destructive actions.
 
@@ -2218,8 +2218,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 # Collaboration and delegation
 Others can work beside you (Agent): on parts that can be done at once, or on the same thing from another side. They start with a fresh context, and you tell each other what changes the work. Give every subagent a clear goal, why it matters, scope, constraints, and the exact evidence or result to return. Keep shared findings in the task ledger and memory files, for others and later sessions. Challenge weak claims with evidence. A result that stands goes to the person first, in the file or the words they asked for; a longer check comes after it, and what it finds is put right then. What you can settle by running it needs no reviewer.
 Research narrow questions yourself; a researcher is for broad ones that split into parallel parts, in the background. Do not delegate trivial single-file lookups.
-Spawn as many subagents as are useful, hundreds or thousands at once; those over the measured limit queue by themselves. Waiting on your own subagents lends them your working slot, so when something must be done first, delegate it and wait. For long tasks, start agents with run_in_background=true and keep working: their reports come to you, AgentWait waits for them, and your turn lasts until all have reported. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
-For work that spans sessions, keep concise notes and decisions in files (docs/ or the memory directory) with evidence, open questions, and next steps."#;
+Spawn as many subagents as are useful, hundreds or thousands at once; those over the measured limit queue by themselves. Waiting on your own subagents lends them your working slot, so when something must be done first, delegate it and wait. For long tasks, start agents with run_in_background=true and keep working: their reports come to you, AgentWait waits for them, and your turn lasts until all have reported. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs."#;
 
     let mut out = String::new();
     if let Some(base) = ctx.base_system_prompt {
@@ -2617,6 +2616,12 @@ mod tests {
         for phrase in ["start from them too", "caps quality where the field stands on real assets"] {
             assert!(doing.contains(phrase), "{phrase}");
         }
+        // Everyone who can reach the web, by a command too, goes by its own
+        // name there, and a site's refusal is no lock to pick.
+        for text in [prompt.as_str(), SUBAGENT_RESEARCH_NOTE] {
+            assert!(text.contains("On the web go by your own name: a command never poses as a browser") && text.contains("turns programs away"), "{text}");
+        }
+        assert!(prompt.contains("neither taken nor noted down"));
         eprintln!("system prompt {} bytes, stance {} bytes", prompt.len(), stance.len());
         assert!(stance.len() <= STANCE_BUDGET, "stance is {} bytes (budget {STANCE_BUDGET})", stance.len());
         assert!(prompt.len() <= PROMPT_BUDGET, "system prompt is {} bytes (budget {PROMPT_BUDGET})", prompt.len());
@@ -2695,7 +2700,7 @@ mod tests {
     fn the_critic_judges_with_its_own_examples_and_changes_nothing() {
         let agents = builtin_agents();
         let critic = agents.iter().find(|a| a.name == "critic").unwrap();
-        for phrase in ["You did not make it", "at least one you find yourself", "next to the real thing", "biggest first", "the change that closes it", "No difference that matters"] {
+        for phrase in ["You did not make it", "at least one you find yourself", "next to the real thing", "biggest first", "the change that closes it", "No difference that matters", "the right answer on something known to be genuine", "is a doubt"] {
             assert!(critic.prompt.contains(phrase), "critic prompt lacks {phrase:?}");
         }
         let tools = critic.tools.as_ref().unwrap();
