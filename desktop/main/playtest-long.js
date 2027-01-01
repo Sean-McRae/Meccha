@@ -66,7 +66,11 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
       const all = s.firstElementChild.children;
       let [low, high] = [0, all.length - 1];
       while (low < high) { const mid = (low + high) >> 1; if (all[mid].getBoundingClientRect().bottom > top) high = mid; else low = mid + 1; }
-      for (let i = low; i < all.length && all[i].getBoundingClientRect().top < bottom; i += 1) if (!all[i].textContent) blank += 1;
+      for (let i = low; i < all.length && all[i].getBoundingClientRect().top < bottom; i += 1) {
+        // Less than a point of one is nothing to be seen: where it ends at the very edge, that happens.
+        const box = all[i].getBoundingClientRect();
+        if (!all[i].textContent && Math.min(box.bottom, bottom) - Math.max(box.top, top) >= 1) blank += 1;
+      }
       // What is in sight moves by as much as was asked for, whatever is built around it.
       if (mark && mark.el.isConnected && s.scrollTop > 0 && s.scrollTop + s.clientHeight < s.scrollHeight - 1 && Math.abs(mark.el.getBoundingClientRect().top - mark.top + ${step}) > 3) jumps += 1;
       const seen = all[Math.min(all.length - 1, low + 1)];
@@ -108,6 +112,33 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   }
   at.after = await held();
   console.log('Writing (ms a frame):', JSON.stringify(at.writing), JSON.stringify(at.save), JSON.stringify(at.after));
+
+  // One long reply, and a wheel that goes several screens at a turn: what comes
+  // into sight is drawn with the very picture it comes with.
+  await call('createChat', { messages: [talk(1)[0], { ...talk(2)[1], id: 'long-one', blocks: [{ type: 'text', text: Array.from({ length: 900 }, (_, i) => `**${i}** boats leave at six and come back at nine, and nobody knows why the tables say otherwise.`).join('\n\n') }] }], title: 'One long reply' });
+  await wait(500);
+  const looks = js(`new Promise((resolve) => {
+    const s = document.querySelector('.transcript-scroll');
+    const out = { frames: 0, empty: 0, jumps: 0 }; let was = s.scrollTop; const end = performance.now() + 4000;
+    const tick = (now) => {
+      out.frames += 1;
+      if (Math.abs(s.scrollTop - was) > s.clientHeight * 2) out.jumps += 1;
+      was = s.scrollTop;
+      const { top, bottom } = s.getBoundingClientRect();
+      const parts = [...s.querySelectorAll('.md > p')].filter((p) => { const b = p.getBoundingClientRect(); return b.bottom > top + 1 && b.top < bottom - 1; });
+      if (!parts.length || parts.some((p) => !p.firstElementChild.checkVisibility({ contentVisibilityAuto: true }))) out.empty += 1;
+      if (now > end) resolve(out); else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  })`);
+  const place = await js(`(() => { const b = document.querySelector('.transcript-scroll').getBoundingClientRect(); return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }; })()`);
+  for (let i = 0; i < 38; i += 1) {
+    cdp.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', ...place, deltaX: 0, deltaY: i < 19 ? -2600 : 2600 }).catch(() => {});
+    await wait(90);
+  }
+  at.parts = await looks;
+  console.log('Jumping through one long reply:', JSON.stringify(at.parts));
+  check('a long reply is never empty where a jump ends', at.parts.jumps > 5 && !at.parts.empty, at.parts);
   cdp.detach();
   check('two thousand messages open at once', middle(at.open) < 400, at.open);
   // Jumps count for the wheel only: the other two move by more than a screen, so nothing seen before is still there to compare.

@@ -189,6 +189,7 @@ function openPalette(scope = 'all') {
     clearTimeout(timer);
     const query = field.value;
     const was = keep && rows[active] ? rows[active].row.item.key : null;
+    const before = rows;
     const found = sections(query, scope);
     const more = query.trim().length > 1 && scope !== 'removed' ? said(query, found, scope === 'all' ? LIMIT.said : 30) : null;
     if (more) found.push(more);
@@ -217,7 +218,14 @@ function openPalette(scope = 'all') {
             : h('div.palette-none', icon('message-square', 20), h('p', 'No other chats yet'), h('p.palette-none-more', 'What you ask Meccha shows up here.'))
       );
     }
-    list.replaceChildren(...parts);
+    // What reads the same stays as it is: replaced under a press, a row would
+    // never hear of it.
+    for (const { el } of before) {
+      el.classList.remove('active');
+      el.setAttribute('aria-selected', 'false');
+    }
+    if (parts.length === list.children.length && parts.every((part, i) => part.isEqualNode(list.children[i]))) rows = rows.map(({ row }, i) => ({ row, el: before[i].el }));
+    else list.replaceChildren(...parts);
     // Said when the typing pauses, not at every letter.
     clearTimeout(sayTimer);
     const count = !query.trim() ? '' : !rows.length ? 'Nothing found' : rows.length === 1 ? '1 result' : `${rows.length} results`;

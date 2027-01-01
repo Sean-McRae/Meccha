@@ -101,6 +101,32 @@ async function feel({ win, js, call, get, until, check, wait, project, model, nu
     }
     at.opens[id] = times;
   }
+  // What the search shows first stays: every row, also under a press that
+  // begins early and ends when the saved chats have been read once more.
+  await still();
+  at.search = await js(`(async () => {
+    const list = () => [...document.querySelectorAll('.palette-row')];
+    window.__meccha.runAction('palette.open');
+    const rows = list(); const first = rows.map((r) => r.textContent);
+    await new Promise((r) => setTimeout(r, 120));
+    rows.at(-1).scrollIntoView({ block: 'nearest' });
+    const box = rows.at(-1).getBoundingClientRect();
+    return { first, x: Math.round(box.x + 40), y: Math.round(box.y + box.height / 2) };
+  })()`);
+  const press = (type) => win.webContents.sendInputEvent({ type, x: at.search.x, y: at.search.y, button: 'left', clickCount: 1 });
+  press('mouseDown');
+  await js(`(window.__rows = [...document.querySelectorAll('.palette-row')]).length`);
+  await wait(700);
+  const later = await js(`({ texts: [...document.querySelectorAll('.palette-row')].map((r) => r.textContent), stayed: window.__rows.filter((r) => r.isConnected).length })`);
+  press('mouseUp');
+  await wait(300);
+  const went = await js(`({ closed: !document.querySelector('.palette'), opened: !!document.querySelector('.shortcuts') })`);
+  for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'Escape' });
+  await wait(250);
+  Object.assign(at.search, later, went);
+  console.log('The search as it opens, and with a press that is held:', JSON.stringify(at.search));
+  check('what the search shows first stays, also under a press', at.search.first.length > 2 && at.search.stayed === at.search.first.length && went.closed && went.opened, at.search);
+
   for (const [id, times] of Object.entries(at.opens)) console.log(`Opening ${id} (ms):`, times.map((t) => `${t.shown} / ${t.whole} ${t.whole > t.shown + 30 ? t.added : ''}`.trim()).join(', '));
 
   // To another chat and back.

@@ -10,6 +10,7 @@ on:
       - "crates/voice/**"
       - "crates/watch/**"
       - "src/tools/listen.rs"
+      - "src/tools/record.rs"
       - "src/tools/registry.rs"
       - "scripts/faults.mjs"
       - ".github/workflows/ears.yml"
@@ -53,7 +54,7 @@ jobs:
       - name: A sound server and a voice
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends pulseaudio-utils dbus-x11 flite ${{ matrix.packages }}
+          sudo apt-get install -yq --no-install-recommends pulseaudio-utils dbus-x11 flite ffmpeg ${{ matrix.packages }}
           flite -voice slt -t "$MECCHA_EARS_TEXT" -o "$RUNNER_TEMP/speech.wav"
           echo "MECCHA_EARS_SPEECH=$RUNNER_TEMP/speech.wav" >> "$GITHUB_ENV"
           echo "MECCHA_EARS_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
@@ -84,14 +85,17 @@ jobs:
           pactl load-module module-null-sink sink_name=loudspeaker
           pactl set-default-sink loudspeaker
           pactl info
-          cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1 || failed=1
+          cargo test --locked -p meccha-ears --test real_sound --test helper --test film --no-fail-fast -- --nocapture --test-threads=1 || failed=1
           pactl load-module module-null-sink sink_name=booth
           pactl set-default-sink booth
           pactl load-module module-remap-source master=booth.monitor source_name=speaker_booth
           MECCHA_VOICE_TEST=speaker_booth cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
           pactl set-default-sink loudspeaker
           if [ -n "$WHOLE" ]; then
-            CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
+            export CARGO_PROFILE_DEV_OPT_LEVEL=0
+            # One after the other: both hear the same loudspeaker.
+            cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
+            cargo test --locked -p meccha --lib tools::record -- --nocapture || failed=1
           fi
           # Seen once: the server itself was gone. Its last words tell why.
           pactl info > /dev/null || { echo "The sound server has ended:"; tail -60 "$RUNNER_TEMP/server.log"; }
@@ -147,6 +151,7 @@ jobs:
             $s.Dispose()
           }
           "MECCHA_EARS_SPEECH=$env:RUNNER_TEMP\speech.wav" >> $env:GITHUB_ENV
+          choco install ffmpeg -y --no-progress > $null
           "MECCHA_EARS_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe" >> $env:GITHUB_ENV
       - name: Install Rust
         run: |
@@ -159,7 +164,7 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
-      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
+      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --test film --no-fail-fast -- --nocapture --test-threads=1
       # What the made-up loudspeaker plays, its made-up microphone hears.
       - name: Speaking to Meccha
         if: ${{ !cancelled() }}
@@ -217,6 +222,14 @@ jobs:
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
+      # Homebrew wants to own its folders, and on Intel has only what is older.
+      - name: A film with what the computer plays
+        if: ${{ !cancelled() }}
+        run: |
+          sudo mkdir -p /usr/local/libexec
+          sudo chown -R "$USER" /usr/local/libexec
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg >/dev/null
+          cargo test --locked -p meccha-ears --test film -- --nocapture --test-threads=1
       - name: Faults on purpose
         if: ${{ !cancelled() }}
         run: node scripts/faults.mjs macos

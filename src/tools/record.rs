@@ -41,7 +41,8 @@ pub fn tool_def() -> ToolDef {
          of can change at any moment, with a chapter or with show in the middle of one, also to a window that opened just now, and back. A list shows several side by side.\n\
          What you do in a chapter is shown after its sentence, and the pointer goes there first. close brings one place near, marks point at things as Mark does, until the next chapter or show: use them wherever a viewer would have to search. Where the result stands somewhere else, show that.\n\
          While nothing changes the film stands still after two seconds: your thinking is not in it. real_time leaves nothing out and puts nothing in, for proof and where time itself matters.\n\
-         Choose what serves the film: one window, or the whole desktop and all on it. Tokens and names are in the film: look at it with Watch before you hand it on. For others, cover writes a second film with solid black in the places you say (film, to, hide); titles, captions and spoken words are not covered by that. It has no sound of the computer's.",
+         Choose what serves the film: one window, or the whole desktop and all on it. Tokens and names are in the film: look at it with Watch before you hand it on. For others, cover writes a second film with solid black in the places you say (film, to, hide); titles, captions and spoken words are not covered by that.\n\
+         It is without the computer's own sound unless sound is true: begin with that where what is heard matters. Then everything this computer plays is in it, whichever program it comes from, so also music or a call of the person's; it is quieter while a sentence is spoken, and silent where the film waits for one. As long as something sounds, nothing is left out.",
         json!({
             "type": "object",
             "properties": {
@@ -64,6 +65,7 @@ pub fn tool_def() -> ToolDef {
                     "text": {"type": "string", "description": "Words beside it, or the number."},
                     "color": {"type": "string"}
                 }, "required": ["do", "at"]}},
+                "sound": {"type": "boolean", "description": "begin: what the computer plays is heard in the film. All of it, never a microphone. The person may be asked."},
                 "captions": {"type": "boolean", "description": "begin: the title of each chapter stands in a strip under the picture."},
                 "real_time": {"type": "boolean", "description": "begin: leave out nothing, also when nothing changes."},
                 "goes_on": {"type": "boolean", "description": "begin: it goes on after your reply, because the person does something themselves now. Without it your reply ends it."}
@@ -412,6 +414,12 @@ fn told(shown: &str, done: &Done, voices: &[String]) -> String {
     }
     if !voices.is_empty() {
         out += &format!("\nSpoken by {}.", voices.join(" and "));
+    }
+    if let Some(sound) = &done.sound {
+        out += &if sound.seconds > 0.0 { format!("\nWhat the computer played is in it, {:.0} s of sound.", sound.seconds.max(1.0)) } else { "\nNothing that the computer played is in it.".to_string() };
+        if let Some(why) = &sound.why {
+            out += &format!(" Of the computer's sound something may be missing: {}.", why.trim_end_matches('.'));
+        }
     }
     if done.left_out >= 1.0 {
         out += &format!("\nNot in it: {:.0} s in which nothing changed.", done.left_out);
@@ -765,9 +773,17 @@ async fn begin(ctx: &ToolContext, input: &Value) -> Result<String, String> {
         return Err(format!("You are recording {} into {} already: show puts something else into it, end finishes it.", one.name(), one.shown));
     }
     let to = file(input).ok_or("to is missing: the .mp4 file to make.")?;
-    let room = watch::room().await;
+    let (path, room) = (resolve_user_path(&to, &ctx.cwd), watch::room().await);
     let found = sources(ctx, &wanted(input), room).await?;
-    begin_with(ctx, input, found, resolve_user_path(&to, &ctx.cwd), room).await
+    // What the person listens to is heard with it: that is theirs to say.
+    let note = if hears(input) { super::listen::may_hear(ctx, &path).await? } else { None };
+    let said = begin_with(ctx, input, found, path, room).await?;
+    Ok(note.map_or(said.clone(), |note| format!("{said} The person said with their yes: {note}")))
+}
+
+/// Whether what the computer plays is to be in it. Small models say it as text.
+fn hears(input: &Value) -> bool {
+    input["sound"] == json!(true) || input["sound"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
 }
 
 async fn begin_with(ctx: &ToolContext, input: &Value, found: Vec<(Part, watch::Opens)>, path: PathBuf, room: (u32, u32)) -> Result<String, String> {
@@ -782,6 +798,8 @@ async fn begin_with(ctx: &ToolContext, input: &Value, found: Vec<(Part, watch::O
         return Err("title is missing: what the chapter is called that is shown close or marked.".into());
     }
     let (asked, session_dir) = (input.clone(), ctx.session_dir.clone());
+    let sound = hears(input).then(meccha_ears::for_a_film);
+    let with = if sound.is_some() { ", with everything this computer plays" } else { "" };
     let halt = Halt(Arc::default());
     let (dropped, words, to, going) = (halt.0.clone(), words, path.clone(), Going {
         session: ctx.session_id.clone(),
@@ -797,10 +815,11 @@ async fn begin_with(ctx: &ToolContext, input: &Value, found: Vec<(Part, watch::O
         state: ctx.state.clone(),
     });
     let begun = tokio::task::spawn_blocking(move || {
-        let film = Recording::begin_in(room, &to, opens, still, captions)?;
+        let film = Recording::begin_in(room, &to, opens, sound, still, captions)?;
         let _ = going.size.set(film.picture());
         // Known before anything else can fail or wait: a stop finds it.
         let size = film.size();
+        let unheard = film.unheard().map(|why| format!(" What the computer plays cannot be heard: {}.", why.trim_end_matches('.'))).unwrap_or_default();
         *lock(&going.film) = Some(film);
         let going = Arc::new(going);
         lock(&GOING).push(going.clone());
@@ -819,13 +838,13 @@ async fn begin_with(ctx: &ToolContext, input: &Value, found: Vec<(Part, watch::O
         if first.is_err() {
             away();
         }
-        Ok::<_, String>((size, first?.map(|said| format!(" {said}")).unwrap_or_default()))
+        Ok::<_, String>((size, unheard + &first?.map(|said| format!(" {said}")).unwrap_or_default()))
     });
     let ((w, h), first) = begun.await.map_err(|e| format!("The recording could not begin: {e}."))??;
-    watch::chat(format!("Recording {name} into {shown}. Stop, or \"stop recording\", ends it."));
+    watch::chat(format!("Recording {name} into {shown}{with}. Stop, or \"stop recording\", ends it."));
     let ends = if input["goes_on"] == json!(true) { "It goes on after your reply; end it when they are done. The person was told how to end it as well." } else { "It ends with your reply at the latest." };
     let others = if others.is_empty() { String::new() } else { format!(" The same words fit {} too.", others.join(", ")) };
-    Ok(format!("Recording {name} ({w}x{h}) into {shown}.{others}{note}{first} {ends}"))
+    Ok(format!("Recording {name} ({w}x{h}) into {shown}{with}.{others}{note}{first} {ends}"))
 }
 
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
@@ -1031,7 +1050,7 @@ pub(crate) fn now_here(session: &str) -> Vec<Value> {
 mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
-    use meccha_watch::record::{Chapter, Unseen};
+    use meccha_watch::record::{heard::Sound, Chapter, Unseen};
 
     /// A bar that moves, so that something changes all the time.
     struct Bar(u32);
@@ -1194,13 +1213,17 @@ mod tests {
     fn a_finished_film_tells_what_is_not_in_it() {
         let done = Done {
             path: "a.mp4".into(), seconds: 62.4, size: (980, 620), chapters: vec![Chapter { at: 0.0, title: "Open it".into() }, Chapter { at: 31.2, title: "Save".into() }],
-            left_out: 40.0, held: 0.2, unseen: vec![Unseen { at: 12.0, seconds: 3.0, why: "its window is minimised".into() }], outside: vec![44.0], over: None, pace: 12.0, in_browsers: true,
+            left_out: 40.0, held: 0.2, unseen: vec![Unseen { at: 12.0, seconds: 3.0, why: "its window is minimised".into() }], outside: vec![44.0], over: None, pace: 12.0, in_browsers: true, sound: None,
         };
         let said = told("a.mp4", &done, &["Ada".into(), "this computer's own voice".into()]);
         for part in ["a.mp4: 1:02, 980x620", "0:00 Open it; 0:31 Save", "40 s in which nothing changed", "At 0:12 there are 3 s missing: its window is minimised", "At 0:44 something was pressed beside", "Spoken by Ada and this computer's own voice."] {
             assert!(said.contains(part), "{part} in {said}");
         }
-        assert!(!said.contains("last picture stands") && !said.contains("Browsers do not"));
+        assert!(!said.contains("last picture stands") && !said.contains("Browsers do not") && !said.contains("computer played"));
+        for (seconds, why, is) in [(3.2, None, "What the computer played is in it, 3 s of sound.\n"), (0.0, Some("no sound server is running."), "Nothing that the computer played is in it. Of the computer's sound something may be missing: no sound server is running.\n")] {
+            let said = told("a.mp4", &Done { sound: Some(Sound { seconds, why: why.map(str::to_string) }), ..done.clone() }, &[]);
+            assert!(said.contains(is), "{said}");
+        }
     }
 
     #[tokio::test]
@@ -1220,6 +1243,56 @@ mod tests {
             assert!(why.contains("not in the picture") && mine("record-none").is_none(), "{why}");
         }
         assert!(!dir.path().join("a.mp4").exists());
+    }
+
+    // What the computer plays is taken only where it is asked for, and then
+    // the person is asked first. Here nobody is there to say yes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_computers_sound_is_in_a_film_only_when_asked_for_and_allowed() {
+        for (input, yes) in [(json!({}), false), (json!({"sound": false}), false), (json!({"sound": true}), true), (json!({"sound": "true"}), true)] {
+            assert_eq!(hears(&input), yes, "{input}");
+        }
+        assert!(tool_def().description.contains("everything this computer plays"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = at(dir.path(), "record-sound");
+        ctx.interactive = false;
+        ctx.permissions = Arc::new(crate::permissions::PermissionEngine::new(dir.path().to_path_buf(), vec![], crate::config::PermissionMode::Default, false, &Default::default(), &[], &[]));
+        let why = super::super::listen::may_hear(&ctx, &dir.path().join("a.mp4")).await.unwrap_err();
+        assert!(!why.is_empty() && mine("record-sound").is_none());
+        // A terminal is there to be filmed, and still nothing begins.
+        if can() {
+            let started = terminal::run(&ctx, &json!({"action": "start", "command": if cfg!(windows) { "echo ready" } else { "echo ready; sleep 30" }, "wait_for": "ready"})).await;
+            assert!(!started.is_error, "{}", started.output);
+            let out = run(&ctx, &json!({"do": "begin", "of": "terminal", "to": "a.mp4", "sound": true})).await;
+            assert!(out.is_error && out.output.contains(&why) && !dir.path().join("a.mp4").exists(), "{}", out.output);
+            terminal::stop(&terminal::of_chat("record-sound")[0].0.clone());
+        }
+    }
+
+    // A program of the system plays a pitch while a film is made: the whole
+    // way, where a made-up loudspeaker is (.github/workflows/ears.yml).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_film_with_sound_has_what_a_program_plays() {
+        if std::env::var_os("MECCHA_EARS_TEST").is_none() || !cfg!(target_os = "linux") || !can() {
+            return println!("not run: no loudspeaker to hear here");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = at(dir.path(), "record-heard");
+        let tone = dir.path().join("tone.wav");
+        let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=800:duration=2"]).arg(&tone).status().unwrap();
+        assert!(made.success());
+        for (name, sound) in [("with.mp4", true), ("without.mp4", false)] {
+            let path = dir.path().join(name);
+            let said = begin_with(&ctx, &json!({"do": "begin", "title": "One", "sound": sound}), a_bar(), path.clone(), (0, 0)).await.unwrap();
+            assert!(said.contains("everything this computer plays") == sound && !said.contains("cannot be heard"), "{said}");
+            let played = tokio::process::Command::new("paplay").arg(&tone).status().await.unwrap();
+            assert!(played.success());
+            let out = run(&ctx, &json!({"do": "end"})).await;
+            println!("{}", out.output);
+            assert_eq!(out.output.contains("2 s of sound"), sound, "{}", out.output);
+            let heard = meccha_watch::watch(&path, &meccha_watch::Options::default()).unwrap();
+            assert_eq!(heard.text.contains("sound 48000 Hz, stereo"), sound, "{}", heard.text);
+        }
     }
 
     // Forgotten by the agent, it ends with its reply; one that was begun for

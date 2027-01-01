@@ -588,6 +588,14 @@ its own.
   filmed, or by the words on a control there. One that cannot be shown begins no
   chapter and says why, and what was pressed outside of a close picture is told
   at the end.
+- `sound` puts what the computer plays into the film, all of it and never a
+  microphone (`meccha_ears::for_a_film`). The person is asked what they are asked
+  for listening to everything, for it may be their music or a call. Without it
+  no sound is opened. Each piece of it is where its pictures are: where the film
+  waits it is silent, and while something sounds nothing is left out. Under a
+  sentence it is a quarter as loud. Where it cannot be heard the film is made all
+  the same; the answer to `begin` says why, and the one to `end` how many seconds
+  of sound are in it.
 - `captions` puts the title of each chapter into a strip under the picture, so
   that nothing of it is hidden.
 - One film for an agent at a time. It ends with the agent's reply, with the

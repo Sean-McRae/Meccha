@@ -9,6 +9,7 @@ All notable changes to Meccha, newest first.
 - **Back in a chat that is still writing, at once.** What was already there is kept while you look at another chat, and what is far from the screen costs nothing.
 - **The brain opens without a hitch.** The first time, the whole window stood still for up to a third of a second while its picture was prepared. Now the graphics card does that beside it.
 - **What you write while a command runs reaches Meccha sooner.** It waits half as long for the command to end by itself.
+- **A click in the search right after it opened counts.** A moment later the saved chats had been read once more, and every row was drawn anew, though nothing in it had changed: a press that had begun on one was lost. Rows that are the same stay now.
 
 ### Looking things up
 - **No crash when two pages share the answer.** If one page had the name and another the matter, the look beside the work ended without a word. Now both are read.
@@ -19,6 +20,7 @@ All notable changes to Meccha, newest first.
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
+- **What the computer plays can be in the film**, under the spoken words: a game, a player, the tone of an alert. Only when it is asked for, and you are asked first, for it is everything the computer plays, your music and your calls too. Never the microphone. It is heard where it happened; while the film waits for a sentence it is silent.
 
 ### Thousands of helpers
 - **They begin sooner.** Five thousand started in one reply kept Meccha busy for twenty seconds with the reply alone.

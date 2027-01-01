@@ -837,13 +837,26 @@ fn tail(text: &str, most: usize) -> String {
 /// Whether a file may be made here; asks the person where that is needed.
 /// Gives what they said with their yes.
 pub(crate) async fn may_keep(ctx: &ToolContext, path: &std::path::Path, what: &str) -> Result<Option<String>, String> {
+    let path = path.display().to_string();
+    may(ctx, "Write", &json!({"file_path": path, "content": format!("({what})")}), &path).await
+}
+
+/// Whether all that this computer plays may be heard for a film, which is
+/// the same question as for listening to it, with the same answer.
+pub(crate) async fn may_hear(ctx: &ToolContext, film: &std::path::Path) -> Result<Option<String>, String> {
+    let (session, asked) = (ctx.session_id.clone(), json!({"action": "listen", "program": "everything", "on": true, "words": false, "keep": film.display().to_string()}));
+    let placed = tokio::task::spawn_blocking(move || super::computer::placed(&session, &asked)).await.map_err(|e| e.to_string())?;
+    may(ctx, TOOL, &placed, ALL).await
+}
+
+/// Whether `input` may be done, `shown` in a few words.
+async fn may(ctx: &ToolContext, tool: &str, input: &Value, shown: &str) -> Result<Option<String>, String> {
     use crate::ui::PermissionChoice;
-    let input = json!({"file_path": path.display().to_string(), "content": format!("({what})")});
-    match ctx.permissions.check("Write", &input) {
+    match ctx.permissions.check(tool, input) {
         Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
-        Decision::Ask(why) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done("Write", &path.display().to_string(), &why)),
-        Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message("Write", &why, "")),
+        Decision::Ask(why) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done(tool, shown, &why)),
+        Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message(tool, &why, "")),
         Decision::Ask(why) => {
             let tell = |on| {
                 if let Some(tx) = &ctx.event_tx {
@@ -857,25 +870,25 @@ pub(crate) async fn may_keep(ctx: &ToolContext, path: &std::path::Path, what: &s
                 helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
             });
             let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
-            let runs = ctx.permissions.runs_if_free("Write", &input);
-            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
+            let runs = ctx.permissions.runs_if_free(tool, input);
+            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool, input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
             tell(false);
             match choice {
                 PermissionChoice::Allow => Ok(None),
                 PermissionChoice::AllowAlways => {
-                    ctx.permissions.remember_session("Write", &input);
+                    ctx.permissions.remember_session(tool, input);
                     Ok(None)
                 }
                 PermissionChoice::AllowWithNote { note, always } => {
                     if always {
-                        ctx.permissions.remember_session("Write", &input);
+                        ctx.permissions.remember_session(tool, input);
                     }
                     Ok(Some(note))
                 }
-                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, what)).await,
-                PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
-                PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
-                PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),
+                PermissionChoice::Freed => Box::pin(may(ctx, tool, input, shown)).await,
+                PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message(tool, Some(&why))),
+                PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message(tool)),
+                PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message(tool, None)),
             }
         }
     }

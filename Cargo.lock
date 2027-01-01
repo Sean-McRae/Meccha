@@ -1460,6 +1460,7 @@ dependencies = [
 name = "meccha-ears"
 version = "0.26.0"
 dependencies = [
+ "image",
  "libc",
  "meccha-voice",
  "meccha-watch",

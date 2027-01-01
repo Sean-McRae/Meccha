@@ -668,11 +668,13 @@ function rememberPlace() {
 function onScroll() {
   const top = scroller.scrollTop;
   const left = distance();
+  const far = Math.abs(top - lastTop) > scroller.clientHeight;
   // Only a move up is the person leaving the end; growth below is not.
   if (top < lastTop - 1 && left > 4) following = false;
   if (left <= 4 || (top > lastTop && left < 32)) following = true;
   lastTop = top;
   buildNear();
+  if (far) drawParts();
   drawJump();
   clearTimeout(placeTimer);
   placeTimer = setTimeout(rememberPlace, 200);
@@ -759,13 +761,13 @@ function leaveRoom(view, height) {
   view.el.style.height = `${height}px`;
 }
 
-/** The first message that ends below `y`, found by halving. */
-function firstBelow(y) {
+/** The first message that ends below `y`, or the first of `all`, found by halving. */
+function firstBelow(y, all = views, box = (view) => view.el) {
   let low = 0;
-  let high = views.length - 1;
+  let high = all.length - 1;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if (views[mid].el.getBoundingClientRect().bottom > y) high = mid;
+    if (box(all[mid]).getBoundingClientRect().bottom > y) high = mid;
     else low = mid + 1;
   }
   return low;
@@ -805,6 +807,24 @@ function buildNear() {
 }
 let wanted = false; // more is to be built in the next frame
 
+// The browser skips the parts of a long reply that are far away (markdown.css)
+// and sees only after a picture is drawn that one came into sight. Where a
+// jump is longer than it looks ahead, that picture would be empty.
+const sooner = new Set();
+function drawParts() {
+  const { top, bottom, height } = scroller.getBoundingClientRect();
+  const had = sooner.size;
+  for (let i = firstBelow(top); i < views.length && views[i].el.getBoundingClientRect().top < bottom; i += 1) {
+    for (const { children } of views[i].el.querySelectorAll('.md')) {
+      if (children.length < 24) continue;
+      for (let n = firstBelow(top - height / 2, children, (el) => el); n < children.length && children[n].getBoundingClientRect().top < bottom + height / 2; n += 1) sooner.add(children[n]);
+    }
+  }
+  if (sooner.size === had) return;
+  for (const part of sooner) part.classList.add('sooner');
+  drawParts(); // real heights differ from the guess: more may come into sight
+}
+
 /** Whoever is at the end stays there when heights change. */
 function stay() {
   if (following && performance.now() >= holdUntil && !shown.messages.some((m) => m.done === false)) toEnd();
@@ -820,6 +840,14 @@ function tidy() {
   clearTimeout(tidyTimer);
   if (!shown || !scroller.clientHeight) return;
   const { top, bottom, height } = scroller.getBoundingClientRect();
+  const past = [...sooner].filter((part) => {
+    const box = part.getBoundingClientRect();
+    return !part.isConnected || box.bottom < top - height || box.top > bottom + height;
+  });
+  for (const part of past) {
+    part.classList.remove('sooner');
+    sooner.delete(part);
+  }
   const marked = getSelection();
   const range = marked.rangeCount && !marked.isCollapsed ? marked.getRangeAt(0) : null;
   const away = [];
@@ -869,6 +897,8 @@ function show(chat) {
   clearTimeout(tidyTimer);
   built.clear();
   dirty.clear();
+  for (const part of sooner) part.classList.remove('sooner');
+  sooner.clear();
   shown = chat;
   views = [];
   clear(column);
