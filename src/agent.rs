@@ -7460,6 +7460,12 @@ pub fn person_waits(ctx: &ToolContext) -> bool {
     theirs(crate::agent_control::queued(&ctx.session_id)) || (ctx.depth == 0 && theirs(crate::input::queued_steers()))
 }
 
+/// Whether an agent this one works with has written to it or is done, and it
+/// has not heard yet: whatever it waits for, it goes on by itself.
+pub(crate) fn others_wait(ctx: &ToolContext) -> bool {
+    crate::tools::tell::unread(&ctx.session_id) || ctx.state.background_agents.has_reports(&ctx.session_id)
+}
+
 /// Resolves once [`person_waits`], at once if it does already.
 pub async fn person_wrote(ctx: &ToolContext) {
     written_to(&ctx.session_id, ctx.depth == 0, || person_waits(ctx)).await

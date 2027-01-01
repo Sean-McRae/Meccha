@@ -638,6 +638,9 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
         if crate::agent::person_waits(ctx) {
             return Some("the person wrote to you; the program goes on".to_string());
         }
+        if crate::agent::others_wait(ctx) {
+            return Some("an agent you work with wrote to you or is done, and that follows; the program goes on".to_string());
+        }
         if Instant::now() >= deadline {
             return Some(match &regex {
                 Some(_) => format!("timed out after {wait_secs}s waiting for /{pattern}/"),

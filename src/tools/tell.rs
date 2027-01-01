@@ -319,7 +319,7 @@ pub fn read(id: &str) -> Vec<Word> {
     team.get_mut(id).map(|m| std::mem::take(&mut m.words)).unwrap_or_default()
 }
 
-fn unread(id: &str) -> bool {
+pub(crate) fn unread(id: &str) -> bool {
     team().get(id).is_some_and(|m| !m.words.is_empty())
 }
 
@@ -955,6 +955,17 @@ mod tests {
         };
         let (got, _) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run("sleep 60; echo waited"), writes) }).await.expect("the word ends it");
         assert!(!got.is_error && got.output.contains("The rest was left out"), "{}", got.output);
+        // So does every other way to wait; what is waited for goes on.
+        let at = Instant::now();
+        let ctx = context(dir.path(), &main);
+        let got = crate::tools::execute_tool(&ctx, "Bash", &json!({"command": "sleep 20.5; echo up", "run_in_background": true})).await;
+        let task = ctx.state.background.lock().unwrap().keys().next().cloned().expect(&got.output);
+        for (name, input) in [("BashOutput", json!({"task_id": task, "wait": 60})), ("Wait", json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "later"}))] {
+            let got = tokio::time::timeout(Duration::from_secs(10), crate::tools::execute_tool(&ctx, name, &input)).await.expect(name);
+            assert!(!got.is_error && (got.output.contains("running") || got.output.contains("an agent you work with wrote to you")), "{name}: {}", got.output);
+        }
+        crate::tools::execute_tool(&ctx, "TaskStop", &json!({"task_id": task})).await;
+        assert!(at.elapsed() < Duration::from_secs(15));
         // It is still to be read, and work is not cut short by it.
         let got = run("sleep 1; echo done > made.txt; cat made.txt").await;
         assert!(got.output.contains("done"), "{}", got.output);

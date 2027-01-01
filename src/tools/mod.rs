@@ -1976,8 +1976,9 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         // The end of what was only waited for is wanted, not its next line.
         && (size(&task.output_path) <= offset || task.going.moved.load(Ordering::SeqCst))
         && task.status.lock().unwrap().as_str() == "running"
-        // What the person writes goes before what is waited for.
+        // What the person or a colleague says goes before what is waited for.
         && !agent::person_waits(ctx)
+        && !agent::others_wait(ctx)
         && !registry::urgent(&ctx.session_id)
     {
         registry::stir(std::time::Duration::from_millis(50)).await;
