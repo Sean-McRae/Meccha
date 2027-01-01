@@ -6,7 +6,7 @@
 use super::along::{Opens, Source};
 use crate::tools::computer;
 use image::RgbImage;
-use meccha_desk::{guard, Backend, Desk, Picture, Rect, Window};
+use meccha_desk::{guard, Backend, Desk, Picture, Rect, Screen, Window};
 use meccha_watch::stream::{Look, Views};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 const APART: Duration = Duration::from_millis(80);
 /// As wide as a look needs it.
 pub(super) const WIDE: u32 = 640;
+
+const SEALED: &str = "its program forbids pictures of it, and the system gives none";
 
 #[derive(Clone, Debug, PartialEq)]
 enum What {
@@ -42,6 +44,29 @@ pub(in crate::tools) struct Found {
     pub window: Option<u64>,
     /// Other windows the same words would have fitted.
     pub others: Vec<String>,
+    /// What of it is not to be seen in the pictures, and why.
+    pub note: String,
+}
+
+/// As large as a film is made here: like the main screen, and no larger than
+/// is of use to somebody who looks at it.
+pub(in crate::tools) async fn room() -> (u32, u32) {
+    const USUAL: (u32, u32) = (1920, 1080);
+    const MOST: (f64, f64) = (2560.0, 1440.0);
+    let Ok(backend) = computer::pick(&serde_json::json!({})) else { return USUAL };
+    if backend == Backend::Wayland {
+        return USUAL;
+    }
+    let screen = tokio::task::spawn_blocking(move || meccha_desk::open(&backend)?.screens().map(|all| all.into_iter().next()));
+    let Ok(Ok(Ok(Some(screen)))) = tokio::time::timeout(Duration::from_secs(5), screen).await else { return USUAL };
+    // macOS counts fewer points than its pictures have.
+    let finer = if cfg!(target_os = "macos") { screen.scale.max(1.0) } else { 1.0 };
+    let (w, h) = (f64::from(screen.rect.w) * finer, f64::from(screen.rect.h) * finer);
+    if w < 320.0 || h < 200.0 {
+        return USUAL;
+    }
+    let part = (MOST.0 / w).min(MOST.1 / h).min(1.0);
+    ((w * part).round() as u32, (h * part).round() as u32)
 }
 
 /// The window or screen a call names, and how it is opened. Its pictures are
@@ -49,11 +74,11 @@ pub(in crate::tools) struct Found {
 pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<Found, String> {
     let backend = computer::pick(&serde_json::json!({}))?;
     if backend == Backend::Wayland {
-        return Err("This desktop (Wayland) lets no program look at windows all the time.".into());
+        return Err("This desktop (Wayland) lets no program look at windows or screens all the time.".into());
     }
     let (source, on) = (source.clone(), backend.clone());
     // A desktop stays on the thread it was opened on.
-    let (name, what, others) = tokio::task::spawn_blocking(move || {
+    let Chosen { name, what, others, note } = tokio::task::spawn_blocking(move || {
         let mut desk = meccha_desk::open(&on)?;
         choose(desk.as_mut(), &source)
     }).await.map_err(|e| e.to_string())??;
@@ -65,32 +90,86 @@ pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide
         let own = desk.own();
         Ok(Box::new(Shown { desk, own, what, crop, wide, sits: tells, next: Instant::now() }) as Box<dyn Views>)
     });
-    Ok(Found { name, opens, sits, window, others })
+    Ok(Found { name, opens, sits, window, others, note })
 }
 
-fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What, Vec<String>), String> {
+struct Chosen {
+    name: String,
+    what: What,
+    others: Vec<String>,
+    note: String,
+}
+
+/// The screens with their numbers, which are those Computer counts by.
+fn listed(screens: &[Screen]) -> String {
+    let all: Vec<String> = screens.iter().enumerate().map(|(n, s)| format!("\"screen {}\" ({}, {}x{})", n + 1, s.name, s.rect.w, s.rect.h)).collect();
+    all.join(", ") + if all.len() > 1 { ", and \"all screens\"" } else { "" }
+}
+
+/// A screen by its number or its name, "all" as they stand beside each other,
+/// or the main one where nothing is said.
+fn screen(screens: &[Screen], name: &str) -> Option<(String, Rect)> {
+    let called = |n: usize| if screens.len() > 1 { format!("screen {} ({})", n + 1, screens[n].name) } else { "the screen".into() };
+    let found = match name {
+        "all" => return Some((if screens.len() > 1 { "all screens".into() } else { "the screen".into() }, screens.iter().map(|s| s.rect).reduce(|a, b| a.join(&b))?)),
+        "" => screens.iter().position(|s| s.main).unwrap_or(0),
+        name => name.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|n| *n < screens.len()).or_else(|| screens.iter().position(|s| s.name.to_lowercase().contains(&name.to_lowercase())))?,
+    };
+    Some((called(found), screens.get(found)?.rect))
+}
+
+/// What does not show in the pictures of a screen.
+fn left_out(windows: &[Window], own: &[u32], place: &Rect) -> String {
+    let all: Vec<&Window> = windows.iter().filter(|w| !w.minimised && !w.rect.meet(place).empty()).collect();
+    let named = |which: &dyn Fn(&Window) -> bool| {
+        let mut names: Vec<&str> = all.iter().filter(|w| which(w)).map(|w| w.program.as_str()).collect();
+        names.dedup();
+        names.join(", ")
+    };
+    let (kept, sealed) = (named(&|w| guard::persons(w).is_some()), named(&|w| w.sealed && !own.contains(&w.pid)));
+    let mut out = String::new();
+    if all.iter().any(|w| own.contains(&w.pid)) {
+        out += " Meccha's own window is black in it.";
+    }
+    if !kept.is_empty() {
+        out += &format!(" {kept} is black in it: that is the person's own.");
+    }
+    if !sealed.is_empty() {
+        out += &format!(" {sealed} cannot be seen in it: the program forbids pictures of it.");
+    }
+    out
+}
+
+fn choose(desk: &mut dyn Desk, source: &Source) -> Result<Chosen, String> {
     if let Source::Screen(name) = source {
         let screens = desk.screens()?;
-        let found = if name.is_empty() { screens.iter().find(|s| s.main).or(screens.first()) } else { screens.iter().find(|s| s.name.to_lowercase().contains(name)).or_else(|| screens.get(name.parse::<usize>().ok()?.checked_sub(1)?)) };
-        let Some(screen) = found else {
-            return Err(format!("There is no screen \"{name}\". There are: {}.", screens.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
-        };
-        let which = if screens.len() > 1 { format!("the screen {}", screen.name) } else { "the screen".into() };
-        return Ok((which, What::Screen(screen.rect), Vec::new()));
+        let (name, place) = screen(&screens, name).ok_or_else(|| format!("There is no screen \"{name}\". There is {}.", listed(&screens)))?;
+        let own = desk.own();
+        let note = desk.windows().map(|all| left_out(&all, &own, &place)).unwrap_or_default();
+        return Ok(Chosen { name, what: What::Screen(place), others: Vec::new(), note });
     }
     let Source::Window(asked) = source else { return Err("That is no window.".into()) };
     let own = desk.own();
     let windows: Vec<Window> = desk.windows()?.into_iter().filter(|w| !w.shell && !w.popup && !own.contains(&w.pid)).collect();
     let hits = fitting(&windows, asked);
     let Some(window) = hits.first().copied() else {
+        let screens = desk.screens().unwrap_or_default();
+        // A screen by its bare name.
+        if let Some((name, place)) = screens.iter().find(|s| s.name.eq_ignore_ascii_case(asked.trim())).and_then(|s| screen(&screens, &s.name)) {
+            return Ok(Chosen { name, what: What::Screen(place), others: Vec::new(), note: left_out(&windows, &own, &place) });
+        }
         let names: Vec<String> = windows.iter().take(20).map(|w| told_apart(w, &windows)).collect();
-        return Err(format!("No window is called \"{asked}\". Open are: {}.", if names.is_empty() { "none".into() } else { names.join("; ") }));
+        let more = if screens.len() > 1 { format!(" Screens: {}.", listed(&screens)) } else { String::new() };
+        return Err(format!("No window is called \"{asked}\". Open are: {}.{more}", if names.is_empty() { "none".into() } else { names.join("; ") }));
     };
     if let Some(why) = guard::persons(window) {
         return Err(format!("{why}."));
     }
+    if window.sealed {
+        return Err(format!("{}: {SEALED}.", told_apart(window, &windows)));
+    }
     let others = hits[1..].iter().take(20).map(|w| told_apart(w, &windows)).collect();
-    Ok((told_apart(window, &windows), What::Window(window.id), others))
+    Ok(Chosen { name: told_apart(window, &windows), what: What::Window(window.id), others, note: String::new() })
 }
 
 /// The windows these words fit best, the topmost first: a title, a program,
@@ -178,6 +257,9 @@ impl Shown {
                 if guard::persons(window).is_some() {
                     return Look::Unseen(at, "it shows something that is the person's own".into());
                 }
+                if window.sealed {
+                    return Look::Unseen(at, SEALED.into());
+                }
                 let picture = match self.desk.portrait(id) {
                     Ok(Some(picture)) => self.with_menus(picture, window, &windows),
                     // Where it can only be seen as the screen shows it, it
@@ -193,7 +275,9 @@ impl Shown {
                 };
                 (picture, window.rect)
             }
-            What::Screen(rect) => match self.desk.capture(rect) {
+            // The system's own question, or its lock: of that it gives no
+            // picture, or a black one.
+            What::Screen(rect) => match self.desk.closed().map_or_else(|| self.desk.capture(rect), Err) {
                 Ok(mut picture) => {
                     for w in windows.iter().filter(|w| !w.minimised && (self.own.contains(&w.pid) || guard::persons(w).is_some())) {
                         cover(&mut picture, &rect, &w.rect);
@@ -272,6 +356,23 @@ mod tests {
         assert_eq!([ids("letter"), ids("writer"), ids("Letter (Writer)"), ids("to ada"), ids("Writer \"Notes\""), ids("player")], [vec![9, 4], vec![9, 3, 4], vec![9, 4], vec![5], vec![3], vec![6]]);
         assert_eq!([ids("Letter (Writer) #1"), ids("Letter (Writer) #2"), ids("Letter #3"), ids("Editor"), ids(" ")], [vec![4], vec![9], vec![], vec![], vec![]]);
         assert_eq!([told_apart(&all[0], &all), told_apart(&all[1], &all), told_apart(&all[2], &all)], ["Letter (Writer) #2", "Notes (Writer)", "Letter (Writer) #1"]);
+    }
+
+    #[test]
+    fn a_screen_is_found_by_its_number_or_name_and_all_of_them_are_one_place() {
+        let one = |name: &str, x: i32, w: i32, main| Screen { name: name.into(), rect: Rect::new(x, 0, w, 800), scale: 1.0, main };
+        let all = [one("DP-2", 0, 1280, true), one("HDMI-1", -1000, 1000, false)];
+        let at = |name: &str| screen(&all, name).map(|(name, rect)| (name, rect.x, rect.w));
+        assert_eq!([at(""), at("1"), at("2"), at("hdmi-1"), at("dp-2")], [Some(("screen 1 (DP-2)".to_string(), 0, 1280)), at(""), Some(("screen 2 (HDMI-1)".into(), -1000, 1000)), at("2"), at("")]);
+        assert_eq!((at("all"), at("3"), at("vga")), (Some(("all screens".into(), -1000, 2280)), None, None));
+        assert_eq!((listed(&all), listed(&all[..1])), ("\"screen 1\" (DP-2, 1280x800), \"screen 2\" (HDMI-1, 1000x800), and \"all screens\"".into(), "\"screen 1\" (DP-2, 1280x800)".to_string()));
+        assert_eq!(screen(&all[..1], "all").unwrap().0, "the screen");
+        // What is black in its pictures is said before they are made.
+        let window = |program: &str, pid, x| Window { program: program.into(), pid, rect: Rect::new(x, 0, 100, 100), ..Window::default() };
+        let windows = [window("Meccha", 7, 0), Window { sealed: true, ..window("Player", 8, 50) }, window("Notes", 9, 50), Window { sealed: true, ..window("Cinema", 10, -900) }];
+        let said = left_out(&windows, &[7], &all[0].rect);
+        assert!(said.contains("Meccha's own window is black") && said.contains("Player cannot be seen") && !said.contains("Notes") && !said.contains("Cinema"), "{said}");
+        assert_eq!(left_out(&windows[2..3], &[7], &all[0].rect), "");
     }
 
     #[test]

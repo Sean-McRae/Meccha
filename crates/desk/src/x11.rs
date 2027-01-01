@@ -729,6 +729,7 @@ impl X11 {
             popup: false,
             shell: is(&kind, "TYPE_DOCK") || is(&kind, "TYPE_DESKTOP"),
             raised: false,
+            sealed: false,
         })
     }
 

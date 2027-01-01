@@ -513,11 +513,25 @@ its own.
   changes nothing, and the answer says what can. Windows are found by title,
   program or both, those of the same name by a number behind it ("#2"); a tab
   that is not in front by its title or address.
-- The film keeps the size of what it began with. What has another shape is in it
-  whole, on a quiet ground, never stretched; what is larger is smaller there, and
-  has all its points again where it is shown close. A list in `of` puts several
+- The film is as large as the main screen (at most 2560x1440; 1920x1080 where
+  there is none), or as what it began with where that is larger. So a small dialog
+  may come first. Everything is in it whole, on a quiet ground, never stretched:
+  what is smaller is shown up to twice as large, what is larger is smaller there,
+  and has all its points again where it is shown close. A list in `of` puts several
   into one picture (`beside`), side by side or one under the other, whichever
   leaves them larger. Places are then said by words, not by numbers.
+- A terminal of Meccha's own and a command in its background have no window. They
+  are drawn from what stands on them (`record/console.rs`, `meccha_pixels::cells`)
+  in letters that are all equally wide, with their colors and the cursor, as large
+  as fits the film. What the output keeps back is a row of dots there; also where a
+  line is broken. `close` and marks find words in them.
+- Screens have the numbers Computer counts by, and their names; "all screens" is one
+  picture of them as they stand. What is black or missing in it (Meccha's own
+  window, a password manager, a program that forbids pictures of itself) is said
+  when it begins. While the system asks its own security question or is locked, no
+  picture is taken, and that is said; so is a picture that is nothing but black.
+  Wayland gives a program no lasting view of windows or of the screen: the page and
+  the terminals can be filmed there.
 - The agent is told when what the film shows cannot be seen for a second or is
   gone: the last picture stands until it shows something else. It is told once,
   too, when it works in a window or a page that the film does not show. Nothing

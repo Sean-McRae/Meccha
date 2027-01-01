@@ -322,7 +322,8 @@ screen into a file the agent may write. A password program and questions of the
 system are left out: a film of a window stands still there, in one of the screen
 they are blackened. Everything else that is shown is in the film, keys and names
 too; `cover` writes a second one with solid black over them, and the first stays. The person is told when it begins and each time it shows something else, sees a sign as long as it lasts, and
-ends it at any moment. The camera is never recorded.
+ends it at any moment. Of a terminal of Meccha's own no more is drawn than its
+output gives the agent. The camera is never recorded.
 
 **What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
 terminal Chrome's profile stays in `browser/profile` in Meccha's config

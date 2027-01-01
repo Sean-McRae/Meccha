@@ -69,6 +69,11 @@ const CLOSEST: f32 = 3.0;
 /// And so many points across are always shown: what is around a place tells
 /// where it is.
 const ACROSS: f32 = 440.0;
+/// What is smaller than the film is shown larger until it fills it, but not
+/// more than so many times: then it is no longer sharp.
+const LARGER: f32 = 2.0;
+/// And where it would be hardly larger, it stays point for point as it is.
+const AS_IT_IS: f32 = 0.92;
 /// Less than this is no going close, only a restless picture: then all of it
 /// stays to be seen.
 const CLOSE: f32 = 1.25;
@@ -384,7 +389,14 @@ impl Recording {
     /// `still`: how many seconds of a standstill are shown; `None`: all, and
     /// nothing is put in either. `captions`: a strip under the picture says
     /// the title. Returns with the first picture.
+    /// As large as the first picture.
     pub fn begin(path: &Path, opens: Opens, still: Option<f64>, captions: bool) -> Result<Recording, String> {
+        Recording::begin_in((0, 0), path, opens, still, captions)
+    }
+
+    /// The same, and at least as large as `room`: what comes after the first
+    /// picture may be larger than that.
+    pub fn begin_in(room: (u32, u32), path: &Path, opens: Opens, still: Option<f64>, captions: bool) -> Result<Recording, String> {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
             return Err(format!("{} must end in .mp4: that is what is written.", path.display()));
         }
@@ -411,7 +423,7 @@ impl Recording {
                     }
                 };
                 let mut threads = Vec::new();
-                let done = match Making::new(&to, how, &looking.image, still, captions) {
+                let done = match Making::new(&to, how, &looking.image, room, still, captions) {
                     Ok(making) => {
                         if ready.send(Ok((making.whole(), making.size))).is_err() || gone.load(Ordering::SeqCst) {
                             making.throw_away();
@@ -662,17 +674,17 @@ struct Making {
 }
 
 impl Making {
-    fn new(path: &Path, how: Encoder, first: &RgbImage, still: Option<f64>, captions: bool) -> Result<Making, String> {
+    fn new(path: &Path, how: Encoder, first: &RgbImage, room: (u32, u32), still: Option<f64>, captions: bool) -> Result<Making, String> {
         // The usual way of a film to keep its colors wants even sides.
         let even = |side: u32| (side & !1).max(16);
-        let size = (even(first.width()), even(first.height()));
+        let size = (even(first.width().max(room.0)), even(first.height().max(room.1)));
         let strip = if captions { Some(strip("", size.0, even(size.1 / 11).max(48))?) } else { None };
         let whole = (size.0, size.1 + strip.as_ref().map_or(0, RgbImage::height));
         let rate = rate(whole);
         let writer = Writer::start(&part(path, "mkv"), how, whole, rate)?;
         let now = Now::of(first.clone(), size);
         Ok(Making {
-            path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::all(size), marks: None, ready: None, pointer: None, before: None, lit: None,
+            path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::rests(now.came, size), marks: None, ready: None, pointer: None, before: None, lit: None,
             mark: now.image.clone(), now, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
             speaks_until: 0.0, acts_from: 0.0, seen_until: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
         })
@@ -806,6 +818,11 @@ impl Making {
     fn shows(&mut self, image: RgbImage) {
         self.pictures += 1;
         let new = Now::of(image, self.size);
+        // Shown whole, it stays whole when it has another size.
+        if new.came != self.now.came && self.view.to == rest(&lies(self.now.came, self.size), self.size) {
+            self.view = Close::rests(new.came, self.size);
+            self.ready = None;
+        }
         if new.image != self.now.image {
             self.ready = None;
         }
@@ -850,10 +867,12 @@ impl Making {
     /// How all that is asked for is shown in what is there then, or why it
     /// cannot be. Nothing has begun yet.
     fn fits(&self, step: &Step, now: &Now) -> Result<Shows, String> {
-        let lies = step.one.as_ref().map_or_else(|| lies(now.came, self.size), |one| self.put(one, step.seen, now.came));
+        let whole = lies(now.came, self.size);
+        let rest = rest(&whole, self.size);
         if step.close.is_none() && step.marks.is_empty() {
-            return Ok(Shows { view: all(self.size), lies, marks: None });
+            return Ok(Shows { view: rest, lies: whole, marks: None });
         }
+        let one = step.one.as_ref().map_or(whole, |one| self.put(one, step.seen, now.came));
         if let Some((w, h)) = step.seen {
             let (is, was) = (now.came.0 as f32 / now.came.1.max(1) as f32, w as f32 / h.max(1) as f32);
             if (is / was - 1.0).abs() > 0.03 {
@@ -866,12 +885,12 @@ impl Making {
         if let Some(at) = close.iter().chain(marks.iter().map(|m| &m.at)).find(|at| !shown(at, self.size)) {
             return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({}x{}).", at.x, at.y, at.w, at.h, self.size.0, self.size.1));
         }
-        let views = close.map_or(vec![all(self.size)], |at| {
+        let views = close.map_or(vec![rest], |at| {
             let at = if step.snug { ink.snug(&at) } else { at };
-            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), &lies, self.size)
+            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), &one, rest, self.size)
         });
         if marks.is_empty() {
-            return Ok(Shows { view: views[0], lies, marks: None });
+            return Ok(Shows { view: views[0], lies: if views[0] == rest { whole } else { one }, marks: None });
         }
         // As close as it can be with room for what is written.
         let mut best: Option<(Place, Plan)> = None;
@@ -889,7 +908,7 @@ impl Making {
         }
         let Some((view, plan)) = best else { return Err("The marks have no place in the picture.".into()) };
         let bare = now.near(&view, false);
-        Ok(Shows { view, lies, marks: Some(Laid::new(plan, bare)) })
+        Ok(Shows { view, lies: if view == rest { whole } else { one }, marks: Some(Laid::new(plan, bare)) })
     }
 
     fn chapter(&mut self, step: Step, shows: Shows, now: Option<Now>) -> Result<Begun, String> {
@@ -942,7 +961,8 @@ impl Making {
         let (at, to) = (self.at(), shows.view);
         let (mut from, mut lay, new) = (self.view.at(at), self.view.lies(at), now.is_some());
         if let Some(now) = now {
-            (from, lay) = (all(self.size), shows.lies);
+            lay = lies(now.came, self.size);
+            from = rest(&lay, self.size);
             self.pictures += 1;
             self.mark = now.image.clone();
             self.now = now;
@@ -1034,7 +1054,7 @@ impl Now {
         match &self.full {
             _ if *view == all(size) => self.image.clone(),
             Some(full) if !moves => sharp(full, view, size),
-            _ => larger(&self.image, view, moves),
+            _ => larger(&self.image, view),
         }
     }
 }
@@ -1104,6 +1124,18 @@ fn held(view: &Place, lies: &Place, size: (u32, u32)) -> Place {
     Place::new(one(view.x, view.w, lies.x, lies.w, size.0), one(view.y, view.h, lies.y, lies.h, size.1), view.w, view.h)
 }
 
+/// What is shown of the film where nothing is shown close: all that lies there,
+/// as large as it is still sharp.
+fn rest(lies: &Place, size: (u32, u32)) -> Place {
+    let whole = all(size);
+    let part = (lies.w / whole.w).max(lies.h / whole.h).max(1.0 / LARGER);
+    if part > AS_IT_IS {
+        return whole;
+    }
+    let view = held(&Place::new(0.0, 0.0, (whole.w * part).ceil(), (whole.h * part).ceil()), lies, size);
+    Place::new(view.x.round(), view.y.round(), view.w, view.h)
+}
+
 fn all((w, h): (u32, u32)) -> Place {
     Place::new(0.0, 0.0, w as f32, h as f32)
 }
@@ -1116,8 +1148,8 @@ fn shown(at: &Place, size: (u32, u32)) -> bool {
 /// The parts of the picture that show this place close, in the shape of the
 /// film: the closest first, with the place in the middle, then with more room
 /// on one side of it, then less close. None goes beyond what it is in, which
-/// lies at `lies`.
-fn views(at: &Place, lies: &Place, size: (u32, u32)) -> Vec<Place> {
+/// lies at `lies`. `rest`: how it is shown where nothing is close.
+fn views(at: &Place, lies: &Place, rest: Place, size: (u32, u32)) -> Vec<Place> {
     let whole = all(size);
     let at = at.within(&whole);
     let least = (at.w / whole.w * 1.15).max(at.h / whole.h * 1.15).max(1.0 / CLOSEST).max(ACROSS / whole.w).min(1.0);
@@ -1130,12 +1162,12 @@ fn views(at: &Place, lies: &Place, size: (u32, u32)) -> Vec<Place> {
         let (mx, my) = (((w - at.w) / 2.0).min(w * 0.04), ((h - at.h) / 2.0).min(h * 0.04));
         for (x, y) in [(x, y), (at.x - mx, y), (at.x + at.w + mx - w, y), (x, at.y - my), (x, at.y + at.h + my - h)] {
             let view = held(&Place::new(x, y, w, h), lies, size);
-            if !out.contains(&view) && whole.w >= view.w * CLOSE {
+            if !out.contains(&view) && rest.w >= view.w * CLOSE {
                 out.push(view);
             }
         }
     }
-    out.push(whole);
+    out.push(rest);
     out
 }
 
@@ -1202,8 +1234,11 @@ struct Close {
 }
 
 impl Close {
-    fn all(size: (u32, u32)) -> Close {
-        Close { from: all(size), to: all(size), lies: (all(size), all(size)), size, since: 0.0, until: 0.0 }
+    /// All of a picture of this size.
+    fn rests(came: (u32, u32), size: (u32, u32)) -> Close {
+        let lies = lies(came, size);
+        let view = rest(&lies, size);
+        Close { from: view, to: view, lies: (lies, lies), size, since: 0.0, until: 0.0 }
     }
 
     fn at(&self, at: f64) -> Place {
@@ -1224,37 +1259,38 @@ impl Close {
     }
 }
 
-/// `view` as large as the picture is. On the way there it need not be sharp,
-/// but it must not tremble: then parts of a point count.
-fn larger(image: &RgbImage, view: &Place, moves: bool) -> RgbImage {
+/// `view` as large as the picture is: sharp, and without a tremble on the way
+/// there, for parts of a point count. What lies beyond the view does not shine
+/// in at its edge.
+fn larger(image: &RgbImage, view: &Place) -> RgbImage {
+    /// Shares of four points beside each other, which are this together.
+    const ONE: f32 = 4096.0;
     let (w, h) = image.dimensions();
-    if !moves {
-        let end = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most);
-        let (x, y) = (end(view.x, w - 1), end(view.y, h - 1));
-        let part = imageops::crop_imm(image, x, y, end(view.w, w - x).max(1), end(view.h, h - y).max(1)).to_image();
-        return imageops::resize(&part, w, h, imageops::FilterType::CatmullRom);
-    }
-    // For each line and column: the one before, the one after, and how much
-    // of that, in 256ths.
-    let ways = |from: f32, long: f32, count: u32| -> Vec<(usize, usize, u32)> {
+    let ways = |from: f32, long: f32, count: u32| -> Vec<([usize; 4], [i32; 4])> {
+        let last = ((from + long).round() as i64 - 1).clamp(0, i64::from(count) - 1);
+        let first = (from.round() as i64).clamp(0, last);
         (0..count).map(|n| {
-            let at = (from + (n as f32 + 0.5) * long / count as f32 - 0.5).clamp(0.0, (count - 1) as f32);
-            let low = at as usize;
-            (low, (low + 1).min(count as usize - 1), ((at - low as f32) * 256.0) as u32)
+            let at = from + (n as f32 + 0.5) * long / count as f32 - 0.5;
+            let (low, t) = (at.floor() as i64, at - at.floor());
+            let (t2, t3) = (t * t, t * t * t);
+            let mut shares = [(2.0 * t2 - t3 - t) / 2.0, (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0, (4.0 * t2 - 3.0 * t3 + t) / 2.0, (t3 - t2) / 2.0].map(|s| (s * ONE).round() as i32);
+            shares[1] += ONE as i32 - shares.iter().sum::<i32>();
+            (std::array::from_fn(|i| (low + i as i64 - 1).clamp(first, last) as usize), shares)
         }).collect()
     };
     let (columns, lines) = (ways(view.x, view.w, w), ways(view.y, view.h, h));
+    let (Some(top), Some(bottom)) = (lines.first().map(|l| l.0[0]), lines.last().map(|l| l.0[3])) else { return image.clone() };
     let (raw, wide) = (image.as_raw(), w as usize * 3);
-    let mut out = Vec::with_capacity(raw.len());
-    for (top, bottom, down) in lines {
-        let (top, bottom) = (&raw[top * wide..][..wide], &raw[bottom * wide..][..wide]);
-        for (left, right, over) in &columns {
-            for c in 0..3 {
-                let one = |line: &[u8]| u32::from(line[left * 3 + c]) * (256 - over) + u32::from(line[right * 3 + c]) * over;
-                out.push(((one(top) * (256 - down) + one(bottom) * down) >> 16) as u8);
-            }
-        }
-    }
+    // Across first, for the lines that are in it; 64ths of a value.
+    let across: Vec<Vec<i16>> = meccha_pixels::at_once(bottom + 1 - top, |y| {
+        let line = &raw[(top + y) * wide..][..wide];
+        columns.iter().flat_map(|(at, shares)| (0..3).map(move |c| ((0..4).map(|i| i32::from(line[at[i] * 3 + c]) * shares[i]).sum::<i32>() >> 6) as i16)).collect()
+    });
+    let out = meccha_pixels::at_once(h as usize, |y| {
+        let (at, shares) = &lines[y];
+        let [a, b, c, d] = at.map(|n| &across[n - top][..wide]);
+        (0..wide).map(|i| ((i32::from(a[i]) * shares[0] + i32::from(b[i]) * shares[1] + i32::from(c[i]) * shares[2] + i32::from(d[i]) * shares[3] + (1 << 17)) >> 18).clamp(0, 255) as u8).collect::<Vec<u8>>()
+    }).concat();
     RgbImage::from_raw(w, h, out).unwrap_or_else(|| image.clone())
 }
 
@@ -2066,24 +2102,28 @@ mod tests {
         assert!(image.pixels().any(|p| p.0 == [20, 20, 20]) && image.pixels().any(|p| p.0 == [235, 90, 30]));
         // Close, and never beyond the edge.
         let place = Place::new(1_840.0, 10.0, 80.0, 40.0);
-        let some = views(&place, &all((1920, 1080)), (1920, 1080));
+        let some = views(&place, &all((1920, 1080)), all((1920, 1080)), (1920, 1080));
         assert!(some[0].y == 0.0 && (some[0].w * CLOSEST - 1920.0).abs() < 0.1, "{some:?}");
         for view in &some {
             assert!(view.x + view.w <= 1920.1 && view.y + view.h <= 1080.1 && (place.within(view).w - place.w).abs() < 0.1 && (place.within(view).h - place.h).abs() < 0.1, "{view:?}");
         }
-        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), &all((640, 360)), (640, 360)), [all((640, 360))]);
+        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), &all((640, 360)), all((640, 360)), (640, 360)), [all((640, 360))]);
     }
 
     #[test]
     fn a_picture_shown_larger_is_that_part_of_it() {
         let image = page(640, 360, 100, [30, 30, 200]);
         let view = Place::new(100.0, 40.0, 80.0, 45.0);
-        for moves in [false, true] {
-            let out = larger(&image, &view, moves);
-            assert_eq!(out.dimensions(), (640, 360));
-            assert!(near(out.get_pixel(320, 180).0, [30, 30, 200]) && near(out.get_pixel(10, 10).0, [30, 30, 200]), "{moves}");
-        }
-        assert!(larger(&image, &all((640, 360)), true) == image);
+        let out = larger(&image, &view);
+        assert_eq!(out.dimensions(), (640, 360));
+        assert!(near(out.get_pixel(320, 180).0, [30, 30, 200]) && near(out.get_pixel(10, 10).0, [30, 30, 200]));
+        assert!(larger(&image, &all((640, 360))) == image);
+        // Lines stay lines, and the ground beside a window is not in it.
+        let lines = RgbImage::from_fn(640, 360, |x, _| Rgb(if x < 160 { [255, 0, 0] } else if x % 8 < 4 { [0; 3] } else { [250; 3] }));
+        let twice = larger(&lines, &Place::new(160.0, 90.0, 320.0, 180.0));
+        let row: Vec<[u8; 3]> = (0..640).map(|x| twice.get_pixel(x, 100).0).collect();
+        assert!(row.iter().all(|c| c[0] == c[1]), "nothing red: {:?}", &row[..6]);
+        assert!((0..640).filter(|x| x % 16 == 4).all(|x| row[x][0] < 8) && (0..640).filter(|x| x % 16 == 12).all(|x| row[x][0] > 242), "{:?}", &row[..32]);
     }
 
     /// A form as a program or a page draws it: fields with a word in them, on
@@ -2142,7 +2182,7 @@ mod tests {
 
     /// A film that has begun with this picture.
     fn making(dir: &Path, first: &RgbImage) -> Making {
-        Making::new(&dir.join("form.mp4"), Encoder::find().unwrap(), first, Some(STILL), false).unwrap()
+        Making::new(&dir.join("form.mp4"), Encoder::find().unwrap(), first, (0, 0), Some(STILL), false).unwrap()
     }
 
     #[test]
@@ -2152,7 +2192,7 @@ mod tests {
             let form = Form::fields(dark).0;
             let film = making(&dir, &form);
             // Hardly closer is not closer.
-            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), &all((760, 520)), (760, 520)), [all((760, 520))]);
+            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), &all((760, 520)), all((760, 520)), (760, 520)), [all((760, 520))]);
             let field = Place::new(146.0, 56.0, 304.0, 34.0);
             let label = |kind, at, text: &str| Mark { kind, at, text: text.into(), color: None, times: None, snug: false };
             let shows = film.fits(&Step { close: Some(field), marks: vec![label(meccha_pixels::mark::Kind::Label, field, "DD.MM.YYYY")], ..step("Arrival") }, &film.now);
@@ -2198,13 +2238,13 @@ mod tests {
         assert_eq!((narrow.view.x + narrow.view.w / 2.0, narrow.view.y), (640.0, 140.0), "{:?}", narrow.view);
         assert_eq!((beside.view.x, beside.view.y), (700.0, 100.0), "{:?}", beside.view);
         // At the other end of it, too.
-        let last = views(&Place::new(1_000.0, 640.0, 20.0, 20.0), &field.lies, size)[0];
+        let last = views(&Place::new(1_000.0, 640.0, 20.0, 20.0), &field.lies, rest(&field.lies, size), size)[0];
         assert_eq!((last.x + last.w, last.y + last.h), (1020.0, 660.0));
         // And on the way there and back, without a jump.
         for (from, to, lies) in [
-            (all(size), field.view, (field.lies, field.lies)),
-            (field.view, all(size), (field.lies, field.lies)),
-            (all(size), narrow.view, (narrow.lies, narrow.lies)),
+            (rest(&field.lies, size), field.view, (field.lies, field.lies)),
+            (field.view, rest(&field.lies, size), (field.lies, field.lies)),
+            (rest(&narrow.lies, size), narrow.view, (narrow.lies, narrow.lies)),
             (beside.view, all(size), (right, all(size))),
         ] {
             let way = Close { from, to, lies, size, since: 0.0, until: 1.0 };
@@ -2222,6 +2262,36 @@ mod tests {
             }
             assert_eq!(way.at(0.0), from);
         }
+    }
+
+    // What comes first may be a small dialog: the film is made for what comes
+    // after it, and each is as large in it as it can be.
+    #[test]
+    fn a_film_has_room_for_what_is_larger_than_its_first_picture() {
+        let size = (1280, 800);
+        // Twice as large at most, whole, and in the middle.
+        let shown = |came| rest(&lies(came, size), size);
+        assert_eq!([shown((420, 160)), shown((640, 400)), shown((960, 600)), shown((1280, 800)), shown((1250, 500)), shown((2560, 800))], [Place::new(320.0, 200.0, 640.0, 400.0), Place::new(320.0, 200.0, 640.0, 400.0), Place::new(160.0, 100.0, 960.0, 600.0), all(size), all(size), all(size)]);
+        let Some(dir) = folder("room") else { return };
+        let path = dir.join("room.mp4");
+        // It grows while it is filmed, and is whole then too.
+        let grows = drawn(|t| Look::New(Instant::now(), if t < 1.0 { page(320, 200, 100, RED) } else { page(960, 600, 800, RED) }));
+        let film = Recording::begin_in(size, &path, grows, None, false).unwrap();
+        assert_eq!(film.picture(), size);
+        std::thread::sleep(Duration::from_millis(2_000));
+        let desktop = film.shows(step(""), at(still(1280, 800, GREEN)), false).unwrap().at;
+        std::thread::sleep(Duration::from_millis(700));
+        let small = film.shows(step(""), at(still(320, 200, BLUE)), false).unwrap().at;
+        std::thread::sleep(Duration::from_millis(700));
+        let done = film.end().unwrap();
+        println!("{desktop} {small} {done:?}");
+        // The square is from 100, 50 to 180, 90 of the page, or from 800 on.
+        let edge = |when: f64, x: u32, y: u32| color(&path, when, x, y);
+        assert!(near(edge(0.3, 320 + 250, 200 + 130), RED) && near(edge(0.3, 200, 400), EDGE.0), "{:?}", edge(0.3, 570, 330));
+        let grown = desktop - 0.2;
+        assert!(near(edge(grown, (840.0 * 1280.0 / 960.0) as u32, 93), RED) && !near(edge(grown, 200, 400), EDGE.0), "{:?}", edge(grown, 1120, 93));
+        assert!(near(edge(desktop + 0.3, 140, 70), GREEN) && near(edge(small + 0.4, 570, 330), BLUE) && near(edge(small + 0.4, 1200, 400), EDGE.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

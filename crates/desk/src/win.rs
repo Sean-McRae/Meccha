@@ -979,7 +979,9 @@ impl Desk for Windows {
             }
             let (pid, program, file, raised) = self.program(w);
             let maximised = unsafe { IsZoomed(w) }.as_bool();
-            out.push(Window { id: w.0 as usize as u64, title, program, file, pid, rect, minimised, maximised, front: w == front, blocked, popup, shell, raised });
+            let mut shut = 0u32;
+            let _ = unsafe { GetWindowDisplayAffinity(w, &mut shut) };
+            out.push(Window { id: w.0 as usize as u64, title, program, file, pid, rect, minimised, maximised, front: w == front, blocked, popup, shell, raised, sealed: shut != 0 });
         }
         Ok(out)
     }
