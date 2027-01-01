@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// Real media containers. Not here on purpose: hls, dash, concat, image2 and
 /// other formats that are lists of further files or addresses.
-const CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,live_flv,mpegts,mpeg,mpegvideo,ogg,wav,w64,mp3,flac,aac,ac3,eac3,aiff,au,caf,amr,asf,gif,apng,ivf,h264,hevc,av1,obu,m4v,h263,mjpeg,dv,mxf,rm,nut,yuv4mpegpipe,wv,ape,tta,tak,dts,truehd,opus,mpc,mpc8,voc,bink,smk,nsv,swf";
+pub(crate) const CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,live_flv,mpegts,mpeg,mpegvideo,ogg,wav,w64,mp3,flac,aac,ac3,eac3,aiff,au,caf,amr,asf,gif,apng,ivf,h264,hevc,av1,obu,m4v,h263,mjpeg,dv,mxf,rm,nut,yuv4mpegpipe,wv,ape,tta,tak,dts,truehd,opus,mpc,mpc8,voc,bink,smk,nsv,swf";
 /// Pictures looked at to measure movement, and their longest side.
 const FILM: f64 = 2_400.0;
 const FILM_SIDE: u32 = 240;
@@ -255,7 +255,7 @@ impl Source {
         Ok(())
     }
 
-    fn named(&self) -> OsString {
+    pub(crate) fn named(&self) -> OsString {
         // "file:" so that no name is taken for an option or another protocol.
         let mut name = OsString::from("file:");
         name.push(&self.path);

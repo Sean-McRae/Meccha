@@ -15,11 +15,40 @@ const SETTINGS = ['.meccha/settings.json', '.meccha/settings.local.json', '.mecc
 
 const sameKey = (dir) => (process.platform === 'win32' ? dir.replace(/^\\\\\?\\(?:UNC\\)?/i, '').toLowerCase() : dir);
 
-/** That the CLI has begun its book of what the person agreed to. */
+const logsIn = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((file) => file.endsWith('.jsonl')).map((file) => path.join(dir, file)) : []);
+
+/** The first line of a file, which may go on for long after it. */
+function firstLine(file) {
+  const from = fs.openSync(file, 'r');
+  try {
+    const piece = Buffer.alloc(16384);
+    const read = [];
+    for (let size; (size = fs.readSync(from, piece)) > 0; ) {
+      const end = piece.subarray(0, size).indexOf(10);
+      read.push(Buffer.from(piece.subarray(0, end < 0 ? size : end)));
+      if (end >= 0) break;
+    }
+    return Buffer.concat(read).toString('utf8');
+  } finally {
+    fs.closeSync(from);
+  }
+}
+
+/** Whether a session says which CLI began it: only those that keep a book do. */
+function versioned(log) {
+  try {
+    const { type, meta } = JSON.parse(firstLine(log));
+    return type === 'meta' && !!meta.version;
+  } catch {
+    return false; // no session
+  }
+}
+
+/** That the CLI has begun its book of what the person agreed to: its log tells of it, or a session since then is there. */
 function begun() {
-  const logs = path.join(configDir(), 'audit');
-  if (!fs.existsSync(logs)) return false;
-  return fs.readdirSync(logs).some((file) => file.endsWith('.jsonl') && fs.readFileSync(path.join(logs, file), 'utf8').includes('agreed-began'));
+  if (logsIn(path.join(configDir(), 'audit')).some((log) => fs.readFileSync(log, 'utf8').includes('agreed-began'))) return true;
+  const projects = path.join(configDir(), 'projects');
+  return fs.existsSync(projects) && fs.readdirSync(projects, { withFileTypes: true }).some((dir) => dir.isDirectory() && logsIn(path.join(projects, dir.name)).some(versioned));
 }
 
 /**

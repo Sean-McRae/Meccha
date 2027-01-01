@@ -6,7 +6,7 @@ const actions = new Map();
 
 /**
  * action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon, keys:
- * 'mod+n', run, when }) `when` hides and blocks it while it returns false;
+ * 'mod+n', words, run, when }) `words`: other names it is searched by. `when` hides and blocks it while it returns false;
  * `hidden: true` keeps it out of the palette.
  */
 export function action(spec) {

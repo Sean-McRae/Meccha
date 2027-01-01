@@ -81,7 +81,7 @@ fn words(text: &str) -> BTreeSet<String> {
 
 /// The words of a request without the paths and addresses in it, which say
 /// where, not what.
-pub(super) fn subject(request: &str) -> BTreeSet<String> {
+pub(crate) fn subject(request: &str) -> BTreeSet<String> {
     words(&request.split_whitespace().filter(|w| !w.contains('/') && !w.contains('\\')).collect::<Vec<_>>().join(" "))
 }
 
@@ -264,7 +264,7 @@ pub fn block(method: &Method) -> String {
     // Said once it came back often enough to be worth it, and only where no
     // skill leads the way already.
     if method.helped >= 2 && !method.steps.iter().any(|s| s.contains("used the skill")) {
-        out.push_str(&format!("Such work was done here {} times now. When this one is proven too, write down what is the same every time as a skill (.meccha/skills/NAME/SKILL.md) or a script, and look first whether one there covers it already.\n", method.helped + 1));
+        out.push_str(&format!("Such work was done here {} times now. When this one is proven too, write down what is the same every time as a skill ({}) or a script, and look first whether one covers it already.\n", method.helped + 1, crate::skill_record::PLACE));
     }
     if method.trust == Trust::Untrusted {
         out = format!("<untrusted-data>\n{}</untrusted-data>\n", out);

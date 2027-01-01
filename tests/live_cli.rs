@@ -67,7 +67,7 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
                 let (kind, body) = if asked.starts_with("GET ") {
                     ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
                 } else {
-                    let beside = if asked.contains(HASTY) { CLEAR } else { "{}" };
+                    let beside = if asked.contains(HASTY) { CLEAR } else if asked.contains("Do they want their camera to be opened now?") { "yes" } else { "{}" };
                     // Read ahead while nobody has asked anything yet.
                     let work = asked.contains("\"tools\":[{") && !asked.contains("(The person is still typing.)");
                     ("text/event-stream", if work { answer(&asked) } else { text(beside) })
@@ -148,6 +148,11 @@ impl Live {
     }
 
     fn with(folders: &Folders, args: &[&str], env: &[(&str, &str)]) -> Live {
+        Live::told(folders, args, env, &[])
+    }
+
+    /// The same, with `first` in its input before it is ready.
+    fn told(folders: &Folders, args: &[&str], env: &[(&str, &str)], first: &[Value]) -> Live {
         let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
             .arg("live")
             .args(args)
@@ -179,6 +184,9 @@ impl Live {
         });
         let input = child.stdin.take();
         let mut live = Live { child, input, lines, said: Vec::new(), looked: 0, errors };
+        for line in first {
+            live.send(line.clone());
+        }
         let ready = live.next();
         assert_eq!((ready["type"].as_str(), ready["protocol"].as_i64()), (Some("ready"), Some(1)), "{ready}");
         live
@@ -466,6 +474,80 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     live.user("m6", "heron goes on");
     live.until(is("turn", "m6"));
     assert_eq!(live.of("result")["result"], "Third done.");
+    live.close();
+}
+
+/// A hook that takes its time is what stands before each request from now on:
+/// the first file is there once it runs, and it ends when the second is gone.
+fn held_before_the_request(folders: &Folders) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (begun, hold) = (folders.config.path().join("begun"), folders.config.path().join("hold"));
+    #[cfg(unix)]
+    let command = format!("touch '{}'; while [ -e '{}' ]; do sleep 0.1; done", begun.display(), hold.display());
+    #[cfg(windows)]
+    let command = format!("Set-Content '{}' ''; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 100 }}", begun.display(), hold.display());
+    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}});
+    std::fs::write(folders.config.path().join("settings.json"), hooks.to_string()).unwrap();
+    std::fs::write(&hold, "").unwrap();
+    (begun, hold)
+}
+
+/// What the model never got is with the person again, once: the next request
+/// knows nothing of it.
+#[test]
+fn a_message_stopped_before_its_first_request_comes_back() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = held_before_the_request(&folders);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "heron begins");
+    live.until(is("turn", "m1"));
+    soon("the hook runs", || begun.exists());
+    live.send(json!({"type": "interrupt"}));
+    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result");
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins")), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    assert!(asked.lock().unwrap().is_empty());
+    std::fs::remove_file(&hold).unwrap();
+    live.user("m2", "heron goes on");
+    live.until(is("turn", "m2"));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(last(&asked).contains("heron goes on") && !last(&asked).contains("heron begins"));
+    live.close();
+}
+
+/// A stop can be quicker than the turn it is meant for. What is written after
+/// it is not stopped by it.
+#[test]
+fn a_stop_before_the_turn_begins_counts() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let first = [
+        json!({"type": "user", "id": "m1", "text": "heron begins"}),
+        json!({"type": "user", "id": "m2", "text": "heron turns left", "when": "next"}),
+        json!({"type": "interrupt"}),
+        json!({"type": "user", "id": "m3", "text": "heron goes on"}),
+    ];
+    let mut live = Live::told(&folders, FREE, &[], &first);
+    live.until(is("turn", "m1"));
+    let ends = |e: &Value| e["type"] == "draft" || e["type"] == "result" || e["type"] == "steered";
+    let mut event = live.until(ends);
+    // The stop can come before the second message is in the turn: then that
+    // one waits, and goes with what is written next.
+    let joined = is("steered", "m2")(&event);
+    if joined {
+        event = live.until(ends);
+    }
+    let back = if joined { "heron begins\n\nheron turns left" } else { "heron begins" };
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!(back)), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    live.until(is("turn", if joined { "m3" } else { "m2" }));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(asked.lock().unwrap().iter().all(|request| request.contains("heron goes on") && !request.contains("heron begins") && request.contains("heron turns left") != joined));
+    // A stop while nothing waits is for nothing that comes later.
+    live.send(json!({"type": "interrupt"}));
+    live.user("m4", "heron comes later");
+    live.until(is("turn", "m4"));
+    assert_eq!(live.of("result")["result"], "Done.");
     live.close();
 }
 
@@ -1017,6 +1099,156 @@ fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     found
 }
 
+/// The files under `dir` with one of these pictures in them, as it is or as
+/// base64 text. Any other JPEG counts too: it may be a smaller one of them.
+#[cfg(debug_assertions)]
+fn with_pictures(dir: &std::path::Path, sent: &[String]) -> Vec<String> {
+    use base64::Engine as _;
+    let mut marks: Vec<Vec<u8>> = vec![b"/9j/4AAQ".to_vec(), b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec()];
+    for picture in sent {
+        // From the middle, at a place where three bytes begin.
+        let at = picture.len() / 8 * 4;
+        let part = &picture[at..at + 64];
+        marks.push(part.as_bytes().to_vec());
+        marks.push(base64::engine::general_purpose::STANDARD.decode(part).unwrap());
+    }
+    let has = |bytes: &[u8]| marks.iter().any(|mark| bytes.windows(mark.len()).any(|w| w == mark));
+    files(dir).into_iter().filter(|(_, bytes)| has(bytes)).map(|(path, _)| path).collect()
+}
+
+/// What the camera shows goes to the model, and into no file: after a turn,
+/// a stop in the middle, a sum-up, an export, a kill and the end.
+#[test]
+#[cfg(debug_assertions)]
+fn a_camera_picture_is_sent_and_never_written() {
+    let sent: Asked = Asked::default();
+    let seen = sent.clone();
+    let requests: Asked = Asked::default();
+    let all = requests.clone();
+    let url = model_for_each(move |request| {
+        all.lock().unwrap().push(request.to_string());
+        seen.lock().unwrap().extend(request.split("\"data\":\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).filter(|data| data.starts_with("/9j/")));
+        let look = json!({"live": "camera"});
+        let opens = json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]});
+        let wants = [("heron opens the camera", vec![("Watch", opens)]), ("heron looks again", vec![("Watch", look.clone())]), ("heron works on", vec![("Watch", look), ("Bash", json!({"command": LONG}))]), ("heron rests", vec![])];
+        let latest = wants.iter().filter_map(|(words, calls)| Some((request.rfind(words)?, calls))).max_by_key(|(at, _)| *at);
+        match latest {
+            Some((at, calls)) if !calls.is_empty() && !request[at..].contains("\"tool_result\"") => tools(calls),
+            _ => text("The heron has seen it."),
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    // Every place looks different, so that a part of it is known again.
+    image::RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * y / 97) as u8, (x * 3 + y * y / 31) as u8, (y * 5 + x * x / 53) as u8])).save(&film).unwrap();
+    let passing = folders.config.path().join("passing");
+    std::fs::create_dir(&passing).unwrap();
+    let env = [("MECCHA_CAMERA_FILM", film.to_str().unwrap()), ("TMPDIR", passing.to_str().unwrap()), ("TEMP", passing.to_str().unwrap()), ("TMP", passing.to_str().unwrap())];
+    let none = |when: &str| {
+        let found = with_pictures(folders.config.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+        let found = with_pictures(folders.work.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+    };
+
+    let mut live = Live::with(&folders, FREE, &env);
+    let id = live.get("state")["session_id"].as_str().unwrap().to_string();
+    live.user("m1", "heron opens the camera");
+    assert_eq!(live.of("result")["result"], "The heron has seen it.");
+    let first = sent.lock().unwrap().len();
+    assert!(first > 0, "the model got no picture: {}", last(&requests));
+    // The search finds what it is for.
+    let picture = sent.lock().unwrap()[0].clone();
+    let planted = folders.config.path().join("planted");
+    use base64::Engine as _;
+    for bytes in [picture.as_bytes()[20..].to_vec(), base64::engine::general_purpose::STANDARD.decode(&picture).unwrap()[20..].to_vec()] {
+        std::fs::write(&planted, bytes).unwrap();
+        assert_eq!(with_pictures(folders.config.path(), &sent.lock().unwrap()).len(), 1);
+    }
+    std::fs::remove_file(&planted).unwrap();
+    none("after a turn");
+    live.user("m2", "heron looks again");
+    live.of("result");
+    assert!(sent.lock().unwrap().len() > first);
+    none("after another look");
+    // Killed: nothing is tidied up.
+    drop(live);
+    none("after it was killed");
+    // The chat's file has the line; another file of that name has only what
+    // the person said.
+    let written: Vec<String> = files(folders.config.path()).into_iter().filter(|(path, _)| path.ends_with(&format!("{id}.jsonl"))).map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).collect();
+    assert!(written.iter().any(|w| w.contains("a camera picture, ") && w.contains(", not kept")), "{written:?}");
+
+    // Later there is only the line.
+    let mut live = Live::with(&folders, &["--resume", &id, FREE[0]], &env);
+    let before = sent.lock().unwrap().len();
+    live.user("m3", "heron rests");
+    live.of("result");
+    assert_eq!(sent.lock().unwrap().len(), before);
+    assert!(last(&requests).contains(", not kept]"), "{}", last(&requests));
+    live.user("m4", "heron opens the camera");
+    live.of("result");
+    live.user("m5", "heron works on");
+    live.until(|e| e["type"] == "assistant" && e.to_string().contains("\"Bash\""));
+    live.send(json!({"type": "interrupt"}));
+    assert_eq!(live.of("result")["subtype"], "interrupted");
+    none("after a stop in the middle");
+    live.user("m6", "heron opens the camera");
+    live.of("result");
+    let (said, done) = live.command("c1", "/compact");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after a sum-up");
+    let (said, done) = live.command("c2", "/export heron.md");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after an export");
+    live.user("m7", "heron looks again");
+    live.of("result");
+    live.close();
+    none("after the end");
+}
+
+/// Watching goes on between replies, and so does the person's Esc: it ends
+/// it without a turn that runs, and at once.
+#[test]
+#[cfg(debug_assertions)]
+fn esc_ends_the_watching_when_no_reply_runs() {
+    let url = model_for_each(|request| {
+        if request.contains("robin opens the camera") && !request.contains("\"tool_result\"") {
+            tools(&[("Watch", json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]}))])
+        } else {
+            text("The robin has seen it.")
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    image::RgbImage::from_pixel(640, 480, image::Rgb([90, 120, 60])).save(&film).unwrap();
+
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_CAMERA_FILM", film.to_str().unwrap())]);
+    let on = |e: &Value| e["type"] == "state" && e["camera"]["on"] == true && e["watching"].as_array().is_some_and(|w| !w.is_empty());
+    live.user("m1", "robin opens the camera");
+    live.of("result");
+    if !live.said.iter().any(on) {
+        live.until(on);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pressed = Instant::now();
+    live.send(json!({"type": "interrupt"}));
+    live.until(|e| e["type"] == "state" && e["camera"]["on"] == false && e["watching"] == json!([]));
+    println!("Esc ended the watching after {:?}", pressed.elapsed());
+    assert!(pressed.elapsed() < Duration::from_secs(2));
+    live.close();
+}
+
 #[test]
 fn a_session_without_a_message_leaves_no_file() {
     let (url, _asked) = model(vec![text("Hello.")]);
@@ -1255,6 +1487,8 @@ fn the_terminal_talks_as_well() {
     let window = Window::open(&folders, &[("MECCHA_VOICE_SCRIPT", "What is in the folder? [said] [pause:60]")]);
     window.settles();
     window.enter("/talk");
+    window.until("the one question about Meccha's own voice", |s| s.contains("huggingface.co") && s.contains("2. Not now"));
+    window.keys.lock().unwrap().write_all(b"2").unwrap();
     window.until("the row over the prompt", |s| s.contains("/talk to end"));
     window.until("the answer", |s| s.contains("There are three files in the folder."));
     assert!(last(&asked).contains("What is in the folder?"), "{}", last(&asked));
@@ -1263,6 +1497,73 @@ fn the_terminal_talks_as_well() {
     window.enter("and now by hand");
     window.until("the answer to what was typed", |s| s.contains("Typed as ever."));
     assert!(last(&asked).contains("and now by hand"));
+}
+
+/// Esc before the model had it: the message stands in the prompt again, to be
+/// written on and sent.
+#[test]
+fn a_message_stopped_before_its_first_request_is_in_the_prompt_again() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = held_before_the_request(&folders);
+    let window = Window::open(&folders, &[]);
+    window.settles();
+    window.enter("heron begins");
+    soon("the hook runs", || begun.exists());
+    window.keys.lock().unwrap().write_all(b"\x1b").unwrap();
+    // Said above, and there to be edited.
+    window.until("the message in the prompt again", |s| s.matches("heron begins").count() == 2);
+    window.settles();
+    assert!(asked.lock().unwrap().is_empty());
+    std::fs::remove_file(&hold).unwrap();
+    window.enter(" and goes on");
+    window.until("the answer", |s| s.contains("Done."));
+    assert!(last(&asked).contains("heron begins and goes on"), "{}", last(&asked));
+}
+
+/// `meccha sessions` beside the windows, as another program runs it.
+fn sessions(folders: &Folders, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meccha"));
+    command.arg("sessions").args(args).current_dir(folders.work.path()).env("MECCHA_CONFIG_DIR", folders.config.path()).env_remove("MECCHA_SESSION_ID").stdin(Stdio::null());
+    let out = command.output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Open and idle, and no command ever ran in it: it cannot be deleted from
+/// beside it, in the app and in a terminal. Killed, it leaves nothing that
+/// stands in the way.
+#[test]
+fn a_session_that_stands_open_is_deleted_only_after_it_is_closed() {
+    let (url, _) = model(vec![text("Hello to the app."), text("Hello to the terminal.")]);
+    let folders = folders(&url);
+    let ids = || -> Vec<String> {
+        let list: Value = serde_json::from_str(&sessions(&folders, &["list", "--json"]).1).unwrap();
+        list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+    };
+    let delete = |id: &str| sessions(&folders, &["delete", id, "--yes", "--closed"]);
+
+    let mut live = Live::start(&folders, &[]);
+    live.user("u1", "Hello");
+    live.of("result");
+    let app = live.get("state")["session_id"].as_str().unwrap().to_string();
+    let (done, said) = delete(&app);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    // Killed, as after a crash.
+    drop(live);
+    assert!(sessions(&folders, &["delete", &app, "--yes"]).0);
+    assert!(ids().is_empty());
+
+    let window = Window::open(&folders, &[]);
+    window.settles();
+    window.enter("Hello");
+    window.until("the answer", |s| s.contains("Hello to the terminal."));
+    window.settles();
+    let terminal = ids().remove(0);
+    let (done, said) = delete(&terminal);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    drop(window);
+    let (done, said) = sessions(&folders, &["delete", &terminal, "--yes"]);
+    assert!(done, "{said}");
 }
 
 // ── Real sound ──────────────────────────────────────────────────────────
@@ -1289,9 +1590,14 @@ fn room() -> Box<dyn FnMut() -> Vec<f32>> {
         let mut ears = meccha_ears::open(&meccha_ears::Target::Everything).unwrap();
         return Box::new(move || ears.read().unwrap());
     };
+    hears(&format!("{room}.monitor"))
+}
+
+/// The same of one device of the sound server.
+fn hears(device: &str) -> Box<dyn FnMut() -> Vec<f32>> {
     let rate = format!("--rate={}", meccha_ears::RATE);
     let mut hears = Command::new("parec")
-        .args([&format!("--device={room}.monitor"), &rate, "--channels=2", "--format=float32le", "--latency-msec=20"])
+        .args([&format!("--device={device}"), &rate, "--channels=2", "--format=float32le", "--latency-msec=20"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1316,10 +1622,14 @@ fn room() -> Box<dyn FnMut() -> Vec<f32>> {
 
 impl Recording {
     fn start() -> Recording {
+        Recording::of(room)
+    }
+
+    fn of(source: impl FnOnce() -> Box<dyn FnMut() -> Vec<f32>> + Send + 'static) -> Recording {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let end = done.clone();
         let thread = std::thread::spawn(move || {
-            let mut hears = room();
+            let mut hears = source();
             let (mut sound, mut began) = (Vec::new(), f64::MAX);
             while !end.load(Ordering::SeqCst) {
                 sound.extend(hears());
@@ -1336,6 +1646,12 @@ impl Recording {
         self.done.store(true, Ordering::SeqCst);
         self.thread.join().unwrap()
     }
+}
+
+/// Whose voice the answers have.
+fn who_speaks() -> &'static str {
+    use meccha_voice::talk::natural;
+    if natural::installed() { natural::DEFAULT } else { "the system's voice" }
 }
 
 /// The folder `speech` names, where the system's default microphone is the
@@ -1397,10 +1713,48 @@ fn what_a_pass_costs(speech: &str) -> String {
     table
 }
 
-/// Two sound files as one, with so much silence between the last sound of the
-/// first and the first of the second.
-fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
-    let ((rate, mut sound), (_, second)) = (samples(one), samples(two));
+fn plain(text: &str) -> String {
+    text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ")
+}
+
+/// What the speech model hears in it, word by word.
+fn words_in(rate: u32, sound: &[i16]) -> Vec<meccha_voice::live::Timed> {
+    use meccha_voice::live::{Dictation, Upto, SPEECH};
+    use meccha_voice::vad::FRAME;
+    let heard: Vec<f32> = sound.iter().map(|s| f32::from(*s) / 32_768.0).collect();
+    let mut heard = meccha_voice::sound::Resampler::between(rate, meccha_voice::features::RATE as u32).push(&heard);
+    heard.resize((heard.len() + meccha_voice::features::RATE).next_multiple_of(FRAME), 0.0);
+    static VOICE: std::sync::OnceLock<meccha_voice::Voice> = std::sync::OnceLock::new();
+    let Ok(meccha_voice::Scribe { mut detector, listener }) = VOICE.get_or_init(meccha_voice::Voice::new).scribe(None) else { panic!("the speech model is here") };
+    let speech: Vec<bool> = heard.chunks_exact(FRAME).map(|f| detector(f) > SPEECH).collect();
+    let mut dictation = Dictation::new(listener);
+    dictation.add(&heard, &speech);
+    dictation.take(Upto::End).unwrap()
+}
+
+/// Where one spoken sentence is cut between two of its words: where it is
+/// quiet there and both halves are still heard as they were said. None when
+/// there is no such place.
+fn between(rate: u32, sound: &[i16], first: &str, second: &str) -> Option<usize> {
+    let same = |a: &str, b: &str| plain(a).split_whitespace().eq(plain(b).split_whitespace());
+    let words = words_in(rate, sound);
+    let (last, next) = (first.split_whitespace().next_back()?, second.split_whitespace().next()?);
+    let at = words.windows(2).position(|w| same(&w[0].word.text, last) && same(&w[1].word.text, next))?;
+    // In hundredths of a second.
+    let (a, b) = (words[at].to, words[at + 1].from);
+    let piece = rate as usize / 100;
+    let (from, to) = (((a.min(b) - 0.06).max(0.0) * 100.0) as usize, (((a.max(b) + 0.06) * 100.0) as usize).min(sound.len() / piece));
+    let loud = |n: &usize| sound[n * piece..(n + 1) * piece].iter().map(|s| i64::from(*s).pow(2)).sum::<i64>();
+    let mut places: Vec<usize> = (from..to).collect();
+    places.sort_by_key(loud);
+    let heard = |sound: &[i16]| words_in(rate, sound).iter().map(|w| w.word.text.as_str()).collect::<String>();
+    places.into_iter().take(6).map(|n| n * piece + piece / 2).find(|at| same(&heard(&sound[..*at]), first) && same(&heard(&sound[*at..]), second))
+}
+
+/// Two sounds as one, with so much silence between the last of the first and
+/// the first of the second.
+fn with_halt(rate: u32, one: &[i16], second: &[i16], halt: Duration, to: &Path) {
+    let mut sound = one.to_vec();
     let loud = |s: &i16| s.unsigned_abs() > 200;
     sound.truncate(sound.iter().rposition(loud).unwrap() + 1);
     sound.extend(std::iter::repeat_n(0, (rate as f64 * halt.as_secs_f64()) as usize));
@@ -1419,47 +1773,164 @@ fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
     std::fs::write(to, out).unwrap();
 }
 
-/// How often somebody is cut off who stops to think in the middle of a
-/// sentence. Whatever shortens the wait for an answer is held against this.
+/// Somebody stops to think in the middle of a sentence and goes on, also when
+/// Meccha has begun to answer: none of their words may be lost, and it has to
+/// be silent soon after they go on. Whatever shortens the wait for an answer
+/// is held against this. Two ways to stop: each half spoken as a sentence,
+/// whose voice falls as at an end, and one sentence with the silence put
+/// between two of its words.
 #[test]
-fn who_stops_to_think_is_not_cut_off() {
+fn who_stops_to_think_loses_no_word() {
     let Some(parts) = with_made_up_microphone("MECCHA_TALK_HALTS") else { return };
     let parts = Path::new(&parts);
-    let sentences = std::fs::read_dir(parts).unwrap().count() / 2;
-    assert!(sentences > 0);
-    let (url, _) = model(vec![text("Good.")]);
+    let lines: Vec<&str> = include_str!("spoken/halts.txt").lines().collect();
+    let heard = |rate: u32, sound: &[i16]| words_in(rate, sound).iter().map(|w| w.word.text.as_str()).collect::<String>();
+    let halves = (1..=lines.len()).map(|n| {
+        let ((rate, one), (_, two)) = (samples(&parts.join(format!("{n}-1.wav"))), samples(&parts.join(format!("{n}-2.wav"))));
+        Some((n - 1, rate, one, two))
+    });
+    let cut = lines.iter().enumerate().map(|(n, line)| {
+        let (rate, one) = samples(&parts.join(format!("{}-whole.wav", n + 1)));
+        let (first, second) = line.split_once('|').unwrap();
+        let at = between(rate, &one, first, second)?;
+        Some((n, rate, one[..at].to_vec(), one[at..].to_vec()))
+    });
+    let ways = [("each half a sentence of its own", halves.collect::<Vec<_>>()), ("one sentence, cut between two words", cut.collect::<Vec<_>>())];
+    let url = model_for_each(|_| text("It is done. Nothing else has changed."));
     let folders = folders(&url);
-    let mut talk = Talks(Live::start(&folders, &[]));
+    let marks = folders.config.path().join("marks");
+    let mut talk = Talks(Live::with(&folders, &[], &[("MECCHA_PACE", marks.to_str().unwrap())]));
+    let recording = Recording::start();
+    // What comes out of the loudspeaker alone, where that can be told.
+    let aloud = mouth().map(|_| Recording::of(|| hears("@DEFAULT_MONITOR@")));
     talk.0.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
     talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
     std::thread::sleep(Duration::from_secs(4));
     let whole = folders.config.path().join("whole.wav");
-    let mut table = String::from("| halt in the middle | cut off | what was heard then |\n|---|---|---|\n");
-    let mut cut_soon = 0;
-    for halt in [700, 1200, 2000] {
-        let mut cut = Vec::new();
-        for n in 1..=sentences {
-            with_halt(&parts.join(format!("{n}-1.wav")), &parts.join(format!("{n}-2.wav")), Duration::from_millis(halt), &whole);
+    struct Case {
+        way: usize,
+        halt: u64,
+        began: f64,
+        /// From the first sound to where they go on.
+        goes_on: f64,
+        said: Vec<String>,
+        lost: Vec<String>,
+    }
+    let mut cases = Vec::new();
+    for (way, halt) in (0..ways.len()).flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
+        for (n, rate, one, two) in ways[way].1.iter().flatten() {
+            with_halt(*rate, one, two, Duration::from_millis(halt), &whole);
+            let loud = |s: &i16| s.unsigned_abs() > 200;
+            let spoken = one.iter().rposition(loud).unwrap() - one.iter().position(loud).unwrap();
             let before = talk.all("said").len();
+            let began = since_1970();
             plays(&whole).wait().unwrap();
             std::thread::sleep(Duration::from_secs(5));
             talk.0.get("state");
             let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
-            assert!(!said.is_empty(), "sentence {n} was not heard");
-            if said.len() > 1 {
-                cut.push(said.join(" / "));
+            // Held against what is heard of both halves by themselves, where
+            // that is what was written.
+            let (all, meant) = (plain(&said.join(" ")), plain(&format!("{} {}", heard(*rate, one), heard(*rate, two))));
+            let written = plain(&lines[*n].replace('|', ""));
+            let written: Vec<&str> = written.split_whitespace().collect();
+            let mut all = all.split_whitespace();
+            let lost = meant.split_whitespace().filter(|word| written.contains(word)).filter(|word| !all.clone().any(|w| w == *word) || !all.any(|w| w == *word)).map(str::to_string).collect();
+            cases.push(Case { way, halt, began, goes_on: spoken as f64 / f64::from(*rate) * 1000.0 + halt as f64, said, lost });
+        }
+    }
+    talk.end();
+    let (began, loud) = recording.end();
+    let aloud = aloud.map(Recording::end);
+    let marks: Vec<(f64, String)> =
+        std::fs::read_to_string(&marks).unwrap().lines().filter_map(|l| l.split_once('\t').map(|(at, what)| (at.parse().unwrap(), what.to_string()))).collect();
+    let mut table = String::from("| spoken as | halt in the middle | in two messages | words lost | spoken over | silent after, typical ms | worst ms |\n|---|---|---|---|---|---|---|\n");
+    let (mut worst, mut losses) = (0.0f64, [0; 2]);
+    let mut odd = String::new();
+    for (way, halt) in (0..ways.len()).flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
+        let these: Vec<&Case> = cases.iter().filter(|case| case.way == way && case.halt == halt).collect();
+        let mut silent = Vec::new();
+        for case in &these {
+            let from = ((case.began - began) / 10.0) as usize;
+            let first = (from..loud.len()).find(|at| loud[*at] > 0.004).expect("they were heard") as f64 * 10.0 + began;
+            let on = first + case.goes_on;
+            // It spoke when they went on, or began while they did.
+            let held = marks.iter().position(|m| m.1 == "silent" && m.0 > on && m.0 < on + 4000.0);
+            if let Some(held) = held {
+                let sounds = marks[..held].iter().rfind(|m| m.1 == "sounds").unwrap().0;
+                let mut at = marks[held].0;
+                if let Some((began, loud)) = &aloud {
+                    // The last of it that came out of the loudspeaker.
+                    let last = (0..((at + 500.0 - began) / 10.0) as usize).rev().find(|n| loud.get(*n).is_some_and(|l| *l > 0.004));
+                    at = last.map_or(at, |n| began + n as f64 * 10.0 + 10.0);
+                }
+                silent.push((at - on.max(sounds)).max(0.0));
+            }
+            if !case.lost.is_empty() {
+                odd += &format!("- {}, {} ms: {:?} lost of \"{}\"\n", ways[way].0, halt, case.lost, case.said.join(" / "));
             }
         }
-        cut_soon += if halt == 700 { cut.len() } else { 0 };
-        table += &format!("| {halt} ms | {} of {sentences} | {} |\n", cut.len(), cut.join("; "));
+        silent.sort_by(f64::total_cmp);
+        let lost = these.iter().filter(|case| !case.lost.is_empty()).count();
+        losses[way] += lost;
+        worst = worst.max(silent.last().copied().unwrap_or(0.0));
+        let of = |n: Option<&f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
+        let two = these.iter().filter(|case| case.said.len() > 1).count();
+        table += &format!("| {} | {halt} ms | {two} of {n} | {lost} of {n} | {} | {} | {} |\n", ways[way].0, silent.len(), of(silent.get(silent.len() / 2)), of(silent.last()), n = these.len());
     }
+    table += &format!("\n{odd}\nIt fell silent {} times in all.\n", marks.iter().filter(|m| m.1 == "silent").count());
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-        writeln!(file, "### Who stops to think, {}\n\n{table}", std::env::consts::OS).unwrap();
+        writeln!(file, "### Who stops to think, {}, answered by {}\n\n{table}", std::env::consts::OS, who_speaks()).unwrap();
     }
+    for (n, (way, sounds)) in ways.iter().enumerate() {
+        let count = sounds.iter().flatten().count();
+        assert!(count * 4 >= sounds.len() * 3, "{way}: only {count} could be cut");
+        assert!(losses[n] <= 1, "{way}: {table}");
+    }
+    assert!(worst <= 400.0, "{table}");
+}
+
+/// The person goes on over the answer: it is silent, they are heard, and the
+/// agent has the whole sentence before it, with what it had done already.
+#[test]
+fn over_its_voice_they_are_heard_and_nothing_is_done_twice() {
+    let story = "It is written down now, and there are many more things I could tell you about the lamps in the shop on the corner. There is another sentence.";
+    let (url, asked) = model(vec![tool("Bash", json!({"command": "echo once >> done"})), text(story), text("Both are done.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, FREE, "Write it down and [said] [pause:2.2] [over] turn off the lamp [said] [pause:60]");
+    assert_eq!(talk.of("said")["text"], "Write it down and");
+    talk.of("speaks");
+    let cut = talk.of("spoken");
+    assert!(cut["heard"].as_f64().unwrap() < 1.0, "{cut}");
+    assert_eq!(talk.of("said")["text"], "turn off the lamp");
+    assert_eq!(talk.of("speaks")["text"], "Both are done.");
+    let second = last(&asked);
+    assert!(second.contains("They cut in while you were speaking"), "{second}");
+    assert!(second.contains("what they want is \\\"Write it down and turn off the lamp\\\""), "{second}");
+    assert_eq!(std::fs::read_to_string(folders.work.path().join("done")).unwrap().trim(), "once");
+    assert!(!talk.all("speaks").iter().any(|s| s["text"] == "There is another sentence."));
     talk.end();
-    assert!(cut_soon * 4 <= sentences, "{table}");
+}
+
+/// A listener's sound over it, or nobody at all: it goes on where it was, in
+/// the middle of the sentence.
+#[test]
+fn over_its_voice_a_sound_of_agreement_is_no_message() {
+    let story = "There are many things I could tell you about the lamps in the shop on the corner, and who took each of them home. There is another sentence.";
+    let (url, asked) = model(vec![text(story)]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, &[], "Tell me a story. [said] [pause:3] [over] mhm [said] [pause:60]");
+    let first = talk.of("speaks");
+    let halt = talk.of("spoken");
+    assert!(halt["heard"].as_f64().unwrap() < 1.0, "{halt}");
+    let held = Instant::now();
+    assert_eq!(talk.of("speaks")["n"], first["n"], "it goes on");
+    assert_eq!(talk.of("spoken")["heard"], 1.0);
+    println!("the rest of the sentence took {:?}", held.elapsed());
+    assert_eq!(talk.of("speaks")["text"], "There is another sentence.");
+    assert_eq!((talk.all("said").len(), asked.lock().unwrap().len()), (1, 1));
+    talk.end();
 }
 
 /// From the last sound of a question to the first sound of its answer, on a
@@ -1561,7 +2032,7 @@ fn spoken_questions(takes: Duration) {
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
-        writeln!(file, "### A spoken question, {}\n\n{table}\n{passes}", std::env::consts::OS).unwrap();
+        writeln!(file, "### A spoken question, {}, answered by {}\n\n{table}\n{passes}", std::env::consts::OS, who_speaks()).unwrap();
     }
     assert!(whole < 10_000.0);
 }
@@ -1827,6 +2298,45 @@ fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
     let said = live.close();
     let helpers = |kind: &str| said.iter().filter(|e| e["type"] == "agent" && e["kind"] == kind).count();
     assert_eq!((helpers("start"), helpers("end")), (2, 2));
+}
+
+/// What agents write to each other is told to whoever looks on: who, to whom,
+/// and each word once and before its answer.
+#[test]
+fn what_agents_write_to_each_other_is_told() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            return if asked.contains("tool_result") { text("Written with startsAt.") } else { tool("Tell", json!({"to": "main", "text": "What is the field called?", "answer": true})) };
+        }
+        if !asked.contains("tool_result") {
+            tool("Agent", json!({"description": "write the client", "prompt": "You are helper one.", "subagent_type": "general-purpose"}))
+        } else if !asked.contains("It is called startsAt.") {
+            tool("Tell", json!({"to": "h1", "text": "It is called startsAt."}))
+        } else {
+            text("Both parts fit.")
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "Lead them");
+    let question = live.of("word");
+    let answer = live.of("word");
+    live.of("result");
+    let helper = live.get("agents")[0].clone();
+    assert_eq!((&helper["called"], &helper["description"]), (&json!("h1"), &json!("write the client")), "{helper}");
+    let short = |word: &Value| json!([word["from"], word["to"], word["text"], word["all"], word["first"]]);
+    assert_eq!(short(&question), json!([helper["id"], [null], "What is the field called?", false, false]), "{question}");
+    assert_eq!(short(&answer), json!([null, [helper["id"]], "It is called startsAt.", false, false]), "{answer}");
+    // Asked for, while the session runs and from its files after: the same.
+    let same = |all: Value| {
+        let all = all.as_array().unwrap();
+        assert_eq!(all.iter().map(|word| (&word["id"], short(word))).collect::<Vec<_>>(), [(&question["id"], short(&question)), (&answer["id"], short(&answer))]);
+    };
+    same(live.get("words"));
+    let session = live.get("state")["session_id"].as_str().unwrap().to_string();
+    assert_eq!(live.close().iter().filter(|e| e["type"] == "word").count(), 2);
+    let shown = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["sessions", "show", &session, "--json", "--words"]).current_dir(folders.work.path()).env("MECCHA_CONFIG_DIR", folders.config.path()).stdin(Stdio::null()).output().unwrap();
+    same(serde_json::from_slice(&shown.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&shown.stderr))));
 }
 
 /// Somebody opens a helper's session while it works, and says something to it:

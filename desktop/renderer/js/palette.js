@@ -39,7 +39,7 @@ const removedItems = () => {
 const actionItems = () =>
   allActions()
     .filter((a) => !a.hidden)
-    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group, words: wordsOf(a.id) }))
+    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group, words: `${a.words || ''} ${wordsOf(a.id)}`.trim() }))
     .concat(placeItems());
 
 // The commands that lead somewhere, by the names people have for them. One

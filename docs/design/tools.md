@@ -247,6 +247,25 @@ command to run; never ask for secrets in chat.
   without their words: the answer says both. Whoever leads a live session gets
   `{"type":"watching","source":"computer","on":true}`. `tests/eye.rs` prints
   how soon a notice is known, which flashes are seen and what it costs.
+- A window is read from what is in view on (`crates/desk/src/sweep.rs`, the
+  same for every system): level by level, in a long list by halving until the
+  part in view is found, for 220 ms at most. The rest is known by its number
+  (`Tree::rest`) and read on in slices of 25 ms between the calls
+  (`Desk::more`), a third of the time at most, so that the program keeps its
+  own; `find` and a name that fits only in part wait for it, up to 6 s. What is
+  out of view is told from memory and asked again right before it is used.
+  UI Automation cannot be told to stop, and takes a millisecond and more for
+  every control when all of a long list is asked for at once. So on Windows
+  (`win/reads.rs`) the places of small windows come from Windows itself, and a
+  long list without them is gone through one by one from a control that lies in
+  view. A small window whose program is too busy to answer is told as Windows
+  knows it: its kind, its label and its place. `tests/many.rs` counts what
+  the window itself knows to be in view against what a look at 3,000 controls,
+  and at a list that grows without end, told of it: what is missing without a
+  word is a fault, however quick the look was. Nothing is put to a program that
+  holds it up for more than 250 ms in a window of a thousand rows, as no time
+  limit of ours ends that: `tests/hold.rs` puts each question alone, and the
+  numbers stand in `win/reads.rs`.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
@@ -430,6 +449,144 @@ command to run; never ask for secrets in chat.
   picture. What waits for its player needs no order: the model looks, judges
   and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
 - What the screen says marks the session as a web page does.
+
+## Mark and the pictures seen earlier (`src/tools/mark.rs`, `src/kept.rs`, `crates/pixels/src/mark.rs`)
+
+Evidence has to be there before anybody knows that it is needed: when a report
+is written, the state it speaks of is gone. So nobody has to think of it. Every
+picture `Computer` and `Browser` give the agent is kept with its number or
+path, every pixel, the program or page, what was done just before, and the
+words in it with their places. They are written while the answer is packed, and
+the answer waits for that; the same picture is one file. An agent and its
+helpers share one row of numbers, so a number in a helper's report means the
+same picture to whoever reads it.
+
+- `keep` with `screenshot` and `shot` saves one under a name at once: the one
+  that was asked for, not the small desktop that goes along when something else
+  moved, and the answer names what it is of. `Mark` does the same later, by
+  number, and marks: `box`, `circle`, `arrow`, `highlight`, `number`, `label`,
+  `inset`, `cover`.
+- A place is said in the pixels of the picture **as the agent saw it**. The
+  store knows that size, so it holds for a window that was made smaller, a part
+  that was shown larger and a screen of any scaling. In a picture of our own the
+  words on a control do as well: a field and the label beside it are one thing,
+  and several that fit are listed with their places.
+- Sizes go by the picture's: a pen of a 320th of its longer side, letters of a
+  52nd. Every line has a light and a dark edge, so that it is seen on both.
+- What is written goes where the picture is empty: beside its place, over
+  nothing else and not into another field, and an arrow comes from a side where
+  nothing stands. This is seen from the edges in the picture, so it holds on
+  light ground and on dark, in a program and on a page. Where there is no such
+  room a line joins the words and their place.
+- The line around a thing keeps off what stands beside it: between rows that are
+  close it is thinner, down to two points, and lies nearer.
+- The answer says of each mark which words it hides, or where something stands
+  under it when no words are known.
+- A control named by its words is marked as far as it is seen: a box to tick is
+  often as wide as its row, and the ring goes round the box and its words.
+- Letters come from a font of the system. One that no font has is named, and
+  nothing is drawn; scripts whose letters join or run from the right are not
+  drawn yet, and the answer says to use a number with the words in the text.
+- Covers are painted first, solid, and enlarged parts are cut from the covered
+  picture. The answer names words that look like a key and are still open, by
+  their first letters.
+- The marked picture is a new file and is shown to the agent: whether a mark
+  lies where it should is for it to see.
+- The words of a page are asked for right after its picture, before anything
+  else can be done to it, and no answer waits for them (50 to 130 ms on a cold
+  page of an encyclopedia or a handbook, 6 to 30 ms later). Of a page that moves,
+  or a picture taken of a copy, none are kept: they would be of another moment.
+
+## Record (`src/tools/record.rs`, `crates/watch/src/record.rs`)
+
+The agent works with its other tools; the film runs beside them, on a thread of
+its own.
+
+- Its pictures are any `Views`: a window alone, also where others cover it, or
+  the screen (`src/tools/watch/shown.rs`), or the page the agent works in
+  (`src/tools/record/page.rs`), which goes along to another tab and needs no
+  window. The camera is refused: its pictures are never kept.
+- What the film shows is the agent's choice at any moment (`of`): with a
+  chapter, or with `show` in the middle of one, where the sentence goes on. The
+  new source is opened beside the running film and takes over with its first
+  picture, so nothing is black and nothing stands; one that cannot be seen
+  changes nothing, and the answer says what can. Windows are found by title,
+  program or both, those of the same name by a number behind it ("#2"); a tab
+  that is not in front by its title or address.
+- The film is as large as the main screen (at most 2560x1440; 1920x1080 where
+  there is none), or as what it began with where that is larger. So a small dialog
+  may come first. Everything is in it whole, on a quiet ground, never stretched:
+  what is smaller is shown up to twice as large, what is larger is smaller there,
+  and has all its points again where it is shown close. A list in `of` puts several
+  into one picture (`beside`), side by side or one under the other, whichever
+  leaves them larger. Places are then said by words, not by numbers.
+- A terminal of Meccha's own and a command in its background have no window. They
+  are drawn from what stands on them (`record/console.rs`, `meccha_pixels::cells`)
+  in letters that are all equally wide, with their colors and the cursor, as large
+  as fits the film. What the output keeps back is a row of dots there; also where a
+  line is broken. `close` and marks find words in them.
+- Screens have the numbers Computer counts by, and their names; "all screens" is one
+  picture of them as they stand. What is black or missing in it (Meccha's own
+  window, a password manager, a program that forbids pictures of itself) is said
+  when it begins. While the system asks its own security question or is locked, no
+  picture is taken, and that is said; so is a picture that is nothing but black.
+  Wayland gives a program no lasting view of windows or of the screen: the page and
+  the terminals can be filmed there.
+- The agent is told when what the film shows cannot be seen for a second or is
+  gone: the last picture stands until it shows something else. It is told once,
+  too, when it works in a window or a page that the film does not show. Nothing
+  is changed for it: it may mean to.
+- The film has its own clock. A standstill is two seconds long in it, a chapter
+  at least as long as its sentence, as reading its caption takes, or as the
+  agent asks (`seconds`). The answer to `end` says what was left out,
+  held and not seen, with the reason. `real_time` leaves nothing out and puts
+  nothing in.
+- Looking and writing are two threads. Every picture and every word of the
+  hands carries its time, and the film is put together by that: a chapter begins
+  with a picture that is no older than the call, so what was done before it is
+  in the one before, and the pointer is told before anything comes of it.
+- The hands are quicker than an eye. In the film, what they are about to do
+  waits until the sentence of the chapter is over, then the pointer goes there
+  (0.3 to 0.8 s) and its ring is seen, and only then comes the result, for 1.5 s
+  at least. The thing that changed by it lights up for a second: things that
+  changed apart are told apart, and the one nearest to where it was pressed is
+  meant, first of all in the same line. A caret alone is nothing, and of a new
+  page nothing lights up. With `real_time` none of this is added. A page brings its own pointer, so there only
+  the sentence is waited for.
+- Who speaks is chosen where Meccha's voice is chosen, not here. A sentence is as
+  long as the sound that was made of it, never an estimate. The answer to `end`
+  says whose voice it was; nothing is fetched for a film.
+- `close` shows one place near for a chapter, at most three times as large and
+  never less than 440 points across, together with what names it: the words to
+  the left of a field or right above it. With `marks` that say something it is
+  as close as leaves room for them; less than 1.25 times is none, and all of the
+  picture stays. It stays within the window, the page or the one of several the
+  place is in, also on the way there and back; where that does not fill the
+  picture, it is in the middle. `marks` are those of Mark, with letters that
+  fit the larger picture. One that lies over something new is not drawn as long
+  as that is there: the result is to be seen. The agent names both; nothing is shown close by
+  itself. Places are said in the newest whole picture it was shown of what is
+  filmed, or by the words on a control there. One that cannot be shown begins no
+  chapter and says why, and what was pressed outside of a close picture is told
+  at the end.
+- `captions` puts the title of each chapter into a strip under the picture, so
+  that nothing of it is hidden.
+- One film for an agent at a time. It ends with the agent's reply, with the
+  person's Stop or "stop recording", with the chat and with Meccha;
+  `goes_on` is for what the person does themselves, and then only the reply does
+  not end it. Each of these finishes the file.
+- The person reads where it goes when it begins, and a sign stays as long as it
+  lasts (`recording` in docs/LIVE.md).
+- The file goes by the rules for writing one, and one that is there already is
+  never written over.
+- The hands say where the pointer is and when it presses (`Watch::at`), in
+  places of the desktop; it is put into the picture's own points. A film that is
+  busy goes without it: the hands never wait for one.
+- Menus and lists that drop down are laid into the picture of their window; what
+  reaches out of it is cut off at its edge.
+- `cover` writes a second film with solid black in the places and seconds named.
+  A list that is not understood in every part covers nothing and says so. What a
+  title, a caption or a sentence tells is not covered by it.
 
 ## ContextStatus and Handoff (`src/tools/context_tools.rs`)
 

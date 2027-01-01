@@ -61,7 +61,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
 | `/context` | What fills the context window: conversation, memory, tools |
 | `/cost` | Session token usage in one line (with a cost only when [prices](providers.md#prices) are set) |
-| `/memory` | What Meccha remembers, on one page: what you asked for, what you told it, what it noted, what worked before, what only this chat knows, skills that wait for you. `enter` reads, `e` edits, `d` forgets, `u` takes that back, `s` makes a lesson hold here or everywhere, `/` searches. `/memory credit` shows how checks went with each, `/memory tidy` makes one of what is there twice, `/memory apart ID` takes that back for one |
+| `/memory` | What Meccha remembers, on one page: what you asked for, what you told it, what it noted, what worked before, what only this chat knows, skills that wait for you. `enter` reads, `e` edits, `d` forgets, `u` takes that back, `s` makes a lesson hold here or everywhere, `/` searches. `/memory credit` shows how checks went with each, `/memory tidy` makes one of what is there twice, `/memory apart ID` takes that back for one `/memory clear` shows what can be cleared and clears it for good: `all`, `long`, `entries`, `notes`, `brains`, `brain "NAME"`, `skills`, `short`, `chat`, with `here` for this folder only (outside a chat: `meccha memory clear`) |
 | `/skills [edit\|remove\|keep\|back NAME]` | All skills, and what Meccha [made for itself](plugins-and-skills.md#what-meccha-makes-for-itself): how checks went with it, with edit, remove, confirm and go back |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
@@ -182,8 +182,11 @@ A session may be open in several windows and terminals; one works in it at a tim
 
 ```text
 meccha sessions list [--json] [--all]
-meccha sessions show [ID] [--json [--whole | --helpers | --helper AGENT_ID]]
+meccha sessions show [ID] [--json [--whole | --helpers | --helper AGENT_ID | --words]]
 meccha sessions export [ID] [-o FILE]
+meccha sessions pictures [ID] [--delete [--yes]] [--json]
+meccha sessions delete ID [--yes [--closed]] [--json]
+meccha memory clear [WHAT…] [here] [--yes] [--json]
 meccha doctor [--json] [--full]
 meccha doctor --model [ID] [--probe] [--reset-ledger] [--json]
 meccha config show [--json]
@@ -216,7 +219,8 @@ meccha update [--source [DIR]]
 meccha version
 ```
 
-- `sessions show` and `sessions export` default to the latest non-empty session in the current directory. `show --json` gives what the model goes on with; with `--whole` it gives every message from the first on, also what summaries replaced, with `{"type":"summary"}` where one was made, and with each picture as a file (`path`). `--helpers` lists the helpers the session had and theirs (`parent_id`), and `--helper` gives everything one of them did. Export writes Markdown; by default to `exports/<first-8-chars>-<title>.md` in the config directory.
+- `sessions show` and `sessions export` default to the latest non-empty session in the current directory. `show --json` gives what the model goes on with; with `--whole` it gives every message from the first on, also what summaries replaced, with `{"type":"summary"}` where one was made, and with each picture as a file (`path`). `--helpers` lists the helpers the session had and theirs (`parent_id`), `--helper` gives everything one of them did, and `--words` what they and the session wrote to each other, as the `word` lines of [LIVE.md](LIVE.md). Export writes Markdown; by default to `exports/<first-8-chars>-<title>.md` in the config directory.
+- `sessions pictures` says how many pictures Meccha was shown it keeps and what they take, for one session or for all; with an ID, `--json` also has the size of the session (`session_bytes`) and how many of the pictures a report in it shows (`in_use`). `--delete` deletes them for good, but not those a report shows and none of a session Meccha works in now (`working` in the answer for all). The copies that the desktop app shows in its chats are not among them (`shown` has their bytes): they are part of a chat and go with it. `sessions delete` deletes a session with everything in its folder; what Meccha noted in its memory and what you exported stay. It refuses while the session is open anywhere, also when nothing is asked there, while a mission goes on in it, and while a command it started still runs. Where Meccha cannot tell whether it is open, as with one last used by a version before this, it says so: `--closed` is your word that it is not (`open` in `pictures ID --json` is `open`, `closed` or `unknown`). Both ask first, or need `--yes` where nobody can answer, and both are refused to a shell that Meccha itself started.
 - `evolve --lesson` keeps a [lesson](sessions.md#lessons) for this folder, at hand in every later session there.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill. It learns only from verified outcomes (a failing command that later passed in the session, or a mission criterion that was checked) and says so when there is none.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.

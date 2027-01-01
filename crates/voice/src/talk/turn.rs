@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
-/// After a sentence that is whole.
-const WHOLE: Duration = Duration::from_millis(600);
+/// After a sentence that is whole. With 600 ms, 5 of 8 who stopped for 0.7 s
+/// were cut off (`who_stops_to_think_is_not_cut_off`).
+const WHOLE: Duration = Duration::from_millis(800);
 /// Where the words do not tell.
 const UNSURE: Duration = Duration::from_millis(1000);
 /// In the middle of a sentence.

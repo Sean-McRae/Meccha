@@ -301,7 +301,7 @@ async fn investigations_get_one_falsification_round_decided_by_the_checks_meccha
 }
 
 #[tokio::test]
-async fn a_question_nothing_can_run_is_answered_by_aggregating_independent_drafts() {
+async fn a_question_nothing_can_run_brings_every_draft_and_what_they_differ_in_and_no_winner() {
     let dir = repo(&[("README.md", "# project\n")]);
     let server = MockServer::start(vec![
         tool("GoalUpdate", json!({"goal": "Speed up the build", "charter": {"mode": "organized"}})),
@@ -314,18 +314,20 @@ async fn a_question_nothing_can_run_is_answered_by_aggregating_independent_draft
         vec![
             ("draft 1 of 3", vec![text("DRAFT-ONE the linker")]),
             ("draft 2 of 3", vec![text("DRAFT-TWO debug info")]),
-            ("draft 3 of 3", vec![text("DRAFT-THREE proc macros")]),
-            ("aggregating independent drafts", vec![text("RECOMBINED the linker on debug info")]),
-            ("most consistent with the others", vec![text("PICK: 1\nWHY: the others agree")]),
+            ("draft 3 of 3", vec![text("DRAFT-THREE the linker")]),
+            ("without sight of each other", vec![text("DIFFERENCE: linker or debug info; time the link step")]),
         ],
     );
     let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
     super::org_tests::started_by_the_person(&agent, "Speed up the build", "organized");
     agent.max_turns = 4;
     let _ = agent.run_turn("Speed up the build", &None).await;
-    let out = results(&agent).into_iter().find(|(t, _)| t.contains("Aggregated from")).map(|(t, _)| t).expect("an answer");
-    assert!(out.contains("RECOMBINED the linker on debug info"), "{out}");
-    // Drafts never saw each other; each aggregator saw a subset of two.
+    let out = results(&agent).into_iter().find(|(t, _)| t.contains("What they differ in")).map(|(t, _)| t).expect("an answer");
+    // The one that stands alone reaches the caller like the two that agree.
+    for part in ["DRAFT-ONE", "DRAFT-TWO", "DRAFT-THREE", "DIFFERENCE: linker or debug info"] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    // Drafts never saw each other, and nobody was asked to pick one.
     for (i, key) in ["draft 1 of 3", "draft 2 of 3", "draft 3 of 3"].iter().enumerate() {
         for b in bodies_for(&seen, key) {
             for (j, marker) in ["DRAFT-ONE", "DRAFT-TWO", "DRAFT-THREE"].iter().enumerate() {
@@ -333,9 +335,8 @@ async fn a_question_nothing_can_run_is_answered_by_aggregating_independent_draft
             }
         }
     }
-    let agg = bodies_for(&seen, "aggregating independent drafts");
-    assert_eq!(agg.len(), 3);
-    assert!(agg.iter().all(|b| ["DRAFT-ONE", "DRAFT-TWO", "DRAFT-THREE"].iter().filter(|m| b.contains(*m)).count() == 2));
+    assert_eq!(bodies_for(&seen, "without sight of each other").len(), 1);
+    assert!(!server.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("most consistent with the others")));
 }
 
 fn consult_agent(dir: &Path, url: &str, consult: Option<&str>) -> Agent {
@@ -476,6 +477,8 @@ async fn a_visual_result_is_checked_by_a_critic_before_the_person_sees_it() {
     assert!(critics[0].contains("index.html") && critics[0].contains("make a landing page for the shop"), "{}", critics[0]);
     let last = bodies_for(&seen, STEWARD).pop().unwrap();
     assert!(last.contains("overlaps the menu"), "{last}");
+    // It is a claim until the maker has seen it, and no note before that.
+    assert!(last.contains("A finding is real once you see it yourself") && last.contains("Only what you confirmed goes into a lasting note"), "{last}");
     assert!(turn.result.ends_with("Fixed the small-screen overlap and checked it."), "{}", turn.result);
 }
 

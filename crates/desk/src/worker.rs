@@ -158,6 +158,25 @@ pub fn windows(backend: &Backend) -> Vec<crate::Window> {
     }
 }
 
+/// For how long the person has not touched the mouse and the keyboard of the
+/// desktop this program is on, without what Meccha did with them. None when
+/// it does not work there, or does not answer at once.
+pub fn untouched() -> Option<Duration> {
+    let here = |b: &Backend| match b {
+        Backend::X11(display) => std::env::var("DISPLAY").is_ok_and(|d| d == *display),
+        Backend::Windows => cfg!(windows),
+        Backend::MacOs => true,
+        _ => false,
+    };
+    let desk = OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter().flatten().find(|(b, _)| here(b)).map(|(_, tx)| tx.clone())?;
+    let (tx, rx) = sync_channel(1);
+    desk.send(Box::new(move |hands| {
+        let _ = tx.send(hands.untouched());
+    }))
+    .ok()?;
+    rx.recv_timeout(Duration::from_millis(200)).ok().flatten()
+}
+
 /// Let go of everything and close every desktop: Meccha ends.
 pub fn close() {
     let all = OPEN.lock().unwrap_or_else(|p| p.into_inner()).take();

@@ -4,6 +4,10 @@
 //! `<id>.working` beside the log, by a lock that the system lets go of
 //! however the process ends. And whoever begins a turn first has what the
 //! others added since: the log is only added to, so its length tells.
+//!
+//! Whoever has it open to work in shares a lock on `<id>.open` for all that
+//! time, also when nothing is asked for hours. Deleting takes that lock alone.
+//! The file stays there: it says that the lock can be relied on.
 
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +72,51 @@ fn lock_soon(file: &File) -> std::io::Result<()> {
     meccha_sys::fs::try_lock(file)
 }
 
+fn open_mark(log: &Path) -> PathBuf {
+    log.with_extension("open")
+}
+
+/// This process has the session open, until the file is dropped. None where
+/// the disk has no such lock: whoever wants to delete is told that.
+pub(crate) fn open(log: &Path) -> Option<File> {
+    let file = File::options().create(true).truncate(false).read(true).write(true).open(open_mark(log)).ok()?;
+    // One that only looks has it for a moment.
+    for _ in 0..20 {
+        match meccha_sys::fs::try_share(&file) {
+            Ok(()) => return Some(file),
+            Err(err) if taken(&err) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// Whether a session is open somewhere.
+pub(crate) enum Stands {
+    Open,
+    /// Nowhere, and it stays so as long as this is held.
+    Closed(#[allow(dead_code)] File),
+    /// Nobody can say, and why.
+    Untold(&'static str),
+}
+
+pub(crate) fn stands(log: &Path) -> Stands {
+    let file = match File::options().read(true).write(true).open(open_mark(log)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Stands::Untold("it was last used with an earlier version of Meccha, which leaves no sign of that"),
+        Err(_) => return Stands::Untold("the file that says so cannot be read"),
+    };
+    match lock_soon(&file) {
+        Ok(()) => Stands::Closed(file),
+        Err(err) if taken(&err) => Stands::Open,
+        Err(_) => Stands::Untold("the disk it is on does not say so"),
+    }
+}
+
+pub(super) fn forget(log: &Path) {
+    let _ = std::fs::remove_file(open_mark(log));
+}
+
 /// Does another process work in this session now?
 pub(crate) fn elsewhere(log: &Path) -> bool {
     let mark = mark(log);
@@ -76,6 +125,11 @@ pub(crate) fn elsewhere(log: &Path) -> bool {
     }
     let Ok(file) = File::options().write(true).open(&mark) else { return false };
     meccha_sys::fs::try_lock(&file).is_err_and(|err| taken(&err))
+}
+
+/// Does anybody work in this session now, this process too?
+pub(crate) fn works(log: &Path) -> bool {
+    lock(&HERE).contains(log) || elsewhere(log)
 }
 
 /// This process works in a session, until this is dropped.

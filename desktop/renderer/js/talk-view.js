@@ -4,6 +4,7 @@
 import { talk, talksHere, talkChat, startTalk, tellTalk, holdTalk, showLarge, installTalkEvents } from './talk.js';
 import { currentChat, openChat } from './state.js';
 import { on } from './bus.js';
+import { offerOnce } from './aloud/own.js';
 import { action } from './actions.js';
 import { isRunning, stop } from './chat/engine.js';
 import { liveWords } from './chat/tools.js';
@@ -15,15 +16,25 @@ import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { toast } from './ui/toast.js';
 import { createWave } from './composer/wave.js';
+import { cameraButton, cameraSign } from './camera.js';
+import { createListenLine, createRecordLine, createWatchLine } from './composer/control-line.js';
 
 const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
 /** What is going on, in words. */
 const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : talk.deaf === 'plays' && talk.state === 'listening' ? 'Not listening' : STATES[talk.state] || 'Voice mode');
 /** The same where there is no room for more. */
 const signWords = () => (talk.deaf && talk.state === 'speaking' ? 'Speaking, not listening' : stateWords());
+/** While it speaks they can cut in, unless it says that it does not listen. */
+const cutsIn = () => talk.state === 'speaking' && talk.hands === 'free' && !talk.deaf;
+/** Its sentence as far as it was said, and the rest. */
+const said = () => {
+  const at = talk.upTo < 1 ? talk.own.lastIndexOf(' ', Math.round(talk.own.length * talk.upTo)) : talk.own.length;
+  return [talk.own.slice(0, Math.max(0, at)), talk.own.slice(Math.max(0, at))];
+};
 const FOX = { preparing: 'listen', listening: 'listen', hearing: 'hear', thinking: 'think', speaking: 'speak', muted: 'muted' };
 
 async function begin() {
+  if (!talk.on) await offerOnce();
   const error = await startTalk();
   if (error) toast(error, { tone: 'error' });
 }
@@ -162,22 +173,29 @@ function installSign() {
 
 // ── The view ─────────────────────────────────────────────────────────────
 
+// What is heard, watched along or filmed has its line here too, each with its Stop:
+// a spoken "stop" is not heard while a film plays.
+let along = [];
+
 function build() {
+  if (!along.length) along = [createListenLine().el, createWatchLine().el, createRecordLine().el];
   const fox = h('button.talk-fox', { type: 'button', onclick: () => tellTalk('hush') });
   const status = h('p.talk-state', { role: 'status' });
   const theirs = h('p.talk-theirs.selectable', { dir: 'auto' });
-  const own = h('p.talk-own.selectable', { dir: 'auto' });
+  const own = h('p.talk-own.selectable', { dir: 'auto' }, h('span'), h('span.talk-unsaid'));
   const work = h('p.talk-doing.truncate', { dir: 'auto' });
   const ask = h('div.talk-ask.hidden', { role: 'group', 'aria-label': 'A question to you' });
   const notice = h('p.talk-notice', { role: 'status' });
   const screen = h('div.talk-screen.hidden');
   const mute = muteButton();
+  const camera = cameraButton(talkChat);
+  const sees = cameraSign(talkChat);
   const halt = h('button.btn.quiet', { type: 'button', onclick: () => stop(talk.chatId) }, icon('square'), h('span', 'Stop the work'));
   const small = h('button.btn.quiet', { type: 'button', dataset: { keys: 'escape', tip: 'Read and write in the chat; the talk goes on', tipSide: 'top' }, onclick: () => showLarge(false) }, icon('minimize-2'), h('span', 'Show the chat'));
   const end = h('button.btn', { type: 'button', onclick: () => tellTalk('stop') }, icon('x'), h('span', 'End'));
   return {
-    fox, status, theirs, own, work, ask, notice, screen, mute, halt, end,
-    page: [h('div.talk-main', h('div.talk-stage', fox, status, notice, h('div.talk-words', theirs, own, ask), work), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, halt, small, end)],
+    fox, status, theirs, own, work, ask, notice, screen, mute, camera, sees, halt, end,
+    page: [h('div.talk-main', h('div.talk-stage', fox, status, sees.el, notice, h('div.talk-words', theirs, own, ask), work, along), screen), h('div.talk-bar', { role: 'group', 'aria-label': 'Voice mode' }, mute.button, camera.button, halt, small, end)],
   };
 }
 
@@ -253,10 +271,17 @@ export function installTalk() {
     set(ui.theirs, talk.live || talk.theirs);
     ui.theirs.classList.toggle('live', !!talk.live);
     // A question stands in its own frame, once.
-    set(ui.own, talk.live || talk.question ? '' : talk.own);
+    const [first, rest] = talk.live || talk.question ? ['', ''] : said();
+    set(ui.own.firstChild, first);
+    set(ui.own.lastChild, rest);
+    ui.own.classList.toggle('hidden', !first && !rest);
     set(ui.work, work);
-    set(ui.notice, talk.deafSays || talk.heard || talk.notice);
+    const hint = !talk.deafSays && !talk.heard && !talk.notice && cutsIn();
+    set(ui.notice, hint ? 'Just speak to interrupt' : talk.deafSays || talk.heard || talk.notice);
+    ui.notice.classList.toggle('hint', hint);
     ui.mute.draw();
+    ui.camera.draw();
+    ui.sees.draw();
     ui.halt.classList.toggle('hidden', !reply());
     const quiet = talk.speaks;
     ui.fox.disabled = !quiet;
@@ -267,7 +292,7 @@ export function installTalk() {
 
   on('talk', draw);
   on('chat', draw);
-  for (const name of ['message', 'view', 'busy']) on(name, () => ui && draw());
+  for (const name of ['message', 'view', 'busy', 'live']) on(name, () => ui && draw());
   on('talk-levels', ({ levels, voice }) => {
     if (!fox) return;
     fox.loud(talk.state === 'speaking' ? voice : levels.length ? Math.max(...levels) : 0);

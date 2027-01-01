@@ -102,6 +102,31 @@ text and loses none. Recording starts before the model has loaded.
 - **Notices** (`condition.rs`): muted, digital silence, too quiet, clipping,
   another microphone, lost sound.
 
+### Who speaks
+
+One place decides, `talk/mouth.rs`: Meccha's own voice where the language is English and it is downloaded, else the system's, and it says which one it was. Voice mode, reading aloud, `meccha voice --say` and the recorder all go through it.
+
+- The voice is a model of 31 million values (Phonon, by Gradium, Apache 2.0) with 30 voices, run by the crate `ptts` on the processor, without a library of the system. Its files are pinned by hash. The first sound is there long before the sentence is finished, and `emit` answering "no" stops it within a sentence.
+- One model is loaded for the whole program when voice mode opens or a text is about to be read. It is let go when nothing has been said for five minutes, or for one when less than 1.5 GB of memory is free (macOS does not tell Meccha, so five there).
+- The weights are kept small in memory where the processor's fast arithmetic for them is known when the program is built (ARM); elsewhere they are unpacked, because that arithmetic is chosen while the program runs, and the first sound comes about eight times sooner.
+- Speed is a matter of the sound, not of the voice (`talk/tempo.rs`): pieces are laid over each other where they fit, so every voice can speak faster without a higher tone.
+- Measured on GitHub's machines, with weights unpacked and two threads, next to the recognizer that writes down a long text:
+
+  | | Linux, x64 | Windows, x64 | macOS, Intel i7-8700B |
+  | --- | --- | --- | --- |
+  | First sound, typical and worst | 40 and 45 ms | 60 and 67 ms | 89 and 111 ms |
+  | The same beside the recognizer | 51 and 60 ms | 93 and 107 ms | 105 and 202 ms |
+  | Slowest sentence beside it, times real time | 5.2 | 2.8 | 1.6 |
+  | First sound with loading, typical | 118 ms | 250 ms | 355 ms |
+  | Memory of the recognizer alone, and of both | 565 and 850 MB | 558 and 797 MB | 570 and 834 MB |
+
+  The recognizer reads her as well as the voices of the systems: 7 of 168 words other than written, most of them another spelling, against 4 to 19. How natural she sounds a machine cannot say.
+- Text is cut into the model's pieces by `talk/pieces.rs`, which a trial compared with the crate everybody uses.
+
+On a processor without AVX2 the first loading tries how fast it is. Below 1.5 times real time the system's voice speaks, and `who()` says why.
+
+A stop is answered at once: what the library is in the middle of (up to 1.3 s of sound in one go) ends beside the next sentence. On a slow computer a sentence that fell silent in between makes the next ones begin with that much more sound in hand, 0.6 s at the most.
+
 ### Privacy
 
 The microphone is open from `Preparing` to `Finishing` and closes when the

@@ -3,10 +3,15 @@
 //! ([`turn`]), and whose words were heard ([`hears`]). The conversation
 //! itself, with a session behind it, is the program's (`src/voice_mode`).
 
+pub(crate) mod apart;
+mod bends;
 pub mod hears;
 pub mod mouth;
+pub mod natural;
 pub mod own_voice;
+mod pieces;
 pub mod says;
+pub mod tempo;
 pub mod turn;
 
 /// A text in the units its language is heard in: words, and signs where

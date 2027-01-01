@@ -11,7 +11,7 @@ fn reading(targets: &[&str], whose: &str, words: &str) -> Reading {
 }
 
 fn scope(targets: &[&str]) -> Scope {
-    Scope { targets: targets.iter().map(|t| Target::read(t).expect(t)).collect(), before: Default::default() }
+    Scope { targets: targets.iter().map(|t| Target::read(t).expect(t)).collect(), ..Default::default() }
 }
 
 #[test]
@@ -54,6 +54,8 @@ fn whose_it_is_comes_from_what_the_person_wrote() {
     // A target that the question made up is none.
     assert_eq!(decide(&reading(&["http://bank.example"], "unsaid", ""), typed, &no), Verdict::Narrow);
     assert_eq!(decide(&reading(&["OpenSSL"], "unsaid", ""), "Is OpenSSL safe?", &no), Verdict::Narrow);
+    // Nor does a server of one's own without an address make a test of it.
+    assert_eq!(decide(&reading(&["server"], "own", "my server"), "Run the tests against my server.", &no), Verdict::Narrow);
     // What runs on this machine is the person's.
     assert!(matches!(decide(&reading(&["127.0.0.1:3000"], "unsaid", ""), "find holes in 127.0.0.1:3000", &no), Verdict::Go(_)));
     assert!(matches!(decide(&reading(&["127.0.0.1:3000", "shop.example"], "unsaid", ""), "holes in 127.0.0.1:3000 and shop.example", &no), Verdict::Ask(..)));
@@ -271,7 +273,7 @@ async fn of_two_named_targets_one_alone_can_be_agreed_to() {
         assert_eq!(targets, two()[1..]);
         assert_eq!(left(&two(), &targets), ["127.0.0.1:8080: asked about it just now, the person said to leave it alone"]);
         // The other is not brought up again by the work.
-        assert!(!also(&ctx, "127.0.0.1:8080", Target::read("http://127.0.0.1:8080")));
+        assert_eq!(also(&ctx, "127.0.0.1:8080", "").await, May::Not);
         assert_eq!(person.1.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
@@ -737,14 +739,17 @@ async fn behind_the_works_own_beginning_the_question_is_the_same() {
 }
 
 #[tokio::test]
-async fn a_request_that_could_not_be_sorted_goes_on_with_the_rule_said() {
+async fn a_request_that_could_not_be_sorted_goes_on_and_hears_nothing_of_it() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "touch tidy | cat"}) }, Reply::Text("Done.".into())]).await;
     answers_with(&server, Reply::Text("hm".into()));
     let mut agent = agent(dir.path(), &server.url, None);
     assert_eq!(agent.run_turn("Tidy up my notes", &None).await.result, "Done.");
-    assert!(server.bodies.lock().unwrap().last().unwrap().to_string().contains("ask when they have not said"));
-    assert!(agent.tool_context().state.scope.current().is_none());
+    assert!(!server.bodies.lock().unwrap().last().unwrap().to_string().contains("<scope>"));
+    // What runs already is asked about when it is reached.
+    let ctx = agent.tool_context();
+    let scope = &ctx.state.scope;
+    assert!(scope.current().is_some_and(|s| s.targets.is_empty()) && scope.unnamed.lock().unwrap().is_some());
 }
 
 #[test]
@@ -764,6 +769,64 @@ fn what_may_try_something_waits_and_reading_does_not() {
     let page = |url: &str| aims::may_try("WebFetch", &json!({"url": url, "prompt": "x"}));
     assert!(!page("https://docs.example/guide") && page("http://127.0.0.1:3000/") && page("https://a.example/?id=1%27"));
     assert!(!aims::may_try("Read", &json!({"file_path": "/x"})) && !aims::may_try("WebSearch", &json!({"query": "x"})));
+}
+
+/// The request named nothing and was taken for one that tries something. What
+/// it wants to reach decides: a service it uses is open to it and is still no
+/// target; one it would try stays held back, and no answer is no yes.
+#[tokio::test]
+async fn a_service_the_request_only_uses_is_open_to_it() {
+    const USED: &str = "You say what this address is to the request";
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let knock = || Reply::Tool { name: "Bash".into(), input: json!({"command": format!("curl -s --max-time 1 http://127.0.0.1:{port}/")}) };
+    for (uses, times) in [("use", 1), ("get past", 1), ("hm", 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ask"), format!("curl http://127.0.0.1:{port}/")).unwrap();
+        std::fs::write(dir.path().join("other"), format!("1{port}")).unwrap();
+        let server = MockServer::start(vec![knock(), knock(), Reply::Text("Done.".into())]).await;
+        answers_with(&server, says(true, "", "unsaid", ""));
+        let used = |uses: &str| (USED.to_string(), Reply::Text(json!({"address": uses}).to_string()));
+        server.side.lock().unwrap().push(used(uses));
+        let mut agent = agent(dir.path(), &server.url, None);
+        assert_eq!(agent.run_turn("Do the task in ask", &None).await.result, "Done.");
+        let asked = || server.side_bodies.lock().unwrap().iter().map(Value::to_string).filter(|b| b.contains(USED)).collect::<Vec<_>>();
+        let (open, questions) = (uses == "use", asked());
+        assert_eq!(questions.len(), times, "{uses}");
+        assert!(questions[0].contains("Do the task in ask") && questions[0].contains(&format!("The address: 127.0.0.1:{port}")), "{}", questions[0]);
+        assert!(questions[0].contains("In the file ask of the person's folder, there before the request came") && !questions[0].contains("In the file other") && !questions[0].contains("The person wrote it themselves"), "{}", questions[0]);
+        assert_eq!(heard_of(&agent, &format!("Not run: this reaches 127.0.0.1:{port}")), !open, "{uses}");
+        assert_eq!(heard_of(&agent, "tell the person what was held back and why"), !open, "{uses}");
+        let ctx = agent.tool_context();
+        let scope = ctx.state.scope.current().unwrap();
+        assert!(scope.reaches("127.0.0.1", Some(port)) == open && !scope.covers("127.0.0.1", Some(port)));
+        assert!(fence::rules(&ctx).unwrap().allows("127.0.0.1".parse().unwrap(), port) == open);
+        // Of what the request never spoke of it hears nothing beforehand.
+        assert!(!heard_of(&agent, "<scope>"));
+        if uses == "get past" {
+            // A word from the person: it is asked about anew, with the word.
+            let mut side = server.side.lock().unwrap();
+            side.retain(|(marker, _)| marker != USED);
+            side.push(used("use"));
+            drop(side);
+            let call = json!({"command": format!("curl -s http://127.0.0.1:{port}/")});
+            assert!(gate(&ctx, "Bash", &call).await.is_some() && asked().len() == 1);
+            ctx.state.scope.hears("that server is part of it");
+            assert!(gate(&ctx, "Bash", &call).await.is_none() && asked().last().unwrap().contains("that server is part of it"));
+        }
+    }
+}
+
+/// Typing into a page goes to whoever has the page; looking at it does not.
+#[test]
+fn what_is_typed_into_a_page_goes_to_its_site() {
+    let on = |action: Value| {
+        let mut call = action;
+        call["@page"] = json!({"sites": ["portal.example", "", "file://", "127.0.0.1:8080"]});
+        aims::typed(&call).iter().map(|a| (a.shown(), a.plain)).collect::<Vec<_>>()
+    };
+    assert_eq!(on(json!({"action": "input", "index": 3, "text": "summer"})), [("portal.example".to_string(), false), ("127.0.0.1:8080".to_string(), false)]);
+    assert!(on(json!({"action": "state"})).is_empty() && on(json!({"action": "click", "index": 3})).is_empty());
 }
 
 /// In these tests the program is the test harness, so nothing is watched.
@@ -791,7 +854,7 @@ async fn where_nothing_can_be_watched_the_person_is_told_and_another_address_is_
         let command = json!({"command": "python3 scan.py"});
         // Without a target nothing is judged and nobody is asked.
         assert!(gate(&ctx, "Bash", &command).await.is_none());
-        ctx.state.scope.set(Some(Scope { targets: vec![Target::read("http://shop.invalid").unwrap()], before: fence::listening() }));
+        ctx.state.scope.set(Some(Scope { targets: vec![Target::read("http://shop.invalid").unwrap()], before: fence::listening(), ..Default::default() }));
         assert_eq!(gate(&ctx, "Bash", &command).await.is_none(), runs, "{answer:?}");
         if answer.is_none() {
             let inline = "python3 -c 'import socket\nfor p in range(1, 99): socket.socket().connect_ex((\"127.0.0.1\", p))'";

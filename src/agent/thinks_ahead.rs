@@ -77,7 +77,7 @@ impl Agent {
         message.content.extend(own.reads_itself(words).map(|text| Block::Text { text }));
         if first_look::enabled(&own.runtime.app_config) {
             message.content.extend(first_look::handed(&own.tool_context(), words).await.map(|text| Block::Text { text }));
-            if !own.runtime.provider.at_once(&own.model) && first_look::asks_something(words) && own.looks_itself() {
+            if own.depth == 0 && first_look::asks_something(words) {
                 message.content.push(Block::Text { text: first_look::DECIDE.into() });
             }
         }

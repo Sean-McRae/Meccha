@@ -382,7 +382,7 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     };
     record.complete_from(&q2);
     assert_eq!(record.door, "two-way");
-    assert!(record.rejected[0].option == "Postgres" && record.rejected[0].why.contains("1 of 3"), "{:?}", record.rejected);
+    assert!(record.rejected[0].option == "Postgres" && record.rejected[0].why == "said for it: scales", "{:?}", record.rejected);
     post_decision(&s, &record, &q2.asked_at).unwrap();
     let held = crate::mission::HeldAction { id: "H1".into(), tool: "Bash".into(), summary: "git push origin main".into(), reason: "pushes to a shared branch".into(), status: "pending".into(), ..Default::default() };
     post_held(&s, "steward", &held).unwrap();
@@ -398,7 +398,7 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     assert!(text.contains("Activity") && text.contains("can I touch Config?"), "{text}");
     // The decision card: votes, rejected options, door, blast radius.
     let card = inbox::plain(&inbox::thread_lines(&s, t2, YOU, &[]).unwrap());
-    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (Meccha leans to this)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — 1 of 3 advisers were for it", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
+    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (Meccha leans to this)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — said for it: scales", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
         assert!(card.contains(want), "missing {want:?} in\n{card}");
     }
     // Held: approve and deny, only for you.

@@ -110,7 +110,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A"),
@@ -236,6 +236,7 @@ pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
         crate::browser::host::on_capture(crate::security::browser_capture);
         crate::browser::host::cursor_travels(crate::motion::travels);
+        crate::browser::host::agents_are_called(called);
         let state = DaemonState::new(Browser::global());
         wire(&state.ext::<Wiring>());
         Hub::new(state)
@@ -292,6 +293,20 @@ pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserIn
     let tab = hub.tab_of(&client_id_for(session_id))?;
     let address = inst.registry().get(&tab)?.url.clone();
     Some((inst, address, tab))
+}
+
+/// The agent of this session lets go of the keys and the button it holds
+/// down in any page. What others hold there stays down.
+pub(crate) fn let_go(session_id: &str) {
+    if let Some(inst) = open_hub(session_id).and_then(|h| h.state().instance()).filter(|i| i.is_alive()) {
+        inst.cdp().let_go(&client_id_for(session_id));
+    }
+}
+
+/// What agents call each other: the one the person talks to is main.
+fn called(client: &str) -> String {
+    let session = client.strip_prefix(client_id_for("").as_str()).unwrap_or(client);
+    crate::tools::tell::name_of(session).unwrap_or_else(|| session.rsplit_once("-sub-").map_or_else(|| "main".into(), |(_, helper)| format!("the helper {helper}")))
 }
 
 /// The hub this session's calls go to.
@@ -507,6 +522,22 @@ impl Hub {
         (r.status != 200).then_some(r)
     }
 
+    /// `switch` also takes the name of another agent, for the tab that one is
+    /// in. Who goes there at once needs none of its own first.
+    fn goes_to(&self, client: &Client, call: &mut Call) {
+        if call.action != "switch" {
+            return;
+        }
+        let Some(wish) = call.params.get("tab_id").and_then(Value::as_str).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else { return };
+        let others: Vec<String> = self.tabs.lock().unwrap().keys().cloned().collect();
+        let of = others.iter().find(|c| c.starts_with(&client.owner) && called(c).eq_ignore_ascii_case(&wish)).and_then(|c| self.tab_of(c));
+        let Some(target) = of else { return };
+        call.params.insert("tab_id".into(), json!(crate::browser::session::tab_id(&target)));
+        if self.tab_of(&client.id).is_none() {
+            self.set_tab(&client.id, target);
+        }
+    }
+
     /// Focus the client's own tab, opening one for a co-driver.
     async fn focus_tab(&self, client: &Client) -> Result<(), Response> {
         let Some(inst) = self.state().instance() else {
@@ -591,6 +622,7 @@ impl Hub {
             r.acts
         });
         self.provenance.lock().unwrap().clear();
+        crate::pilot::looked(self.state());
         let had_session = self.state().instance().is_some();
         let mut reopened = None;
         if !NO_SESSION_NEEDED.contains(&call.action.as_str()) {
@@ -603,11 +635,13 @@ impl Hub {
             if let Some(r) = self.admit(client).await {
                 return Reply::from_response(&r);
             }
+            self.goes_to(client, &mut call);
             if let Err(r) = self.focus_tab(client).await {
                 return Reply::from_response(&r);
             }
         }
         if let Some(inst) = self.state().instance() {
+            inst.cdp().together().turn(&client.id);
             let asked = inner(&call).filter(|_| call.action == "act");
             let asked = asked.as_ref().unwrap_or(&call);
             if let Some(why) = meccha_browser::beside::theirs(&inst, &asked.action, &Value::Object(asked.params.clone())).await {
@@ -635,6 +669,7 @@ impl Hub {
         let mut told: Vec<String> = reopened.into_iter().collect();
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
+            told.extend(inst.cdp().together().news(&client.id));
         }
         if let Some(site) = guard.as_ref().and_then(|(_, g)| g.unnamed()) {
             if self.told_unnamed.lock().unwrap().insert((client.id.clone(), site.clone())) {
@@ -657,6 +692,7 @@ impl Hub {
             reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
         }
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        reply.looked = crate::pilot::looked(self.state());
         meccha_browser::capture::rest::rest(self.state()).await;
         reply
     }
@@ -814,6 +850,10 @@ impl Hub {
     /// A subagent finished: close its tab and revoke its co-driver seat.
     pub async fn release(&self, client_id: &str) {
         let _turn = self.turn.lock().await;
+        crate::pilot::order::forget(self.state(), client_id).await;
+        if let Some(inst) = self.state().instance() {
+            inst.cdp().leaves(client_id);
+        }
         let mine = self.tabs.lock().unwrap().remove(client_id);
         let owner = self.state().owner.lock().unwrap().owner.clone();
         if let (Some((pid, target)), Some(inst)) = (mine, self.state().instance()) {
@@ -1368,6 +1408,8 @@ pub struct Reply {
     /// Web-derived content the call returned, as the packages reported it
     /// (the net package's provenance hook): for Meccha's untrusted-content tracking.
     pub provenance: Vec<Provenance>,
+    /// The pages it looked at, whole, whatever of them the reply tells.
+    pub looked: Vec<crate::pilot::Looked>,
 }
 
 impl Reply {
@@ -1533,9 +1575,48 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let client = Client::for_session(&ctx.session_id);
+    let mut given = input.clone();
+    let keep = crate::kept::asked(&mut given);
+    let input = &given;
+    crate::kept::begin(ctx);
+    if !parse_call(input).is_ok_and(|c| looks_only(&c)) {
+        super::record::acts(&ctx.session_id);
+    }
     let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
     note_provenance(ctx, input, &reply);
-    reply.into_outcome()
+    note_pages(ctx, &reply);
+    let (picture, failed) = (reply.image_path.clone(), reply.is_error);
+    let mut out = reply.into_outcome();
+    let looks = parse_call(input).is_ok_and(|c| looks_only(&c));
+    let after = crate::kept::after(&ctx.session_id, (!looks && !failed).then(|| crate::render::browser::action_phrase(input)).filter(|s| !s.is_empty()));
+    if let (Some(path), Some(crate::provider::Block::Image { width, height, .. })) = (&picture, &out.image) {
+        let size = std::fs::read(path).ok().and_then(|b| super::fs_tools::image_info(&b)).map_or((*width, *height), |(_, w, h)| (w, h));
+        let k = (f64::from(*width) / f64::from(size.0.max(1)), f64::from(*height) / f64::from(size.1.max(1)));
+        let shown = crate::kept::Shown {
+            name: path.display().to_string(),
+            at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            seen: (*width, *height),
+            after,
+            ..Default::default()
+        };
+        crate::kept::keep(&ctx.session_dir, crate::kept::Source::File(path.clone()), shown.clone());
+        // The page tells its words a moment later, and nobody waits for them:
+        // then the list says once more what this picture is.
+        let (state, shot, session_dir) = (hub.state().clone(), path.clone(), ctx.session_dir.clone());
+        tokio::spawn(async move {
+            let Some(there) = crate::browser::capture::words_in(&state, &shot).await else { return };
+            let words = there.words.into_iter().map(|(w, [x, y, wide, high])| (w, [x * k.0, y * k.1, wide * k.0, high * k.1].map(|n| n.round() as i32))).collect();
+            crate::kept::keep(&session_dir, crate::kept::Source::File(shot), crate::kept::Shown { of: there.page, words, ..shown });
+        });
+        crate::kept::written().await;
+        if let Some(to) = keep.filter(|_| !failed) {
+            out.output = format!("{}\n{}", out.output, crate::kept::save_as(ctx, &to, &path.display().to_string()).await);
+        }
+    } else if keep.is_some() {
+        out.output.push_str("\nNo picture was saved: this answer has none.");
+    }
+    out.output.push_str(crate::kept::in_a_step(input).unwrap_or_default());
+    out
 }
 
 /// The local files the browser opens for this agent: those in its working
@@ -1592,6 +1673,22 @@ fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
     }
 }
 
+/// A page the agent saw in the browser is one it opened, as a page fetched by
+/// any other tool is: its answer may name it and quote what stood on it.
+fn note_pages(ctx: &ToolContext, reply: &Reply) {
+    use crate::research::citations::record_page;
+    for page in &reply.looked {
+        record_page(&ctx.session_id, &page.url, page.status, &page.text);
+    }
+    // What a script read, or a request with the page's cookies: the reply has it.
+    for p in reply.provenance.iter().filter(|p| !reply.is_error && matches!(p.endpoint, "POST /js" | "GET /fetch")) {
+        let answered = serde_json::Deserializer::from_str(&reply.output).into_iter::<Value>().next().and_then(Result::ok);
+        let status = answered.filter(|_| p.endpoint == "GET /fetch").and_then(|v| v["status"].as_u64()).and_then(|s| u16::try_from(s).ok());
+        // The address asked for and the one it led to.
+        p.sources.iter().for_each(|url| record_page(&ctx.session_id, url, status, &reply.output));
+    }
+}
+
 /// `(name, "p1,p2")` for each registered action, else the contract's catalogue.
 fn action_signatures(reg: &dyn ActionRegistry) -> Vec<(String, String)> {
     let names = reg.names();
@@ -1624,7 +1721,7 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
-         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures (each stays, Mark saves or marks one later); play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
          explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
@@ -2409,15 +2506,21 @@ mod tests {
             tool(json!({"action": "navigate", "params": {"url": format!("{fx}/normal.html")}})),
             tool(json!({"action": "state"})),
             tool(json!({"action": "act", "params": {"action": "key_press", "params": {"key": "a"}}})),
-            Mock::Text("The page is open.".into()),
+            Mock::Text(format!("The page is open: {fx}/normal.html says \"normal page: hello\".")),
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
         let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 200_000, usize::MAX);
         let mut agent = crate::agent::create_main_agent(runtime, None, Vec::new(), Arc::new(crate::ui::DenyPrompter), None, None, Vec::new(), false).unwrap();
         agent.session_dir = dir.path().join(".meccha-test/session");
+        // A command without the page's cookies was turned away before.
+        crate::research::citations::record_failure(&agent.session_id, &format!("{fx}/normal.html"), Some(401), "Bash (curl)");
         let result = agent.run_turn("Open the fixture page.", &None).await;
         assert_eq!(result.subtype, "success");
+        // What it saw in the browser it has fetched: nothing is asked back.
+        let asked_back = agent.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, crate::provider::Block::Text { text } if text.contains("<citation_check>")));
+        assert!(!asked_back, "{:?}", agent.messages);
+        assert!(result.result.contains("1 of 1 quote found"), "{}", result.result);
         let results: Vec<(String, bool)> = agent
             .messages
             .iter()

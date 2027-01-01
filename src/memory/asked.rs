@@ -137,7 +137,7 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], 
         out.push_str(&format!("What they wrote then, after they had seen the result:\n{}\n", added[from..].join("\n")));
     }
     if offer {
-        let what = "a skill of their own (.meccha/skills/NAME/SKILL.md): what is the same every time, and what they had to add";
+        let what = format!("a skill of their own ({}): what is the same every time, and what they had to add", crate::skill_record::PLACE);
         out.push_str(&if alone { format!("So it is a habit. When it is done, make it {what}; is there a skill for it already, better that one. Say so in one line.\n") } else { format!("So it is a habit. When it is done, end your answer with one line that offers to make it {what}. Do not wait for the answer; is there a skill for it already, offer nothing.\n") });
         super::episodes::append_at(root, session, mem, Event::new("offer", text));
     }

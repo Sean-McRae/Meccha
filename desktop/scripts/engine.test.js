@@ -492,6 +492,18 @@ test('how a background command ended stays with its step when the program is gon
   assert.deepStrictEqual(jobs(), [['error', 2, 5000], ['ended', null, null]]);
 });
 
+test('a background command that is over before its step has a result says at once how it ended', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const task = { id: 'bg_1', command: 'one', status: 'exited 2', started_at: '2026-03-04T10:00:00Z', ended_at: '2026-03-04T10:00:01Z', tail: '' };
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, use('a', 'Bash', { command: 'one', run_in_background: true }), { type: 'state', tasks: [task] });
+  const step = () => chat.messages.at(-1).blocks.find((b) => b.type === 'tool');
+  assert.strictEqual(step().job, undefined);
+  event(chat, back('a', 'Started in the background: bg_1'));
+  assert.deepStrictEqual(step().job, { status: 'error', exit: 2, ms: 1000 });
+});
+
 test('state: what the session says of itself, and what the person chose', async () => {
   const { store, engine } = await parts;
   store.setPermissionMode('default');
@@ -600,6 +612,75 @@ test('a notice stands under the reply; a helper shows what it does and did', asy
   const [said, did] = messagesFromCli({ prompt: 'Look', report: 'Found', entries: [{ kind: 'tool', name: 'Read', text: 'a.txt', input: { file_path: 'a.txt' } }, { kind: 'tool_result', name: 'Read', text: 'x', is_error: true }, { kind: 'notice', text: 'n' }] });
   assert.strictEqual(said.text, 'Look');
   assert.deepStrictEqual(did.blocks.map((b) => [b.type, b.status, b.result || b.text]), [['tool', 'error', 'x'], ['text', undefined, 'Found']]);
+});
+
+test('what the agents write to each other: live and from the files the same, named by the helpers the chat lists', async () => {
+  const { store, engine, bus } = await parts;
+  const { nameWords, peopleOf, wordLine, wordsIn, wordsOf, wordsSum, wordsWith } = await import('../renderer/js/chat/words.js');
+  const { describeStep, summarize } = await import('../renderer/js/chat/tools.js');
+  const { chatId } = await engine.send('settle it');
+  const chat = store.state.chats[chatId];
+  const seen = [];
+  const off = bus.on('words', () => seen.push(1));
+  const word = (id, from, to, text, more = {}) => ({ type: 'word', id, from, to, all: false, first: false, text, at: new Date().toISOString(), ...more });
+  const [one, two] = ['s-sub-1', 's-sub-2'];
+  const lines = [word('w1', two, [one], 'What is\nthe field called?'), word('w1', one, [null], 'Do you know?'), word('c1', null, [one], 'It is called startsAt.')];
+  const at = (message) => ({ type: 'system', subtype: 'status', status: 'notice', message });
+  event(chat, { type: 'state', agents: [{ id: one, called: 'h1', description: 'write the client', status: 'running' }, { id: two, called: 'h2', description: 'write the server', status: 'running' }] },
+    { type: 'turn', id: chat.messages[0].id },
+    { type: 'user', message: { said: '', content: [{ type: 'text', text: '<agent-word from="h1 «write the client»">\nDo you know?\n</agent-word>' }] } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'c1', name: 'Tell', input: { to: 'h1', text: 'It is called startsAt.' } }] } },
+    ...lines, { type: 'word', id: 'w1', from: two, unread_by: [one] }, { type: 'word', id: 'gone', from: one, unread_by: [one] }, word('w4', one, [], '  '),
+    at('h1 «write the client» ▸ Do you know?'), at('Something else'));
+  assert.strictEqual(seen.length, 4);
+  // Read from the files as well: nothing stands there twice.
+  event(chat, ...lines);
+  off();
+  const words = wordsOf(chat);
+  assert.deepStrictEqual(words.map((w) => [w.id, w.from, w.to.join(), w.unread.join()]), [['w1', two, one, one], ['w1', one, 'main', ''], ['c1', 'main', one, '']]);
+  assert.deepStrictEqual(peopleOf(chat, words).map((p) => p.title), ['Meccha', 'write the client', 'write the server']);
+  assert.deepStrictEqual(wordsWith(words, two).map((w) => w.id), ['w1']);
+  assert.deepStrictEqual([wordsSum(words), wordsSum(words.slice(0, 1))], ['3 messages between Meccha and 2 helpers', '1 message between 2 helpers']);
+  const msg = chat.messages.at(-1);
+  assert.strictEqual(wordsIn(chat, msg).length, 3);
+  assert.ok(!store.changes().chats[chatId].includes('startsAt.","unread'), 'the program keeps them, not the app');
+  // In the reply they are steps, named as the person knows them; the notes do not say it again.
+  assert.deepStrictEqual(msg.notes, ['Something else']);
+  nameWords(chat, msg);
+  assert.deepStrictEqual(msg.blocks.map((b) => { const { done, target } = describeStep(b); return `${done} ${target}`; }), ['Read from “write the client”: Do you know?', 'Wrote to “write the client”: It is called startsAt.']);
+  assert.strictEqual(summarize(msg.blocks).lead, 'Read 1 message, wrote 1 message');
+  assert.deepStrictEqual(msg.blocks.map((b) => wordLine(b).who), ['From “write the client”', 'To “write the client”']);
+  // Seen from the helper's own session it is the other way round.
+  const own = { helper: one, parent: chat, messages: [] };
+  const its = [{ type: 'word', name: 'main', what: '', text: 'It is called startsAt.' }, { type: 'tool', id: 'w1', name: 'Tell', status: 'ok', input: { to: 'main', text: 'Do you know?' } }];
+  nameWords(own, { blocks: its });
+  assert.deepStrictEqual(its.map((b) => wordLine(b).who), ['From Meccha', 'To Meccha']);
+  // Two with the same work are told apart, and only they.
+  chat.live.agents = chat.live.agents.map((a) => ({ ...a, description: 'write the client' }));
+  assert.deepStrictEqual(peopleOf(chat, words).map((p) => p.title), ['Meccha', 'write the client (helper 1)', 'write the client (helper 2)']);
+  event(chat, result());
+});
+
+test('a chat that is opened again shows the helpers and what they wrote, from its files', async () => {
+  const { store, engine } = await parts;
+  const { wordsIn } = await import('../renderer/js/chat/words.js');
+  const time = (s) => Date.parse('2026-01-01T10:00:00Z') + s * 1000;
+  const chat = store.createChat({ sessionId: 'kept', messages: [
+    { role: 'user', text: 'first', attachments: [], at: time(0) }, { role: 'assistant', done: true, blocks: [{ type: 'tool', id: 'a', name: 'Agent', status: 'ok', input: {} }], notes: [], startedAt: time(0) },
+    { role: 'user', text: 'second', attachments: [], at: time(60) }, { role: 'assistant', done: true, blocks: [], notes: [], startedAt: time(60) },
+  ] });
+  const before = globalThis.window.meccha.liveGet;
+  const asked = [];
+  globalThis.window.meccha.liveGet = async ({ what }) => {
+    asked.push(what);
+    return { ok: true, data: what === 'agents' ? [{ id: 'h', called: 'h1', description: 'count', status: 'done' }] : [30, 90, 10].map((s) => ({ id: `w${s}`, from: 'h', to: [null], text: `${s}`, at: new Date(time(s)).toISOString() })) };
+  };
+  await engine.readHelpers(chat);
+  await engine.readHelpers(chat);
+  globalThis.window.meccha.liveGet = before;
+  assert.deepStrictEqual(asked, ['agents', 'words']);
+  assert.deepStrictEqual([1, 3].map((i) => wordsIn(chat, chat.messages[i]).map((w) => w.text)), [['10', '30'], ['90']]);
+  assert.strictEqual(chat.live.agents[0].called, 'h1');
 });
 
 test('Meccha may begin by itself, and a prompt can come back into the box', async () => {
@@ -918,6 +999,39 @@ test('a message that never reached the model is a draft again, and no part of th
     delete store.state.chats[chatId];
     store.state.activeChat = {};
   }
+  // Two that had become one prompt come back as one.
+  const { chatId } = await engine.send('some words');
+  const chat = store.state.chats[chatId];
+  await engine.send('and more', { chatId, when: 'next' });
+  event(chat, { type: 'turn', id: chat.messages[0].id }, { type: 'steered', id: chat.queue[0].id }, { type: 'draft', text: 'some words\n\nand more' }, result({ subtype: 'not_sent', result: '' }));
+  assert.deepStrictEqual([chat.messages, chat.queue], [[], []]);
   off();
-  assert.deepStrictEqual(drafts, ['clearer words', 'some words']);
+  assert.deepStrictEqual(drafts, ['clearer words', 'some words', 'some words\n\nand more']);
+});
+
+test('what comes back into the message box has its files, not their names in the text', async () => {
+  const { store, engine, bus } = await parts;
+  const drafts = [];
+  const off = bus.on('draft', (d) => drafts.push([d.text, (d.files || []).map((f) => f.path)]));
+  const file = (path) => ({ path, name: path.split('/').pop(), kind: 'file' });
+  const [sea, boats, notes] = ['/work/sea.png', '/else/two boats.txt', '/work/notes.txt'].map(file);
+  const back = async (text, messages) => {
+    const [first, second] = messages;
+    const { chatId } = await engine.send(first.text, { attachments: first.files });
+    const chat = store.state.chats[chatId];
+    if (second) await engine.send(second.text, { chatId, when: 'next', attachments: second.files });
+    event(chat, { type: 'turn', id: chat.messages[0].id }, ...(second ? [{ type: 'steered', id: chat.queue[0].id }] : []), ...(text === null ? [] : [{ type: 'draft', text }]), result({ subtype: 'not_sent', result: '' }));
+    assert.deepStrictEqual([chat.messages, chat.queue || []], [[], []], text);
+    delete store.state.chats[chatId];
+    store.state.activeChat = {};
+    return drafts.pop();
+  };
+  const both = [sea.path, boats.path];
+  assert.deepStrictEqual(await back('look at these\n@sea.png "/else/two boats.txt"', [{ text: 'look at these', files: [sea, boats] }]), ['look at these', both]);
+  assert.deepStrictEqual(await back('@sea.png', [{ text: '', files: [sea] }]), ['', [sea.path]]);
+  assert.deepStrictEqual(await back('one\n@sea.png\n\nand two\n@notes.txt', [{ text: 'one', files: [sea] }, { text: 'and two', files: [notes] }]), ['one\n\nand two', [sea.path, notes.path]]);
+  assert.deepStrictEqual(await back(null, [{ text: 'an older program', files: [sea] }]), ['an older program', [sea.path]]);
+  // Words nobody here knows are not taken away.
+  assert.deepStrictEqual(await back('look\n@sea.png\nand a line more', [{ text: 'look', files: [sea] }]), ['look\n@sea.png\nand a line more', []]);
+  off();
 });

@@ -54,6 +54,6 @@ programs away: another source, or the user.
 JavaScript with its value back: js {code}. A JS dialog that asks something waits for your answer:
 resolve_dialog {accept, text?}. dialog_mode {mode: "accept"} answers all of them OK in advance.
 
-More, when you need it: help {about: "NAME"} for any action or endpoint (parameters and known
+More: two agents in one page, help {about: "collaboration"}; help {about: "NAME"} for any action or endpoint (parameters and known
 traps), help {about: "gotchas" | "eyes" | "hands" | "timing" | "memory" | "collaboration" | "setup"},
 help {about: "all"} for everything.

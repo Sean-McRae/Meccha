@@ -15,6 +15,7 @@ import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff
 import { duration, reportText, withoutCost } from '../activity.js';
 import { viewEl, viewWords } from './view.js';
 import { isPicture, picturesOf, thumb } from './pictures.js';
+import { wordLine } from './words.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -72,6 +73,8 @@ const KINDS = {
   ask: { icon: 'circle-help', live: 'Asking', done: 'Asked', many: (c) => `asked ${plural(c, 'question')}` },
   connector: { icon: 'plug', live: 'Using', done: 'Used', many: (c, name) => `used ${name}${c === 1 ? '' : ` ${c} times`}` },
   other: { icon: 'wrench', live: 'Using', done: 'Used', many: (c, name) => `used ${name}${c === 1 ? '' : ` ${c} times`}` },
+  tell: { icon: 'message-square', live: 'Writing to', done: 'Wrote to', many: (c) => `wrote ${plural(c, 'message')}` },
+  heard: { icon: 'message-square', live: 'Reading from', done: 'Read from', many: (c) => `read ${plural(c, 'message')}` },
   thought: { icon: 'brain', live: 'Thinking', done: 'Thought', many: () => '' },
 };
 
@@ -80,7 +83,7 @@ const NAMED = {
   Bash: 'command', Terminal: 'command', Shell: 'command', PowerShell: 'command', Script: 'command', Repl: 'command',
   Grep: 'search', CodeSearch: 'search', AstGrep: 'search', Glob: 'find', WebFetch: 'page', WebSearch: 'web', Browser: 'browser', Computer: 'computer',
   TodoWrite: 'plan', TaskCreate: 'plan', TaskUpdate: 'plan', TaskList: 'plan', TaskGet: 'plan', GoalUpdate: 'plan',
-  Agent: 'agent', Task: 'agent', Skill: 'skill', AskUserQuestion: 'ask',
+  Agent: 'agent', Task: 'agent', Skill: 'skill', AskUserQuestion: 'ask', Tell: 'tell',
 };
 
 // Tools whose own verb says it better than "Used".
@@ -116,6 +119,7 @@ const succeeded = (block) => block.status !== 'error' && block.status !== 'denie
 
 function kindOf(block) {
   if (block.type === 'thinking') return 'thought';
+  if (block.type === 'word') return 'heard';
   if (connectorOf(block.name)) return 'connector';
   const kind = NAMED[block.name] || 'other';
   // Writing over a file that was there is a change to it.
@@ -133,6 +137,7 @@ export function describeStep(block, root = '') {
   const input = block.input && typeof block.input === 'object' ? block.input : {};
   const step = { kind, icon: k.icon, live: k.live, done: k.done, target: '', mono: false, path: '' };
   if (kind === 'thought') return step;
+  if (kind === 'heard' || kind === 'tell') return { ...step, target: [block.who || flat(input.to), flat(block.text || input.text).replace(/`/g, '')].filter(Boolean).join(': ') || flat(block.summary) };
   if (kind === 'connector') {
     const { server, tool } = connectorOf(block.name);
     return { ...step, live: `Using ${server}:`, done: `Used ${server}:`, target: tool, many: server };
@@ -212,7 +217,7 @@ export function changesOf(block) {
 
 /** What a finished run of steps comes to, in one sentence. */
 export function summarize(blocks, root = '', { count = true } = {}) {
-  const tools = blocks.filter((b) => b.type === 'tool');
+  const tools = blocks.filter((b) => b.type === 'tool' || b.type === 'word');
   const out = { icon: 'brain', lead: 'Thought', target: '', mono: false, failed: 0, denied: 0, stopped: 0, added: 0, removed: 0 };
   for (const block of tools) {
     if (block.status === 'error') out.failed += 1;
@@ -262,7 +267,7 @@ export function summarize(blocks, root = '', { count = true } = {}) {
 const OWN_WORDS_BY_NAME = new Set(Object.keys(OWN_WORDS).map(spaced));
 
 // A step that did not work out, or was not allowed at all, did not happen.
-const TRIED = { read: 'read', edit: 'edit', create: 'write', page: 'read', agent: 'start a helper:', skill: 'use the skill' };
+const TRIED = { read: 'read', edit: 'edit', create: 'write', page: 'read', agent: 'start a helper:', tell: 'write to', skill: 'use the skill' };
 const REFUSED = { command: 'run', web: 'search the web for', search: 'search for', find: 'look for' };
 const triedWords = (step, status) => {
   const verb = TRIED[step.kind] || (status === 'denied' && REFUSED[step.kind]);
@@ -571,6 +576,11 @@ function detail(block, root) {
     add(textBox(String(block.result || '').replace(/^(URL|Content-Type|Title): .*\n/gm, '').trim() || (block.status === 'running' ? 'Loading' : 'Empty page'), { max: 10, cls: 'wrap prose' }));
     return el;
   }
+  const word = wordLine(block);
+  if (word) {
+    add(h('div.work-step-note', { dir: 'auto' }, word.who), word.note ? h('div.work-step-note', word.note) : null, h('div.report.selectable', { dir: 'auto' }, renderMarkdown(word.text)));
+    return el;
+  }
   const items = step.kind === 'plan' && !bad ? planItems(block) : null;
   if (items && items.length) {
     add(checklist(items));
@@ -618,7 +628,7 @@ function revealButton(path) {
 // ── Steps ────────────────────────────────────────────────────────────────
 
 const STATUS_WORDS = { error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
-const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}:${b.status === 'running' ? (b.tail || []).join('\n') : ''}:${(b.views || []).length}`);
+const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}:${b.status === 'running' ? (b.tail || []).join('\n') : ''}:${(b.views || []).length}:${b.who || ''}:${b.note || ''}`);
 
 /** A small fact at the end of a step's row: lines changed, lines read, hits. */
 function factEl(block, step) {

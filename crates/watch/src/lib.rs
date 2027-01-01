@@ -9,13 +9,17 @@
 //! and `crop`.
 
 mod against;
+pub mod along;
+pub mod camera;
 mod live;
 pub mod moments;
+pub mod record;
 mod sheet;
 mod sight;
 mod sound;
 mod trace;
 mod source;
+pub mod stream;
 
 use sheet::{Cell, Strip};
 use sight::Seen;

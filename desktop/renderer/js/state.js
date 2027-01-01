@@ -35,6 +35,7 @@ export const DEFAULT_PREFS = {
   talkHands: 'free', // voice mode listens all the time, or while a key is held: 'key'
   aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
+  picturesSaid: '', // that the kept pictures take a lot of room: '', 'size' or 'disk'
 };
 
 const defaults = () => ({
@@ -132,10 +133,10 @@ function migrateChat(id, chat, workspace) {
   return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages, queue, ...unsaved() };
 }
 
-/** What a chat has only while its process runs. */
-const unsaved = () => ({ asks: [], live: noLive() });
-export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, brain: null, trust: null, needs: 0, listening: [] });
-const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
+/** What a chat has only while its process runs, or asks the program for again. */
+const unsaved = () => ({ asks: [], live: noLive(), words: [] });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, brain: null, trust: null, needs: 0, listening: [], watching: [], recording: [], camera: null });
+const saved = ({ asks, live, run, words, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
   let from = null;

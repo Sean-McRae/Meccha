@@ -41,6 +41,7 @@ mod patience;
 pub mod picture;
 pub mod remote;
 mod sprite;
+mod sweep;
 pub mod view;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
@@ -140,6 +141,8 @@ pub struct Window {
     pub shell: bool,
     /// Runs with more rights than Meccha: the system lets nobody else act.
     pub raised: bool,
+    /// Its program forbids pictures of it: they come out black.
+    pub sealed: bool,
 }
 
 /// What a control can do without the mouse.
@@ -205,8 +208,19 @@ impl Node {
 #[serde(default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
-    /// There was more than could be read in time.
+    /// Not even all that is in view could be read in time.
     pub cut: bool,
+    /// So many of those in view are told as they were at the look before, or
+    /// only as the system knows them: their program did not say it in time.
+    pub old: usize,
+    /// What is in view moved while it was read: something may have come that
+    /// is not in here.
+    pub went: bool,
+    /// So many are there that never said what they are.
+    pub mute: usize,
+    /// So many more are known to be there, at least, and were not read yet:
+    /// [`Desk::more`] goes on with them.
+    pub rest: usize,
 }
 
 /// Where the keyboard goes.
@@ -362,13 +376,15 @@ pub trait Desk {
     fn screens(&mut self) -> Result<Vec<Screen>>;
     /// Every window a person could see or bring back, the topmost first.
     fn windows(&mut self) -> Result<Vec<Window>>;
-    /// The controls of a window, at most about `most`.
+    /// The controls of a window, at most about `most`: what is in view of it
+    /// as it is now, and besides that what is known. It does not wait for the
+    /// rest.
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree>;
-    /// The same as `tree` once a window was read, by asking only for what may
-    /// be different since. None: it has to be read, or that is as quick.
-    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+    /// Read on in a window for about so long. How many are known to be there
+    /// and were not read yet.
+    fn more(&mut self, window: u64, most: std::time::Duration) -> Result<usize> {
         let _ = (window, most);
-        Ok(None)
+        Ok(0)
     }
     /// One control as it is now; `None` when it is gone.
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
@@ -443,6 +459,13 @@ pub trait Desk {
     /// is typing, in whatever window.
     fn grabs(&mut self, id: &str) -> Result<bool> {
         let _ = id;
+        Ok(false)
+    }
+    /// From now on what the person types goes to the window they are in, also
+    /// while a list is open in the window `opens`; none: no longer. False: that
+    /// cannot be done here.
+    fn leave_keys(&mut self, opens: Option<u64>) -> Result<bool> {
+        let _ = opens;
         Ok(false)
     }
     /// Whether this window takes such a step when it is handed to it alone.

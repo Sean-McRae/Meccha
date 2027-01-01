@@ -342,6 +342,9 @@ pub struct Agent {
     pub state: Arc<AppState>,
     pub permissions: Arc<PermissionEngine>,
     pub session: Option<SessionStore>,
+    /// Says to every other program that the session is open here.
+    #[allow(dead_code)]
+    open: Option<std::fs::File>,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub messages: Vec<Message>,
@@ -387,6 +390,9 @@ pub struct Agent {
     /// it (`crate::polish`): this is what is sent, stored and shown, and the
     /// polished version goes along with it.
     pub polish_original: Option<String>,
+    /// The prompt of this turn is in the conversation: the next request has
+    /// it, whatever becomes of the turn.
+    pub took_prompt: bool,
     /// What the person typed when the next prompt is not that itself: the
     /// line of a command that stands for instructions, or nothing (empty)
     /// when Meccha wrote the prompt.
@@ -1069,6 +1075,7 @@ impl Agent {
             }
         }
         let listed_tools = state.loaded_tools.lock().unwrap().clone();
+        let open = session.as_ref().filter(|_| depth == 0).and_then(|s| crate::sessions::held::open(&s.path));
         // A helper's prompt was made this moment, with all there is.
         let knows_since = runtime.abilities.changes();
         Self {
@@ -1076,6 +1083,7 @@ impl Agent {
             state,
             permissions,
             session,
+            open,
             session_id,
             session_dir,
             messages,
@@ -1102,6 +1110,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: Default::default(),
             finished_results: Default::default(),
@@ -1171,6 +1180,7 @@ impl Agent {
                 // Talk exists only for an agent with someone to talk to (it is
                 // part of being one, so allow-lists keep it).
                 && (name != "Talk" || self.talk_offered())
+                && (name != crate::tools::tell::TOOL || self.in_a_team())
                 // Where a question beside the work names what to look up,
                 // nobody has to.
                 && (name != crate::first_look::TOOL || self.looks_itself())
@@ -1275,7 +1285,12 @@ impl Agent {
         if let Some(here) = crate::here::text(&self.tool_context()) {
             body.push_str(&format!("\n\n{here}"));
         }
-        let helpers = self.state.background_agents.running(&self.session_id);
+        let team = Some(crate::tools::tell::TOOL).filter(|tell| self.in_a_team() && self.may_use(tell)).and_then(|_| crate::tools::tell::beside(&self.session_id));
+        let mut helpers = self.state.background_agents.running(&self.session_id);
+        if let Some(team) = &team {
+            body.push_str(&format!("\n\n{team}"));
+            helpers.retain(|(id, _)| !crate::tools::tell::joined(id));
+        }
         if spent.is_some() && !helpers.is_empty() {
             let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
             body.push_str(&format!("\nHelpers still at work: {}", names.join(", ")));
@@ -1298,8 +1313,9 @@ impl Agent {
         let mut state = self.harness_state();
         let Some(mission) = state.mission.as_mut() else { return state };
         // Blind agents (brainstorm generators, investigators, the control
-        // arm) see the charter, never the lines, hypotheses or organization.
-        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
+        // arm) and those that judge see the charter, never the lines,
+        // hypotheses, facts or organization.
+        if self.depth > 0 && self.state.org.judges_alone(&self.session_id) {
             crate::org::blind_view(mission);
         }
         // What the person said on the way stands in the conversation of the
@@ -1458,7 +1474,60 @@ impl Agent {
         }
     }
 
+    /// The chat's short-term memory goes: it stays to be read, and the model
+    /// begins afresh from here.
+    fn begin_afresh(&mut self) {
+        let Some(log) = self.session.as_ref().map(|session| session.path.clone()) else { return };
+        for left in crate::memory::clear::afresh(&log) {
+            log::warn!("short-term memory is still there: {}: {}", left.name, left.why);
+        }
+        self.state.review.forget(&self.session_id);
+        self.messages.clear();
+        if let Some(session) = self.session.as_mut() {
+            session.not_logged = 0;
+            session.resumed_mid_turn = false;
+        }
+        self.last_word = None;
+        self.state.rules.forget();
+        self.state.memory.begin_afresh(&self.session_id);
+        self.history_rewritten();
+        self.restore_harness_state();
+    }
+
+    /// The person cleared memory, here or in another window: this session
+    /// goes on without it. Says which kinds of what lasts went since it was
+    /// read.
+    pub fn take_in_clearing(&mut self) -> Vec<crate::memory::clear::What> {
+        use crate::memory::clear;
+        if let Some(log) = self.session.as_ref().filter(|_| self.unsaved.is_none()).map(|session| session.path.clone()) {
+            if clear::waits(&self.session_dir) || (!self.messages.is_empty() && crate::sessions::just_cleared(&log)) {
+                self.begin_afresh();
+            }
+        }
+        let gone = clear::since(&self.runtime.config_dir, &self.runtime.cwd, self.runtime.loaded.read_at);
+        if !gone.is_empty() {
+            self.settle();
+            // What is waiting to be taken over is on disk already.
+            self.state.memory.take_later();
+            let mut runtime = self.runtime.with_cwd(self.runtime.cwd.clone(), Vec::new());
+            runtime.loaded.remember_anew();
+            let (planned, old, new) = (&self.runtime.system_prompt, &self.runtime.loaded.memory, &runtime.loaded.memory);
+            if let Some(prompt) = crate::context::with_memory(&self.system_prompt, planned, old, new) {
+                self.system_prompt = prompt;
+            }
+            if let Some(prompt) = crate::context::with_memory(planned, planned, old, new) {
+                runtime.system_prompt = prompt;
+            }
+            self.runtime = Arc::new(runtime);
+        }
+        gone
+    }
+
     pub fn persist_harness_state(&self) -> Result<()> {
+        // Cleared in another window: what this one still has is not kept.
+        if self.session.as_ref().is_some_and(|session| crate::memory::clear::overtaken(&session.path)) {
+            return Ok(());
+        }
         if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
             mission.note_progress();
         }
@@ -1709,7 +1778,7 @@ impl Agent {
     pub fn open_rules(&self) {
         self.state.brain.follow(&self.session_dir);
         if !self.state.rules.open(&self.session_dir) {
-            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
+            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.take_up(&said));
         }
     }
 
@@ -1835,6 +1904,8 @@ impl Agent {
         if self.depth == 0 {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
+            crate::tools::watch::heed(&self.session_id, theirs);
+            crate::tools::record::heed(&self.session_id, theirs);
             self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
@@ -1863,7 +1934,11 @@ impl Agent {
     fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
         let reports = self.state.background_agents.take_reports(&self.session_id, None);
         // Monitor events and other notices from tools running for this agent.
-        let notices = crate::tools::registry::take_notices(&self.session_id);
+        let mut notices = crate::tools::registry::take_notices(&self.session_id);
+        for word in crate::tools::tell::read(&self.session_id) {
+            self.emit_tx(tx, AgentEvent::Notice(word.line()));
+            notices.push(word.shown());
+        }
         if reports.is_empty() && notices.is_empty() {
             return;
         }
@@ -1930,6 +2005,8 @@ impl Agent {
         crate::tools::computer::let_go(&self.session_id);
         crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
+        crate::tools::watch::stop(&self.session_id);
+        crate::tools::record::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -2795,7 +2872,15 @@ impl Agent {
     /// Whether this agent's own tool list lets it use `name` at all: a
     /// limit on what it does, not only on what it is shown.
     fn may_use(&self, name: &str) -> bool {
-        tool_is_available(if name == "Talk" { &None } else { &self.allowed_tools }, &self.disallowed_tools, name)
+        // Whom it can speak to does not depend on what it may work with.
+        let part_of_it = matches!(name, "Talk" | crate::tools::tell::TOOL);
+        tool_is_available(if part_of_it { &None } else { &self.allowed_tools }, &self.disallowed_tools, name)
+    }
+
+    /// Whether others may be at work on the same request that it can write
+    /// to: it can start helpers, or is one that was not sent to judge alone.
+    fn in_a_team(&self) -> bool {
+        if self.depth == 0 { self.may_use("Agent") } else { crate::tools::tell::joined(&self.session_id) }
     }
 
     async fn prepare_tool_call(
@@ -3864,7 +3949,7 @@ impl Agent {
         }
         // A question waits on the person, and then on the advisers.
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
-            name == "AskUserQuestion" || (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
+            name == "AskUserQuestion" || (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input)) || (name == crate::tools::tell::TOOL && crate::tools::tell::waits(input))
         });
         // An agent that only waits on commands or the network does not hold
         // the model for long. Where a person sits in front of it, the main
@@ -3976,7 +4061,10 @@ impl Agent {
                         _ = reports => {}
                         _ = notices => {}
                     },
-                    (true, false) => reports.await,
+                    (true, false) => tokio::select! {
+                        _ = reports => {}
+                        _ = crate::tools::tell::came(&parent) => {}
+                    },
                     _ => notices.await,
                 }
             };
@@ -3986,6 +4074,7 @@ impl Agent {
             }
         };
         let limit = quiet::limit();
+        let _stands = agents.then(|| crate::tools::tell::stands(&parent, false));
         let heard = self
             .unless_steered(async {
                 tokio::select! {
@@ -4459,7 +4548,11 @@ impl Agent {
     /// Run one user turn to completion. Errors during the turn are represented as
     /// a `TurnResult` with `is_error = true` and emitted as a Result event.
     pub fn run_turn<'a>(&'a mut self, prompt: &'a str, tx: &'a Option<UnboundedSender<AgentEvent>>) -> BoxFuture<'a, TurnResult> {
-        Box::pin(self.run_turn_unboxed(prompt, tx))
+        Box::pin(async move {
+            let done = self.run_turn_unboxed(prompt, tx).await;
+            crate::tools::record::reply_over(&self.session_id).await;
+            done
+        })
     }
 
     /// The session is this process's for a turn, with what was said in it
@@ -4471,6 +4564,10 @@ impl Agent {
         if crate::sessions::held::went_on(&log) && self.unsaved.is_none() {
             if let Ok((store, messages)) = SessionStore::open(&self.runtime.cwd, &id) {
                 self.load_session(store, messages);
+                if self.messages.is_empty() {
+                    self.state.rules.forget();
+                    self.state.memory.begin_afresh(&self.session_id);
+                }
                 self.emit_tx(tx, AgentEvent::Notice("This conversation went on in another window · it is read again".to_string()));
             }
         }
@@ -4514,6 +4611,13 @@ impl Agent {
                 return result;
             }
         };
+        let _remembers = crate::memory::clear::begins(&self.runtime.config_dir);
+        if self.depth == 0 {
+            let gone = self.take_in_clearing();
+            if !gone.is_empty() && crate::live::on() {
+                crate::live::emit(json!({"type": "memory_cleared", "what": gone}));
+            }
+        }
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
@@ -4573,6 +4677,8 @@ impl Agent {
                 crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
             }
             self.state.rules.hear(&said);
+            crate::tools::watch::heed(&self.session_id, &said);
+            crate::tools::record::heed(&self.session_id, &said);
             self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
@@ -4701,11 +4807,12 @@ impl Agent {
                     recent: self.messages.clone(),
                     window: self.window(),
                 }));
-                if !self.runtime.provider.at_once(&self.model) {
-                    if crate::first_look::asks_something(prompt) && self.looks_itself() {
-                        user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
-                    }
-                } else if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
+                if self.depth == 0 && crate::first_look::asks_something(prompt) {
+                    user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
+                }
+                // Elsewhere it says itself what is to be looked up.
+                let look = self.runtime.provider.at_once(&self.model).then(|| crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()));
+                if let Some(mut look) = look.flatten() {
                     look.asked_as(request);
                     crate::pace::mark("look");
                     let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
@@ -4761,6 +4868,7 @@ impl Agent {
             self.prompt_states.push((shown, self.harness_state()));
         }
         self.messages.push(user_message.clone());
+        self.took_prompt = true;
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
         // A summary stands for the answers before it: some keep no message.
@@ -4823,7 +4931,7 @@ impl Agent {
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
         let mut on_the_way = crate::first_look::moments::Beside::default();
         self.moments.lock().unwrap().begin(&self.messages);
-        if looks_on && self.depth > 0 && self.may_use("Write") {
+        if looks_on && self.depth > 0 && self.may_use("Write") && crate::first_look::moments::helper_has_room() {
             // A helper's whole task is a part of the work.
             let name: String = request.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
             self.look_beside(&mut on_the_way, prompt, vec![crate::first_look::moments::Moment::Part { name, search: None, now: true }]);
@@ -5081,6 +5189,7 @@ impl Agent {
             let announce = announced.clone();
             let main = self.depth == 0;
             let hears = unsaid.clone();
+            let passed_on = ahead::PassedOn::default();
             let on_delta = move |delta: Delta| match delta {
                 Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
                 Delta::Reading(..) => {}
@@ -5088,7 +5197,9 @@ impl Agent {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
                     }
-                    let _ = whole_call.send(delta);
+                    if passed_on.wants(so_far) {
+                        let _ = whole_call.send(delta);
+                    }
                 }
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
@@ -5163,6 +5274,7 @@ impl Agent {
                 early => early,
             };
             crate::tools::computer::has_read(&self.session_id, &request.messages);
+            self.state.memory.has_read(&self.session_id, &request.messages);
             let ask = async {
                 match early {
                     Some(early) => early.listen(&on_delta, &on_retry).await,
@@ -5765,7 +5877,7 @@ impl Agent {
                             if let Some(report) = checked.flatten() {
                                 visual_checks += 1;
                                 let feedback = Message::from_meccha(format!(
-                                    "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again; if a finding is wrong, say what you saw that shows it. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
+                                    "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again. A finding is real once you see it yourself; one that rests on a measure, once that measure gives the right answer on something known to be genuine. If one is wrong, say what you saw that shows it. Only what you confirmed goes into a lasting note. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
                                     report.trim()
                                 ));
                                 self.messages.push(feedback.clone());
@@ -6076,6 +6188,9 @@ impl Agent {
         // prints `Interrupted · What should Meccha do instead?`.
         if subtype != "interrupted" {
             self.emit_tx(tx, AgentEvent::Result(result.clone()));
+        }
+        if self.depth == 0 && self.session.is_some() && crate::memory::clear::waits(&self.session_dir) {
+            self.begin_afresh();
         }
         self.event_tx = None;
         if let Some(job) = review_job {
@@ -6488,6 +6603,7 @@ impl Agent {
             "description": "Audit long-horizon mission",
             "prompt": prompt,
             "subagent_type": "test-runner",
+            "judges": true,
         });
         if let Some(model) = model {
             input["model"] = json!(model);
@@ -6908,6 +7024,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages.clear();
         self.history_rewritten();
@@ -6928,6 +7045,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages = messages;
         self.history_rewritten();
@@ -7030,6 +7148,9 @@ struct SubagentMeta {
     tool_calls: usize,
     #[serde(default)]
     started_at: String,
+    /// As [`SubagentRecord::called`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    called: String,
 }
 
 /// Records of the subagents a saved session ran, read back from their
@@ -7077,6 +7198,7 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
                 entries: Vec::new(),
                 prompt,
                 session_dir: dir.display().to_string(),
+                called: meta.called,
             })
         })
         .collect()
@@ -7154,6 +7276,7 @@ fn subagent_system_prompt(
     def: &crate::context::AgentDef,
     description: &str,
     requested_skills: &[String],
+    alone: bool,
 ) -> String {
     let mut prompt = String::new();
     if def.prompt.trim().is_empty() {
@@ -7170,13 +7293,19 @@ fn subagent_system_prompt(
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
     prompt.push_str(crate::context::SUBAGENT_DIRECT_NOTE);
     prompt.push_str(crate::context::SUBAGENT_RESEARCH_NOTE);
+    if !alone {
+        prompt.push_str(crate::context::SUBAGENT_TEAM_NOTE);
+    }
     if crate::permissions::only_looks(def) {
         prompt.push_str(crate::context::LOOKS_ONLY_NOTE);
     }
     prompt.push_str("- If a persisted session mission/task ledger appears in a <turn_context> block, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
-    if !runtime.loaded.memory.is_empty() {
+    // One that judges finds it out for itself: the rules and the person's
+    // words, not what was concluded before it.
+    let memory = if alone { &runtime.loaded.theirs } else { &runtime.loaded.memory };
+    if !memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
-        prompt.push_str(&runtime.loaded.memory);
+        prompt.push_str(memory);
         prompt.push('\n');
     }
     // Preload skills from the agent definition and per-call request.
@@ -7198,7 +7327,7 @@ fn subagent_system_prompt(
         prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.now(), &runtime.cwd), runtime.context_window));
     }
     // Per-agent persistent memory file.
-    if def.memory {
+    if def.memory && !alone {
         let memory_path = agent_memory_path(&runtime.cwd, &def.name);
         prompt.push_str(&format!(
             "\n\n# Persistent memory for this agent type\nMemory file: {}\n",
@@ -7218,7 +7347,7 @@ fn subagent_system_prompt(
 
 async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String> {
     let ctx = parent.tool_context();
-    let run = run_subagent_inner(&ctx, input, None, None);
+    let run = run_subagent_inner(&ctx, input, None, None, false);
     let result = match &parent.slot {
         Some(slot) => slot.lend(run).await,
         None => run.await,
@@ -7238,6 +7367,20 @@ fn own_report(result: &str) -> &str {
 }
 
 pub use fan_out::is_done;
+
+/// How somebody who works is reached, where it can be.
+fn reached_by(id: &str) -> String {
+    crate::tools::tell::name_of(id).map(|name| format!("; Tell(to=\"{name}\") reaches it")).unwrap_or_default()
+}
+
+/// Resolves once none of `ids` gave a sign for long. The agent a person talks
+/// to is not judged by that: it may stand before a question to them.
+pub async fn no_sign(ctx: &ToolContext, ids: &[String]) {
+    if ids.iter().any(|id| !id.contains("-sub-")) {
+        std::future::pending::<()>().await;
+    }
+    quiet::none_for(&ctx.state, ids, quiet::limit()).await
+}
 
 /// Whether the person wrote something for this agent that it has not seen.
 pub fn person_waits(ctx: &ToolContext) -> bool {
@@ -7276,7 +7419,8 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
     }
     let on_a_mission = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
     if ctx.depth > 0 || ctx.state.daemon.in_daemon() {
-        return run_subagent_inner(ctx, input, None, None).await.map(|(text, _)| text);
+        let _stands = crate::tools::tell::stands(&ctx.session_id, true);
+        return run_subagent_inner(ctx, input, None, None, true).await.map(|(text, _)| text);
     }
     // Nobody waits for the answer of a mission: it stands still for a helper
     // as long as there is a sign of it.
@@ -7311,7 +7455,7 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option
     let description = input.get("description").and_then(|v| v.as_str()).unwrap_or("delegated task").to_string();
     let background = &ctx.state.background_agents;
     if background.is_running(&id) {
-        return Err(anyhow!("agent {id} is still running; its report will arrive on its own"));
+        return Err(anyhow!("agent {id} is still running, and its report will arrive on its own{}", reached_by(&id)));
     }
     background.register(&id, &ctx.session_id, &description);
     let mut with_caller = StopWithCaller { background, id: &id, waiting: true };
@@ -7321,6 +7465,8 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option
     let mine = [id.clone()];
     let mut written = false;
     let mut silent = false;
+    let mut told = false;
+    let stands = crate::tools::tell::stands(&ctx.session_id, false);
     let finished = tokio::select! {
         _ = background.wait_until(|bg| !bg.is_running(&id)) => true,
         _ = async { tokio::time::sleep(patience.unwrap_or_default()).await }, if patience.is_some() => false,
@@ -7332,7 +7478,12 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option
             written = true;
             false
         }
+        _ = crate::tools::tell::came(&ctx.session_id) => {
+            told = true;
+            false
+        }
     };
+    drop(stands);
     with_caller.waiting = false;
     if silent {
         return Ok(quiet::text(&ctx.state, &[(id.clone(), description)], quiet::limit()));
@@ -7342,7 +7493,13 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option
             "The person wrote to you while {id} ({description}) works; what they wrote follows. The helper goes on by itself, and its report will arrive as an <agent-report> message. If the message changes what it should do, TaskStop(task_id=\"{id}\") ends it."
         ));
     }
-    if !finished {
+    // What it wrote last may come together with its report.
+    if told && background.is_running(&id) {
+        return Ok(format!(
+            "Another agent wrote to you while {id} ({description}) works; what it wrote follows. The helper goes on by itself, and its report will arrive as an <agent-report> message; AgentWait waits for it."
+        ));
+    }
+    if !finished && !told {
         return Ok(format!(
             "Still at work after {} minutes: {id} ({description}). It goes on by itself, and its report will arrive as an <agent-report> message. The person has been waiting all this time: if what you have stands already, give them the full answer now, and correct it if the report finds something. Otherwise go on with other work, or call AgentWait to wait for it.",
             patience.unwrap_or_default().as_secs() / 60
@@ -7374,7 +7531,7 @@ pub fn run_worker_boxed<'a>(
     input: &'a Value,
     id: Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, bool)>> + Send + 'a>> {
-    Box::pin(run_subagent_inner(ctx, input, id, None))
+    Box::pin(run_subagent_inner(ctx, input, id, None, false))
 }
 
 fn new_subagent_id(parent_session_id: &str) -> String {
@@ -7412,7 +7569,7 @@ fn background_task(
     started_tx: tokio::sync::oneshot::Sender<()>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
-        let result = run_subagent_inner(&task_ctx, &task_input, Some(task_id.clone()), Some(started_tx)).await;
+        let result = run_subagent_inner(&task_ctx, &task_input, Some(task_id.clone()), Some(started_tx), true).await;
         let (status, text) = match result {
             Ok((text, _)) if crate::agent_control::is_stopped(&task_id) => ("stopped", text),
             Ok((text, false)) => ("done", text),
@@ -7448,7 +7605,7 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
         .to_string();
     let background = &ctx.state.background_agents;
     if background.is_running(&id) {
-        return Err(anyhow!("agent {id} is already running in the background"));
+        return Err(anyhow!("agent {id} is already running in the background{}", reached_by(&id)));
     }
     background.register(&id, &ctx.session_id, &description);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -7517,6 +7674,8 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
         .and_then(|v| v.as_u64())
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)));
     let wait = background.wait_until(|bg| targets.iter().all(|id| !bg.is_running(id)));
+    let stands = crate::tools::tell::stands(&parent, false);
+    let mut told = false;
     let mut written = false;
     let mut silent = false;
     let timed_out = tokio::select! {
@@ -7539,7 +7698,12 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
             written = true;
             false
         }
+        _ = crate::tools::tell::came(&parent) => {
+            told = true;
+            false
+        }
     };
+    drop(stands);
     let reports = background.take_reports(&parent, requested.as_deref());
     let still: Vec<(String, String)> = background
         .running(&parent)
@@ -7564,7 +7728,7 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
     } else if !still.is_empty() {
         out.push(format!(
             "{}Still running: {}",
-            if timed_out { "Timed out. " } else if written { "Stopped waiting: the person wrote to you, and it follows. " } else { "" },
+            if timed_out { "Timed out. " } else if written { "Stopped waiting: the person wrote to you, and it follows. " } else if told { "Stopped waiting: another agent wrote to you, and it follows. " } else { "" },
             still
                 .iter()
                 .map(|(id, d)| format!("{id} ({d})"))
@@ -7616,6 +7780,7 @@ struct BackgroundGuard {
 impl Drop for BackgroundGuard {
     fn drop(&mut self) {
         self.state.background_agents.stop_children(&self.parent);
+        crate::tools::tell::over(&self.parent);
     }
 }
 
@@ -7636,6 +7801,8 @@ impl Drop for SubagentAbandonGuard {
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
         crate::tools::listen::leave(&self.id);
+        crate::tools::watch::leave(&self.id);
+        crate::tools::record::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);
@@ -7654,12 +7821,15 @@ fn trace_preview(text: &str, max: usize) -> String {
 
 /// Run one subagent to completion: (report for the parent, is_error).
 /// `forced_id` names a fresh subagent (background spawns pick it up front);
-/// `started` fires once `SubagentStart` was emitted.
+/// `started` fires once `SubagentStart` was emitted. `mate`: it was started to
+/// work with the others, who can write to it (`tools::tell`), and not to judge
+/// alone.
 async fn run_subagent_inner(
     ctx: &ToolContext,
     input: &Value,
     forced_id: Option<String>,
     started: Option<tokio::sync::oneshot::Sender<()>>,
+    mate: bool,
 ) -> Result<(String, bool)> {
     let resume_id = input
         .get("resume")
@@ -7771,11 +7941,20 @@ async fn run_subagent_inner(
         Ok(working) => working,
         Err(why) => return Ok((why, false)),
     };
+    // What a helper finds in memory from this very work is told as that.
+    if ctx.depth == 0 {
+        ctx.state.memory.leads(&ctx.session_id);
+    }
+    if def.judges() || input.get("judges").and_then(Value::as_bool).unwrap_or(false) || ctx.judges_alone() {
+        ctx.state.org.judge_alone(&child_session_id);
+    }
+    let alone = ctx.state.org.judges_alone(&child_session_id);
     let system_prompt = subagent_system_prompt(
         &ctx.runtime,
         &def,
         &description,
         &requested_skills,
+        alone,
     );
 
     let mode = parent_mode.to_string();
@@ -7813,19 +7992,18 @@ async fn run_subagent_inner(
     let started_at = chrono::Utc::now().to_rfc3339();
     // Known from now on, also when the process ends before it does: then it
     // was stopped.
-    save_subagent_meta(
-        &child_session_dir,
-        &SubagentMeta {
-            id: child_session_id.clone(),
-            agent_type: agent_type.clone(),
-            description: description.clone(),
-            model: model.clone(),
-            status: "stopped".to_string(),
-            duration_ms: 0,
-            tool_calls: 0,
-            started_at: started_at.clone(),
-        },
-    );
+    let mut known = SubagentMeta {
+        id: child_session_id.clone(),
+        agent_type: agent_type.clone(),
+        description: description.clone(),
+        model: model.clone(),
+        status: "stopped".to_string(),
+        duration_ms: 0,
+        tool_calls: 0,
+        started_at: started_at.clone(),
+        called: String::new(),
+    };
+    save_subagent_meta(&child_session_dir, &known);
     if ctx.state.has_subagent(&child_session_id) {
         ctx.state
             .prepare_subagent_resume(&child_session_id, &agent_type, &description, &model);
@@ -7847,6 +8025,7 @@ async fn run_subagent_inner(
             entries: Vec::new(),
             prompt: prompt.clone(),
             session_dir: child_session_dir.display().to_string(),
+            called: String::new(),
         });
     }
     // If this future is dropped (the turn was interrupted), the record must not
@@ -7864,6 +8043,13 @@ async fn run_subagent_inner(
         );
     }
     crate::agent_control::begin(&child_session_id);
+    // One that judges is no part of the team, also when an agent sent it: it
+    // says what it found to whoever asked, in its report.
+    let at_work = (mate && !ctx.state.org.judges_alone(&child_session_id)).then(|| crate::tools::tell::join(&child_session_id, &ctx.session_id, &description));
+    if at_work.is_some() {
+        known.called = crate::tools::tell::name_of(&child_session_id).unwrap_or_default();
+        save_subagent_meta(&child_session_dir, &known);
+    }
     crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
@@ -8131,11 +8317,13 @@ async fn run_subagent_inner(
     if !resuming {
         ctx.state.rules.before_a_helper(&ctx.runtime, &ctx.state, &ctx.runtime.model).await;
     }
-    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt) };
+    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt, alone) };
     let turn = tokio::select! {
         turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
         _ = crate::agent_control::wait_stop(&stop_id) => None,
     };
+    // What came after its last step goes back to whoever wrote it.
+    drop(at_work);
     child.event_tx = None;
     drop(child_tx_opt);
     let _ = forward.await;
@@ -8164,6 +8352,7 @@ async fn run_subagent_inner(
         duration_ms: turn.duration_ms,
         tool_calls,
         started_at,
+        called: known.called,
     };
     save_subagent_state(&child_session_dir, &meta, &child.messages);
     let report_for_record = if turn.result.trim().is_empty() {
@@ -8291,6 +8480,7 @@ fn finish_stopped(
         duration_ms,
         tool_calls,
         started_at,
+        called: crate::tools::tell::name_of(id).unwrap_or_default(),
     };
     save_subagent_state(&child.session_dir, &meta, &child.messages);
     let report = "Stopped by the user before it finished.".to_string();
@@ -8400,6 +8590,8 @@ mod ask_tests;
 mod free_tests;
 #[cfg(test)]
 mod collab_tests;
+#[cfg(test)]
+mod tell_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -9622,6 +9814,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_helper_that_judges_is_given_the_rules_and_nothing_concluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start((0..3).map(|_| Reply::Text("Looked at.".into())).collect()).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        let loaded = &mut Arc::get_mut(&mut runtime).expect("fresh runtime").loaded;
+        (loaded.memory, loaded.theirs) = ("RULE-ONE\nCONCLUDED-BEFORE".into(), "RULE-ONE".into());
+        let root = crate::memory::project_root(dir.path());
+        crate::memory::registers::dead_end(&root, "a larger connection pool", "CONCLUDED-TOO", &[], "main", Default::default()).unwrap();
+        let mut ctx = mock_agent(dir.path(), &server.url, 100_000).tool_context();
+        ctx.runtime = runtime;
+        for (kind, judges) in [("code-reviewer", false), ("test-runner", true), ("general-purpose", false)] {
+            let input = json!({"subagent_type": kind, "judges": judges, "description": format!("look, {kind}"), "prompt": "Is the larger connection pool right?"});
+            helper_with_patience(&ctx, &input, Some(std::time::Duration::from_secs(30))).await.unwrap();
+            let sent = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).find(|b| b.contains(&format!("look, {kind}"))).expect("its request");
+            let told = kind == "general-purpose";
+            assert!(sent.contains("RULE-ONE") && sent.contains("Is the larger connection pool right?"), "{kind}: {sent}");
+            assert_eq!((sent.contains("CONCLUDED-BEFORE"), sent.contains("CONCLUDED-TOO")), (told, told), "{kind}: {sent}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_helper_in_the_background_can_be_waited_for_by_its_id_like_a_command() {
         use crate::tools::execute_tool;
         let dir = tempfile::tempdir().unwrap();
@@ -10352,16 +10565,19 @@ pub(crate) mod tests {
         let defs = crate::context::builtin_agents();
         let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
         let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
-        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[], false);
         // Who can open a skill sees which there are.
-        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()]);
+        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()], false);
         assert!(own(None).contains("# Available skills\n") && own(None).contains("- expert (built in): ") && own(Some(vec!["Skill".into()])).contains("# Available skills\n"));
         assert!(!own(Some(vec!["Read".into()])).contains("# Available skills\n"));
         assert!(own(None).contains("There is no skill 'nothing-like-it'.") && !own(None).contains("Continue without it"));
         assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
         // Org workers, brainstorm generators and investigators are subagents too.
         for name in ["general-purpose", "Explore", "security-auditor"] {
-            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[]).contains(note), "{name}");
+            let brief = |alone: bool| subagent_system_prompt(&runtime, &def(name), "task", &[], alone);
+            assert!(brief(false).contains(note), "{name}");
+            // It knows that others are there to be told; who judges has none.
+            assert!(brief(false).contains(crate::context::SUBAGENT_TEAM_NOTE) && !brief(true).contains(crate::context::SUBAGENT_TEAM_NOTE), "{name}");
         }
     }
 

@@ -296,6 +296,74 @@
   color: var(--text-3);
 }
 
+/* ── What they write to each other ───────────────────────────────────── */
+
+.word-who {
+  max-width: 100%;
+}
+
+.word-list {
+  width: min(100%, 820px);
+  margin: 0 auto;
+  padding: var(--s3) var(--s4) var(--s6);
+}
+
+.word {
+  padding: var(--s3) 0 0;
+  contain-intrinsic-height: auto 90px;
+  content-visibility: auto;
+}
+
+.word.goes-on {
+  padding-top: 6px;
+}
+
+.word-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-bottom: 2px;
+  font-size: var(--fs-small);
+}
+
+.word-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-2);
+  font-size: inherit;
+}
+
+.word-head > .word-name:first-child {
+  color: var(--text);
+  font-weight: 600;
+}
+
+button.word-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.word-to,
+.word-time,
+.word-note {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.word-time {
+  margin-left: auto;
+  padding-left: var(--s2);
+}
+
+.word-note {
+  margin: 0 0 2px;
+}
+
 #look .btn[aria-pressed='true'] {
   background: var(--selected);
   color: var(--text);

@@ -171,7 +171,6 @@ pub(crate) fn spoke(words: &str) {
 /// where typed words stand beside them, and in doubt. A loudspeaker
 /// or somebody else in the room may have said it: not enough for what only
 /// they themselves may allow.
-#[allow(dead_code)] // For who opens a camera on their word.
 pub(crate) fn by_voice(message: &str) -> bool {
     lock(&SPOKE).iter().any(|words| !words.is_empty() && message.contains(words.as_str()))
 }
@@ -225,7 +224,6 @@ pub(crate) fn note_so_far() -> Option<String> {
 
 /// Something to say that comes from watching or listening along, not from
 /// the person's words.
-#[allow(dead_code)] // For who watches along with the person.
 pub(crate) struct Remark {
     pub text: String,
     /// A newer one about the same takes the place of one that waits.
@@ -241,7 +239,6 @@ pub(crate) struct Remark {
 /// Says it when the person is not speaking and nothing more important is
 /// being said. True once it was heard to its end; false when it was not:
 /// out of date, replaced, cut off, or the mode is off.
-#[allow(dead_code)] // For who watches along with the person.
 pub(crate) fn remark(remark: Remark) -> oneshot::Receiver<bool> {
     let (tell, told) = oneshot::channel();
     // Nobody there drops the sender, which says false as well.
@@ -254,7 +251,6 @@ pub(crate) fn remark(remark: Remark) -> oneshot::Receiver<bool> {
 }
 
 /// Whether one would be said now: not worth thinking of one otherwise.
-#[allow(dead_code)] // For who watches along with the person.
 pub(crate) fn wants_remarks() -> bool {
     REMARKS.load(Ordering::SeqCst)
 }

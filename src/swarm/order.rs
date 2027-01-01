@@ -247,6 +247,12 @@ impl Order {
         }
     }
 
+    /// Whether one more goes out without another making way or standing in
+    /// line.
+    pub fn has_place(&self, room: Room) -> bool {
+        self.lock().busy() < room.streams
+    }
+
     /// Its first word is here.
     pub fn speaks(&self, ticket: u64) {
         let mut inner = self.lock();

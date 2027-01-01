@@ -49,7 +49,7 @@ jobs:
           while read -r line; do n=$((n+1)); flite -voice slt -t "$line" -o "$RUNNER_TEMP/speech/$n.wav"; done < tests/spoken/questions.txt
           # Somebody who stops to think: each part is a file, the test puts the silence between.
           mkdir "$RUNNER_TEMP/halts"; n=0
-          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; done < tests/spoken/halts.txt
+          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; flite -voice slt -t "${one% } ${two# }" -o "$RUNNER_TEMP/halts/$n-whole.wav"; done < tests/spoken/halts.txt
           flite -voice slt -t "Stop." -o "$RUNNER_TEMP/stop.wav"
       - uses: actions/setup-node@v7.2.0
         with:
@@ -69,7 +69,14 @@ jobs:
           cache-directories: ~/.local/share/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
+      # She speaks in all that follows, as for a person who said yes to her.
+      - name: Everly
+        shell: bash
+        run: MECCHA_CONFIG_DIR="$RUNNER_TEMP/settings" target/debug/meccha voice --download-voice
       - run: cargo test --locked -p meccha-voice --test whole_way --no-run
+      - run: cargo test --locked -p meccha-voice --lib --no-run
+      # The machines differ, and the speech model with them by more than half.
+      - run: grep -m1 "model name" /proc/cpuinfo; grep -m1 -o "avx512[a-z_]*" /proc/cpuinfo || echo "no avx512"
       - name: Question and answer
         env:
           MECCHA_VOICE_TEST: speaker_booth
@@ -97,9 +104,13 @@ jobs:
           pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20 source_dont_move=true sink_dont_move=true
           pactl list short source-outputs; pactl list short sink-inputs; pactl list short sources
           timeout -k 10 600 cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
+          timeout -k 10 300 cargo test --locked -p meccha-voice --lib -- --skip in_every_room || failed=1
+          timeout -k 10 1500 cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
-          timeout -k 10 600 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
+          timeout -k 10 1200 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"
+          # The app asks for her itself.
+          rm -rf ~/.local/share/meccha/voice/phonon-*
           cd desktop
           timeout -k 10 600 xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
           exit ${failed:-0}
@@ -148,6 +159,8 @@ jobs:
             foreach ($line in Get-Content tests\spoken\halts.txt) {
               $n++; $k = 0
               foreach ($part in $line.Split('|')) { $k++; $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-$k.wav"); $s.Speak($part) }
+              $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-whole.wav")
+              $s.Speak(($line -replace ' *\| *', ' '))
             }
             $s.SetOutputToWaveFile("$env:RUNNER_TEMP\stop.wav")
             $s.Speak("Stop.")
@@ -175,6 +188,12 @@ jobs:
           cache-directories: ~/AppData/Local/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
+      # She speaks in all that follows, as for a person who said yes to her.
+      - name: Everly
+        shell: bash
+        run: MECCHA_CONFIG_DIR="$RUNNER_TEMP/settings" target/debug/meccha voice --download-voice
+      - run: (Get-CimInstance Win32_Processor).Name
+        shell: pwsh
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
       - name: The whole app
         if: ${{ !cancelled() }}
@@ -182,8 +201,12 @@ jobs:
         working-directory: desktop
         run: |
           export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
+          # The app asks for her itself.
+          rm -rf "$(cygpath "$LOCALAPPDATA")"/meccha/voice/phonon-*
           node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
           exit ${PIPESTATUS[0]}
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
       - if: ${{ !cancelled() }}

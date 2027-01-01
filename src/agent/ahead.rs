@@ -31,7 +31,20 @@ use tokio::sync::watch;
 
 /// Calls that need the whole reply, the talk as it stands or the agent's
 /// place among others: from the first of them on all wait for the end.
-const STAY: &[&str] = &["Agent", "AgentWait", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
+const STAY: &[&str] = &["Agent", "AgentWait", "Tell", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
+
+/// What is passed on of the calls of a reply that is still coming in. Every
+/// one comes with all before it: after the first that waits for the end none
+/// can begin any more, and thousands of them would be kept for nothing.
+#[derive(Default)]
+pub(super) struct PassedOn(std::sync::atomic::AtomicBool);
+
+impl PassedOn {
+    pub fn wants(&self, so_far: &[Block]) -> bool {
+        let waits = matches!(so_far.last(), Some(Block::ToolUse { name, .. }) if STAY.contains(&name.as_str()));
+        !if waits { self.0.swap(true, Ordering::Relaxed) } else { self.0.load(Ordering::Relaxed) }
+    }
+}
 
 /// What an agent that only runs calls ahead has besides the agent's own.
 pub(super) struct Hands {
@@ -268,6 +281,7 @@ impl Agent {
             state: self.state.clone(),
             permissions: self.permissions.clone(),
             session: None,
+            open: None,
             session_id: self.session_id.clone(),
             session_dir: self.session_dir.clone(),
             messages: Vec::new(),
@@ -294,6 +308,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: self.readings.clone(),
             finished_results: self.finished_results.clone(),

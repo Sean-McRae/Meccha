@@ -279,7 +279,11 @@ Memory & history (yours to use; the browser layer stores, never interprets):
   ms) with a `loop` signal: `longest_identical_run` and `repeating_cycle` (shortest period, 2–6,
   that the tail repeats ≥3 times) over your action calls. `state` carries the same `loop` signal for your last 30 action calls. Both are readable by the observer identity too.
 
-Collaboration (a second, read-only observer process watching the same session):
+Collaboration (several agents in one page, and an observer process watching the same session):
+- Several agents in one page (a game for two, a form side by side): `switch` `{"tab_id":"main"}` takes a
+  helper into the tab of the agent of that name, so tell it whose. Each holds its own keys and gives its
+  own `play` order. A page has one mouse and one place for the keyboard: drags and typing take turns, and
+  who has to wait is told for whom. Two who write or hover at once need a tab each.
 - `observer_note` (POST /observer_note) `{"text":"..."}` — write-only mailbox a lock-exempt
   observer (the dashboard identity) uses to post a running commentary. You never call this
   yourself; it shows up for free as an `observer_note` field on your own next `state` once,

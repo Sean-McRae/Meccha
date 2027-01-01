@@ -182,6 +182,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("graph [all|chat]", "All of it with its links, for a program that draws it"),
     ("brain [<id>]", "The brains of long work"),
     ("undo", "Take the last change back"),
+    ("clear [<what>] [here]", "Clear all of it, or only entries, notes, brains, skills or what chats have in mind"),
     ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
@@ -361,7 +362,9 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
     let cwd = agent.runtime.cwd.clone();
     let config_dir = agent.tool_context().config_dir;
     let root = memory::project_root(&cwd);
+    let _remembers = memory::clear::begins(&config_dir);
     match sub.to_ascii_lowercase().as_str() {
+        "clear" => memory_entries::clear(agent, rest, color),
         "" => memory_page::memory_command(agent, color),
         "graph" => memory_entries::show(agent, rest, color),
         "brain" => memory_entries::brain_act(agent, rest, color),
@@ -450,13 +453,13 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
             }
             out_memory_text(&memory::tool::accept(&agent.tool_context(), &|path| chosen.iter().any(|c| c == path)), color);
         }
-        "credit" => match memory::credit::report(&cwd, &memory::credit::project_skills(&cwd)) {
+        "credit" => match memory::credit::report(&cwd, &memory::credit::skills(&agent.runtime.config_dir, &cwd)) {
             Some(text) => {
                 out_memory_text(&text, color);
                 write_out("\n");
                 out_note(memory::credit::COARSE, color);
-                let entries = memory::credit::entries(&cwd, &memory::credit::project_skills(&cwd));
-                let facts: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "text": e.name, "from": e.source, "path": e.path, "record": e.tally.line(), "remove": e.tally.suggests_removal()})).collect();
+                let entries = memory::credit::entries(&cwd, &memory::credit::skills(&agent.runtime.config_dir, &cwd));
+                let facts: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "text": e.name, "from": e.source, "path": e.path, "record": e.tally.line(), "everywhere": e.everywhere, "remove": e.suggests_removal()})).collect();
                 page::data("memory_credit", json!({"entries": facts}));
             }
             None => out_note("No lessons, skills or notes in this project yet · # <lesson> remembers one thing", color),
@@ -675,7 +678,7 @@ fn say_plugins(title: &str, rows: &[(String, String, String)], installed: bool, 
 /// the REPL once the command returns.
 static COMPOSER_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn set_composer_draft(text: String) {
+pub(crate) fn set_composer_draft(text: String) {
     *COMPOSER_DRAFT.lock().unwrap() = Some(text);
 }
 

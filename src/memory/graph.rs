@@ -55,6 +55,8 @@ fn brain_commands(id: &str) -> Value {
         "add": of("add {words}"),
         "rename": of("rename {words}"),
         "close": of("close"),
+        "here": of("here"),
+        "everywhere": of("everywhere"),
         "open": of("open"),
         "undo": "/memory undo",
     })
@@ -268,7 +270,7 @@ pub fn brains(config_dir: &Path, open: Option<&str>) -> Vec<Value> {
         .map(|b| {
             let count = |of: &dyn Fn(usize) -> bool| b.live().filter(|i| of(*i)).count();
             json!({
-                "id": b.about.id, "name": b.about.name, "goal": b.about.goal, "closed": b.about.closed, "open": open == Some(b.about.id.as_str()),
+                "id": b.about.id, "name": b.about.name, "goal": b.about.goal, "closed": b.about.closed, "stays": b.about.stays, "home": b.about.home(), "open": open == Some(b.about.id.as_str()),
                 "entries": b.live().count(), "ends": count(&|i| b.entries[i].is_open()), "holds": count(&|i| b.entries[i].state == "holds"),
                 "doubtful": count(&|i| b.doubt[i].is_some()), "updated": b.updated,
             })
@@ -313,7 +315,7 @@ pub fn of_brain(brain: &Brain, open: bool) -> Value {
     let about = &brain.about;
     json!({
         "scope": "brain",
-        "brain": {"id": about.id, "name": about.name, "goal": about.goal, "closed": about.closed, "open": open, "begun": about.begun, "updated": brain.updated, "rev": brain.rows},
+        "brain": {"id": about.id, "name": about.name, "goal": about.goal, "closed": about.closed, "stays": about.stays, "home": about.home(), "open": open, "begun": about.begun, "updated": brain.updated, "rev": brain.rows},
         "nodes": nodes,
         "links": links,
         "states": brain::STATES,

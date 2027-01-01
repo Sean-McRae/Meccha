@@ -175,7 +175,7 @@ pub(crate) fn at_once(line: &str) -> bool {
         voice_mode::stop();
         return true;
     }
-    let ready = !live::on() && picker_available() && dictate::engine().readiness() == Readiness::Ready;
+    let ready = !live::on() && picker_available() && dictate::engine().readiness() == Readiness::Ready && !voice_ui::asks_for_voice();
     if ready {
         begin(key);
     }
@@ -203,6 +203,7 @@ pub(crate) async fn talk_command(args: &str, color: bool) -> Result<()> {
     if voice_mode::on() {
         voice_mode::stop();
     } else if voice_ui::fetched(color).await {
+        voice_ui::offer_voice(color).await;
         begin(key);
     }
     Ok(())

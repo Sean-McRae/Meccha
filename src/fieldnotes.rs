@@ -234,6 +234,7 @@ pub fn record(root: &Path, entry: &Entry<'_>, now: DateTime<Utc>) -> Result<(Pat
     // Trust only degrades: web-derived content stays marked until rewritten
     // in a session that read none.
     note.untrusted |= entry.tainted || note.sources.iter().any(|s| is_url(s));
+    crate::memory::clear::barred(&path)?;
     std::fs::create_dir_all(path.parent().unwrap_or(root))?;
     let tmp = path.with_extension(format!("md.tmp{}", std::process::id()));
     std::fs::write(&tmp, render(&note))?;
@@ -377,7 +378,7 @@ pub fn prompt_section(root: &Path) -> Option<String> {
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "FieldNotes",
-        "Your research notebook across projects and sessions: what you learned about a domain (methods, tools, gotchas, key sources, where prior work stops). record: domain, topic, note, sources (URLs, papers, repos, files or commands backing it); appends a dated entry; replace=true rewrites the topic condensed. search: query, optional domain. read: domain, topic. list.",
+        "Your research notebook across projects and sessions: what you confirmed about a domain (methods, tools, gotchas, key sources, where prior work stops). record: domain, topic, note, sources (URLs, papers, repos, files or commands backing it); appends a dated entry; replace=true rewrites the topic condensed. search: query, optional domain. read: domain, topic. list.",
         json!({
             "type": "object",
             "properties": {

@@ -46,7 +46,8 @@
       "top_k": null,
       "min_p": null,
       "presence_penalty": null,
-      "exclusive_temperature_top_p": false
+      "exclusive_temperature_top_p": false,
+      "follow_server": false
     },
     "request": {
       "max_tokens_field": "max_tokens",
@@ -222,6 +223,7 @@
         "WebSearch",
         "Agent",
         "AgentWait",
+        "Tell",
         "TodoWrite",
         "GoalUpdate",
         "AskUserQuestion",

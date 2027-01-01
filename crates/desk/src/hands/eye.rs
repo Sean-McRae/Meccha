@@ -811,14 +811,21 @@ impl Hands {
     /// Put a picture beside the one that places are said in, which stays the
     /// last. Its number.
     fn aside(&mut self, session: &str, p: Picture, area: Rect) -> (u32, Frame, Picture) {
-        let small = p.within(WHOLE);
+        let small = p.clone().within(WHOLE);
         let frame = Frame { area, w: small.w, h: small.h, window: None };
+        // It is of a while ago: a window that was only the person's may be
+        // closed by now.
+        let was = lock(&self.sight.seen).things.iter().any(|t| t.window.as_ref().is_some_and(|w| guard::persons(w).is_some()));
+        let private = was || self.private(&area);
         let s: &mut Session = self.session(session);
-        s.count += 1;
+        s.count = super::next_number(session, s.count);
+        if !private {
+            s.kept.push(super::Kept { number: s.count, picture: p, seen: (small.w, small.h), of: "the desktop, a while before".into(), words: Vec::new(), aside: true });
+        }
         let at = s.frames.len().saturating_sub(1);
         s.frames.insert(at, (s.count, frame.clone()));
         let at = s.shots.len().saturating_sub(1);
-        s.shots.insert(at, Shot { number: s.count, picture: small.clone(), whole: None, frame: frame.clone(), at: Instant::now() });
+        s.shots.insert(at, Shot { number: s.count, picture: small.clone(), whole: None, frame: frame.clone(), at: Instant::now(), names: Default::default() });
         (s.count, frame, small)
     }
 

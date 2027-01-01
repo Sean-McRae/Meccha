@@ -191,15 +191,13 @@ pub fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
 pub use meccha_sys::proc::{alive as pid_alive, start_time as process_start_time};
 
 /// `pid` is still the very process that was recorded (alive, and started at
-/// `start_time` when one was recorded and `/proc` can tell).
+/// `start_time` when one was recorded). One whose start the system does not
+/// tell is another's: it told that of the recorded one.
 pub fn same_process(pid: i32, start_time: Option<u64>) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    match (start_time, process_start_time(pid)) {
-        (Some(recorded), Some(now)) => recorded == now,
-        _ => true,
-    }
+    start_time.is_none() || start_time == process_start_time(pid)
 }
 
 // ── Settings ────────────────────────────────────────────────────────────────

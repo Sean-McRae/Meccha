@@ -11,6 +11,7 @@ const MOST = 6; // of one kind of connection before "Show all"
 const time = (iso) => Date.parse(iso || '');
 const since = (iso) => { const at = time(iso); return Number.isFinite(at) ? shortTime(at) : ''; };
 const TRUST = { person: 'Your own words', own: 'Meccha noted it', outside: 'From a page or file, not from you' };
+const from = (node) => (!node.trust ? '' : node.by === 'you' ? 'You put it there' : node.unchecked ? `A helper${node.task ? `, at “${node.task}”` : ''}. Nobody has checked it yet` : TRUST[node.trust]);
 export const dot = (node) => h('span.mem-dot', { style: { '--dot': `var(--mem-${node.tone || node.group})` }, class: node.gone ? 'gone' : '' });
 
 /**
@@ -79,7 +80,7 @@ export function card(host, on) {
         h('div.mem-acts', actions(node, model)),
         h('dl.mem-facts',
           fact('Holds', reach),
-          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : node.unchecked ? `A helper${node.task ? `, at “${node.task}”` : ''}. Nobody has checked it yet` : TRUST[node.trust]),
+          fact('From', isPlace(node) ? '' : [from(node), node.known_by].filter(Boolean).join('\n')),
           fact('Learned', learned),
           fact('Changed', node.updated ? h('span', { dataset: { tip: fullTime(time(node.updated)) } }, since(node.updated)) : ''),
           fact('Used', node.used ? `${node.used} ${node.used === 1 ? 'time' : 'times'}` : ''),

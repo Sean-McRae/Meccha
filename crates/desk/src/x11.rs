@@ -729,6 +729,7 @@ impl X11 {
             popup: false,
             shell: is(&kind, "TYPE_DOCK") || is(&kind, "TYPE_DESKTOP"),
             raised: false,
+            sealed: false,
         })
     }
 
@@ -966,14 +967,19 @@ impl Desk for X11 {
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree> {
         let w = self.describe(window as u32, 0).ok_or("that window is closed")?;
-        let bare = || Tree { nodes: vec![Node { id: format!("window|{window}"), role: "window".into(), name: w.title.clone(), rect: w.rect, ..Node::default() }], cut: false };
+        let bare = || Tree { nodes: vec![Node { id: format!("window|{window}"), role: "window".into(), name: w.title.clone(), rect: w.rect, ..Node::default() }], ..Tree::default() };
         let known = self.frames.get(&window).cloned();
         let Ok(at) = self.at() else { return Ok(bare()) };
         let frame = known.filter(|f| at.node(&format!("{}|{}", f.0, f.1)).is_some()).or_else(|| at.frame(w.pid, &w.title, w.rect));
         let Some(frame) = frame else { return Ok(bare()) };
         let tree = at.tree(&frame, most);
         self.frames.insert(window, frame);
-        Ok(if tree.nodes.is_empty() { bare() } else { tree })
+        Ok(if tree.nodes.is_empty() { Tree { cut: tree.cut, ..bare() } } else { tree })
+    }
+
+    fn more(&mut self, window: u64, most: Duration) -> Result<usize> {
+        let Some(frame) = self.frames.get(&window).cloned() else { return Ok(0) };
+        Ok(self.at().map_or(0, |a| a.more(&frame, most)))
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
@@ -992,7 +998,7 @@ impl Desk for X11 {
             let (keys, hint) = (self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)), self.c.numbers(root, "_NET_ACTIVE_WINDOW"));
             println!("    . the person's keys go to {keys:x?}, in use is {hint:x?}, taken for {window:x}");
         }
-        let node = self.tree(window, 2_000).ok().and_then(|t| t.nodes.into_iter().rev().find(|n| n.focused && n.role != "window"));
+        let node = crate::sweep::focused(self, window);
         Ok(Focus { window, secret: node.as_ref().is_some_and(|n| n.secret), node })
     }
 

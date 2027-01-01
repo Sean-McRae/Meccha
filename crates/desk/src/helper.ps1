@@ -50,12 +50,9 @@ public static class Desk {
     [DllImport(U)] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
     [DllImport(U)] static extern IntPtr GetForegroundWindow();
     [DllImport(U)] static extern bool SetForegroundWindow(IntPtr w);
-    [DllImport(U)] static extern bool BringWindowToTop(IntPtr w);
-    [DllImport(U)] static extern bool ShowWindow(IntPtr w, int c);
     [DllImport(U)] static extern bool ShowWindowAsync(IntPtr w, int c);
     [DllImport(U)] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint f);
     [DllImport(U)] static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);
-    [DllImport(U)] static extern bool AttachThreadInput(uint a, uint b, bool on);
     [DllImport(U)] static extern bool PrintWindow(IntPtr w, IntPtr dc, uint f);
     [DllImport(U)] static extern IntPtr WindowFromPoint(POINT p);
     [DllImport(U)] static extern IntPtr GetAncestor(IntPtr w, uint f);
@@ -85,7 +82,6 @@ public static class Desk {
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr m, int t, out uint x, out uint y);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr w, int a, out RECT r, int n);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr w, int a, out int r, int n);
-    [DllImport(K)] static extern uint GetCurrentThreadId();
     [DllImport(K)] static extern IntPtr GetConsoleWindow();
     [DllImport(K)] static extern IntPtr OpenProcess(uint a, bool i, uint pid);
     [DllImport(K)] static extern bool CloseHandle(IntPtr h);
@@ -565,16 +561,12 @@ public static class Desk {
     static void Window(long id, object what) {
         var w = new IntPtr(id); var d = what as Json; var act = d == null ? (string)what : d.Keys.First(); var a = d == null ? null : (Json)d[act]; RECT r;
         if (!IsWindow(w)) throw new Refused("that window is closed");
-        GetWindowRect(w, out r); var f = Frame(w); uint pid;
+        GetWindowRect(w, out r); var f = Frame(w);
         switch (act) {
             case "focus":
-                if (IsIconic(w)) ShowWindow(w, 9);
+                if (IsIconic(w)) { ShowWindowAsync(w, 9); for (int i = 0; i < 25 && IsIconic(w); i++) System.Threading.Thread.Sleep(20); }
                 SetForegroundWindow(w);
                 if (GetForegroundWindow() != w) { Send(Mouse(0, 0, 0, 1)); SetForegroundWindow(w); }
-                if (GetForegroundWindow() != w) {
-                    uint me = GetCurrentThreadId(), other = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
-                    if (other != 0 && other != me && AttachThreadInput(me, other, true)) { BringWindowToTop(w); SetForegroundWindow(w); AttachThreadInput(me, other, false); }
-                }
                 if (GetForegroundWindow() != w) { Send(Keys("alt", false)); Send(Keys("alt", true)); SetForegroundWindow(w); }
                 break;
             case "move": SetWindowPos(w, IntPtr.Zero, I(a["x"]) - (f.L - r.L), I(a["y"]) - (f.T - r.T), 0, 0, 0x15); break;

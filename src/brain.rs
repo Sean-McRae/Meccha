@@ -15,6 +15,12 @@
 //! The agent and the person say what is linked. The program links by itself
 //! only what it knows for certain: the command, file or page an entry was
 //! seen in, and what a fact was derived from.
+//!
+//! A brain has a home, the folder it was begun in. There it is whole. Seen
+//! from any other folder it is without the codes and passwords somebody put
+//! down in it ([`seen_from`]), and it says where they stand. A folder where
+//! nobody asked for it sees what was learned, not what it was for
+//! ([`for_others`]).
 
 use crate::evidence::{Belief, Evidence, Trust};
 use anyhow::{bail, Context, Result};
@@ -69,9 +75,31 @@ pub struct About {
     /// Its entries went into this one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub into: String,
-    /// Where it was worked on.
+    /// Where it was worked on, its home first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
+    /// The person wants it to stay where it was begun: no other folder finds
+    /// it or is offered it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
+}
+
+impl About {
+    /// The folder it was begun in.
+    pub fn home(&self) -> &str {
+        self.folders.first().map_or("", String::as_str)
+    }
+
+    /// What it is called where its name would tell its goal.
+    fn handle(&self) -> String {
+        format!("Work {}", self.id.rsplit('-').next().unwrap_or(""))
+    }
+
+    /// A mission's brain is named by the first words of its goal.
+    fn named_by_goal(&self) -> bool {
+        let name = self.name.trim_end_matches('…').trim_end();
+        !name.is_empty() && crate::memory::entries::short(&self.goal, usize::MAX).starts_with(name)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -204,6 +232,13 @@ pub struct Brain {
     pub doubt: Vec<Option<String>>,
     /// The entry with text from outside that this one rests on.
     pub outside: Vec<Option<String>>,
+    /// Seen from another folder: the entries something was left out of.
+    pub left_out: HashSet<usize>,
+    /// The folder where all of it stands, when anything was left out.
+    pub elsewhere: Option<String>,
+    /// Only what was learned is in here, and so many entries stand at home.
+    pub learned_only: bool,
+    pub rest: usize,
 }
 
 /// A link in the words the program understands, or as it was said.
@@ -471,6 +506,149 @@ impl Brain {
     pub fn live(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.entries.len()).filter(|i| !self.entries[*i].gone)
     }
+
+    /// As another folder may see it.
+    fn without_codes(&self) -> Self {
+        use crate::memory::codes::for_another_chat;
+        /// Whether something was left out of `text` by this.
+        fn clean(text: &mut String) -> bool {
+            let new = match for_another_chat(text) {
+                std::borrow::Cow::Borrowed(_) => return false,
+                std::borrow::Cow::Owned(new) => new,
+            };
+            let left = new != *text;
+            *text = new;
+            left
+        }
+        fn clean_entry(e: &mut Entry) -> bool {
+            let mut texts = vec![&mut e.text, &mut e.why, &mut e.source, &mut e.task, &mut e.broken];
+            texts.extend(e.cites.iter_mut());
+            for one in &mut e.evidence {
+                match one {
+                    Evidence::ToolResult { excerpt, .. } => texts.push(excerpt),
+                    Evidence::File { .. } => {}
+                    Evidence::Command { command, excerpt, .. } => texts.extend([command, excerpt]),
+                    Evidence::Url { url, quote } => texts.extend([url, quote]),
+                }
+            }
+            texts.into_iter().fold(false, |left, text| clean(text) || left)
+        }
+        let mut out = self.clone();
+        let mut left = clean(&mut out.about.name);
+        left |= clean(&mut out.about.goal);
+        for (i, entry) in out.entries.iter_mut().enumerate() {
+            if clean_entry(entry) {
+                out.left_out.insert(i);
+            }
+        }
+        for link in &mut out.links {
+            left |= clean(&mut link.why);
+        }
+        for (_, _, mark) in &mut out.history {
+            if let Mark::Entry(_, Some(old)) = mark {
+                left |= clean_entry(old);
+            }
+        }
+        out.elsewhere = (left || !out.left_out.is_empty()).then(|| self.about.home().to_string());
+        // Why something is doubtful may repeat what was left out.
+        out.settle();
+        out
+    }
+
+    /// Only what was learned, without what the work was for. What the rest
+    /// made doubtful stays so.
+    fn only_learned(&self) -> Self {
+        let whole = |i: usize| self.place(&self.entries[i].id).unwrap_or(i);
+        let goes = |i: &usize| !self.entries[whole(*i)].gone && tool::learned(&self.entries[whole(*i)]) && tool::learned(&self.entries[*i]);
+        let kept: Vec<usize> = (0..self.entries.len()).filter(goes).collect();
+        let place: HashMap<usize, usize> = kept.iter().enumerate().map(|(new, old)| (*old, new)).collect();
+        // The task it came up in is as much the person's request as the goal.
+        let without_task = |entry: &Entry| Entry { task: String::new(), ..entry.clone() };
+        let mut out = Brain { path: self.path.clone(), about: self.about.clone(), rows: self.rows, updated: self.updated.clone(), top: self.top, elsewhere: self.elsewhere.clone(), learned_only: true, ..Default::default() };
+        if out.about.named_by_goal() {
+            out.about.name = out.about.handle();
+        }
+        out.about.goal.clear();
+        out.entries = kept.iter().map(|i| without_task(&self.entries[*i])).collect();
+        out.index = out.entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
+        out.also = self.also.iter().filter_map(|(name, i)| Some((name.clone(), *place.get(i)?))).collect();
+        let mut links: HashMap<usize, usize> = HashMap::new();
+        for (i, link) in self.links.iter().enumerate() {
+            if out.index.contains_key(&link.from) && out.index.contains_key(&link.to) {
+                links.insert(i, out.links.len());
+                out.links.push(link.clone());
+            }
+        }
+        for (at, by, mark) in &self.history {
+            let mark = match mark {
+                Mark::Entry(i, old) => place.get(i).map(|i| Mark::Entry(*i, old.as_ref().filter(|old| tool::learned(old)).map(|old| Box::new(without_task(old))))),
+                Mark::Link(i) => links.get(i).map(|i| Mark::Link(*i)),
+            };
+            out.history.extend(mark.map(|mark| (at.clone(), by.clone(), mark)));
+        }
+        out.settle();
+        out.doubt = kept.iter().map(|i| self.doubt[*i].clone()).collect();
+        out.outside = kept.iter().map(|i| self.outside[*i].clone()).collect();
+        out.rest = self.live().count() - out.live().count();
+        out
+    }
+
+    /// How much more there is at home, for an answer that shows what was
+    /// learned.
+    pub fn where_the_rest_is(&self) -> String {
+        if self.rest == 0 {
+            return String::new();
+        }
+        let home = if self.about.home().is_empty() { "the folder it was begun in" } else { self.about.home() };
+        format!("\n{} more {} in “{}” at its home, {home}. all=true shows that too, without codes: for when the person asked for this brain.", self.rest, if self.rest == 1 { "entry stands" } else { "entries stand" }, self.about.name)
+    }
+
+    /// Where the rest stands, for an answer in which something is left out.
+    pub fn where_it_stands(&self, said: &str) -> String {
+        match &self.elsewhere {
+            Some(home) if said.contains(crate::memory::codes::LEFT_OUT) => format!(
+                "\n{}: a code or a password. It is shown only in {}, where “{}” was begun; the person can look there, or say it.",
+                crate::memory::codes::LEFT_OUT,
+                if home.is_empty() { "the folder" } else { home },
+                self.about.name
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+/// By file and which view: what it was made of, and what was made.
+type Shown = HashMap<(PathBuf, bool), (Arc<Brain>, Arc<Brain>)>;
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// The view of `brain` that `make` makes, once for each state of it.
+fn view(brain: Arc<Brain>, learned: bool, make: fn(&Brain) -> Brain) -> Arc<Brain> {
+    let mut shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+    let shown = shown.get_or_insert_with(HashMap::new);
+    let key = (brain.path.clone(), learned);
+    if let Some((_, copy)) = shown.get(&key).filter(|(of, _)| Arc::ptr_eq(of, &brain)) {
+        return copy.clone();
+    }
+    let copy = Arc::new(make(&brain));
+    shown.insert(key, (brain, copy.clone()));
+    copy
+}
+
+/// What a folder where nobody asked for `brain` may know of it: what was
+/// learned, by its name, and not its goal, which is often the person's own
+/// request. `brain` as [`seen_from`] gives it.
+pub fn for_others(brain: &Arc<Brain>) -> Arc<Brain> {
+    if brain.learned_only { brain.clone() } else { view(brain.clone(), true, Brain::only_learned) }
+}
+
+/// `brain` as an agent in the folder `here` sees it: whole at home, without
+/// codes and passwords everywhere else, also where it was opened. Every way
+/// to an agent goes through this; only the person's own view does not.
+pub fn seen_from(brain: Arc<Brain>, here: &Path) -> Arc<Brain> {
+    if brain.about.home() == here.display().to_string() {
+        return brain;
+    }
+    view(brain, false, Brain::without_codes)
 }
 
 // ── Reading and writing ─────────────────────────────────────────────────
@@ -500,12 +678,29 @@ pub fn all(root: &Path) -> Vec<Arc<Brain>> {
     out
 }
 
-/// One by its name or id.
-pub fn named(root: &Path, name: &str) -> Option<Arc<Brain>> {
+/// Those an agent in the folder `here` may know of, as it sees them.
+pub fn all_from(root: &Path, here: &Path) -> Vec<Arc<Brain>> {
+    let at_home = here.display().to_string();
+    all(root).into_iter().filter(|b| !b.about.stays || b.about.home() == at_home).map(|b| seen_from(b, here)).collect()
+}
+
+/// One of `all` by its name or id.
+fn pick(all: &[Arc<Brain>], name: &str) -> Option<Arc<Brain>> {
+    // From another folder it has the name without what was left out.
+    let short = crate::memory::codes::for_another_chat(name.trim()).to_lowercase();
     let name = name.trim().to_lowercase();
-    let all = all(root);
-    let is = |b: &&Arc<Brain>| b.about.into.is_empty() && (b.about.name.to_lowercase() == name || b.about.id == name);
+    let is = |b: &&Arc<Brain>| b.about.into.is_empty() && (b.about.id == name || b.about.handle().to_lowercase() == name || [&name, &short].contains(&&b.about.name.to_lowercase()));
     all.iter().find(|b| is(b) && !b.about.closed).or_else(|| all.iter().find(is)).cloned()
+}
+
+/// One by its name or id, whole: for the person.
+pub fn named(root: &Path, name: &str) -> Option<Arc<Brain>> {
+    pick(&all(root), name)
+}
+
+/// The same for an agent in the folder `here`.
+pub fn named_from(root: &Path, name: &str, here: &Path) -> Option<Arc<Brain>> {
+    pick(&all_from(root, here), name)
 }
 
 pub fn begin(root: &Path, name: &str, goal: &str, by: &str, cwd: &Path) -> Result<PathBuf> {
@@ -518,6 +713,7 @@ pub fn begin(root: &Path, name: &str, goal: &str, by: &str, cwd: &Path) -> Resul
     let at = crate::evidence::now_iso();
     let about = About { id: id.clone(), name, goal: goal.trim().to_string(), begun: at.clone(), folders: vec![cwd.display().to_string()], ..Default::default() };
     let path = root.join(format!("{id}.jsonl"));
+    crate::memory::clear::barred(&path)?;
     crate::daemon::append_jsonl_synced(&path, &Row { at, by: by.to_string(), about: Some(about), ..Default::default() })?;
     Ok(path)
 }
@@ -666,7 +862,7 @@ impl Moved {
     /// For whoever made the change; without those in `told`.
     pub fn lines(&self, told: &dyn Fn(&str) -> bool) -> Vec<String> {
         let mut out = Vec::new();
-        let doubtful: Vec<String> = self.doubtful.iter().filter(|(id, _)| !told(id)).map(|(id, why)| format!("{id} ({why})")).collect();
+        let doubtful: Vec<String> = self.doubtful.iter().filter(|(id, _)| !told(id)).map(|(id, why)| format!("{id} ({})", crate::memory::codes::for_another_chat(why))).collect();
         if !doubtful.is_empty() {
             out.push(format!("Now doubtful: {}", doubtful.join("; ")));
         }
@@ -681,6 +877,7 @@ impl Moved {
 /// Change the brain in `path`. Others may write to it at the same time: it is
 /// read afresh under a lock, and only lines are added.
 pub fn change<T>(path: &Path, by: &str, work: impl FnOnce(&mut Draft) -> Result<T>) -> Result<(T, Moved)> {
+    crate::memory::clear::barred(path)?;
     let _lock = crate::config::lock_beside(path)?;
     let old = load(path).with_context(|| format!("no brain in {}", path.display()))?;
     let mut draft = Draft { brain: (*old).clone(), rows: Vec::new(), by: by.to_string(), at: crate::evidence::now_iso() };
@@ -701,6 +898,17 @@ pub fn merge(path: &Path, other: &Path, by: &str) -> Result<usize> {
         bail!("that is the same brain");
     }
     let theirs = load(other).context("the other brain is gone")?;
+    let ours = load(path).context("the brain is gone")?;
+    // What stands only in one folder would be whole in another.
+    if ours.about.home() != theirs.about.home() {
+        let seen = theirs.without_codes();
+        if theirs.about.stays {
+            bail!("“{}” is to stay in its folder; do=beside reads it beside this one there", seen.about.name);
+        }
+        if seen.elsewhere.is_some() {
+            bail!("“{}” has a code or a password that stands only in {}; do=beside reads it beside this one", seen.about.name, theirs.about.home());
+        }
+    }
     let mut came = 0;
     let (into, _) = change(path, by, |draft| {
         let mut names: HashMap<String, String> = HashMap::new();
@@ -730,6 +938,7 @@ pub fn merge(path: &Path, other: &Path, by: &str) -> Result<usize> {
             }
         }
         let mut about = draft.brain.about.clone();
+        about.stays |= theirs.about.stays;
         for folder in &theirs.about.folders {
             if !about.folders.contains(folder) {
                 about.folders.push(folder.clone());

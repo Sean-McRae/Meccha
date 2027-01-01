@@ -3,7 +3,7 @@
 // over the chat, which goes on beneath it.
 import { state, currentChat, setPref } from './state.js';
 import { on } from './bus.js';
-import { action } from './actions.js';
+import { action, runAction } from './actions.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { openDialog } from './ui/dialog.js';
@@ -21,6 +21,7 @@ import { card } from './memory/card.js';
 import { freshOf, freshView } from './memory/fresh.js';
 import { list } from './memory/list.js';
 import { act as run, brains as readBrains, leave, read, sort } from './memory/talk.js';
+import { installClearMemory } from './memory/clear.js';
 
 const LAYOUTS = [{ value: 'brain', label: 'Brain' }, { value: 'space', label: '3D' }, { value: 'flat', label: 'Flat' }, { value: 'sphere', label: 'Sphere' }, { value: 'radial', label: 'Rings' }];
 const SCOPES = [{ value: 'long', label: 'Long-term' }, { value: 'chat', label: 'This chat' }, { value: 'brain', label: 'Brains' }];
@@ -57,7 +58,9 @@ function build(first) {
   const grows = h('p.mem-grows.hidden');
   const cardHost = h('aside.mem-card', { 'aria-label': 'The chosen entry', hidden: true });
   const about = h('p.mem-count.tnum', { role: 'status' });
-  const side = h('div.mem-side', h('div.mem-search', icon('search', 14), search), which, legend, filters, about);
+  const wipe = h('button.btn.sm.quiet.mem-clear', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear', onlyNotes() ? { kinds: ['notes'], here: !everyFolder } : undefined) });
+  const side = h('div.mem-side', h('div.mem-search', icon('search', 14), search), which, legend, filters, about,
+    wipe);
   const tools = h('div.mem-tools',
     h('button.icon-btn', { type: 'button', 'aria-label': 'Nearer', dataset: { tip: 'Nearer', keys: '+' }, onclick: () => pic.zoom(1.35) }, icon('plus')),
     h('button.icon-btn', { type: 'button', 'aria-label': 'Farther', dataset: { tip: 'Farther', keys: '-' }, onclick: () => pic.zoom(1 / 1.35) }, icon('minus')),
@@ -142,6 +145,7 @@ function build(first) {
     tell();
   }
   function tell() {
+    clear(wipe).append(icon('trash-2', 14), onlyNotes() ? 'Clear notes' : 'Clear memory');
     const entries = (nodes) => [...nodes].filter((n) => n.reach).length;
     const all = entries(model.nodes);
     const links = model.links.filter((l) => !l.loose).length;
@@ -149,6 +153,8 @@ function build(first) {
   }
 
   // ── The side ──
+  /** The legend leaves nothing but the notes. */
+  const onlyNotes = () => scope === 'long' && !!model && model.groups.some((g) => g.id === 'note') && model.groups.every((g) => (g.id === 'note') !== filter.off.has(g.id));
   const chip = (label, run2, on2) => h('button.chip', { type: 'button', 'aria-haspopup': 'menu', class: on2 ? 'on' : '', onclick: run2 }, h('span', label), icon('chevron-down', 14));
   function drawSide() {
     clear(legend).append(...model.groups.map((g) => {
@@ -167,6 +173,10 @@ function build(first) {
       which.append(chip(b.name, (ev) => showMenu(ev.currentTarget, known.map((k) => ({ label: k.name, detail: [`${k.entries} entries`, k.ends ? `${k.ends} open` : '', k.doubtful ? `${k.doubtful} doubtful` : '', k.closed ? 'closed' : k.open ? 'this chat works with it' : ''].filter(Boolean).join(', '), checked: k.id === brain, run: () => { brain = k.id; choose(null); reset(); load(); } })), { width: 300, label: 'Brains' })));
       if (b.goal && b.goal !== b.name) which.append(h('p.mem-quiet.selectable', { dir: 'auto' }, b.goal));
       if (!b.open && model.do && currentChat()) which.append(h('button.btn.sm', { type: 'button', onclick: () => run(lineOf(model, 'open'), { after: again }) }, 'Work with it in this chat'));
+      if ((model.do || {}).here) {
+        const tip = b.stays ? 'Other folders find what it learned again, without codes and passwords' : 'No other folder finds it or is offered it';
+        which.append(h('button.btn.sm', { type: 'button', dataset: { tip }, onclick: () => run(lineOf(model, b.stays ? 'everywhere' : 'here'), { after: again }) }, b.stays ? 'Let other folders find it' : 'Keep it in its folder'));
+      }
     }
     add.hidden = scope === 'chat' || (scope === 'brain' && !known.length);
   }
@@ -347,6 +357,7 @@ function build(first) {
     on('chat', () => { if (chatNow() === chat) return; chat = chatNow(); close(false); }),
     on('workspace', () => load()),
     on('finished', ({ chatId }) => chatId === chat && again()),
+    on('memory-cleared', () => { if (picking) endPick(); choose(null); brain = null; rev = null; reset(); load(); }),
     on('live', (id) => {
       // The agent put something into the brain on screen: it appears.
       const live = id === chat && (currentChat().live || {}).brain;
@@ -389,5 +400,6 @@ export function openMemory(options = {}) {
 }
 
 export function installMemory() {
+  installClearMemory();
   action({ id: 'memory.open', title: 'Memory', group: 'View', icon: 'brain', keys: 'mod+shift+g', run: (options) => { if (view && !options) view.close(); else openMemory(options || {}); } });
 }

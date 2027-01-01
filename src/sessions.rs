@@ -78,6 +78,10 @@ pub enum SessionRecord {
     /// it is still being written. The message with the whole of it follows.
     #[serde(rename = "begun")]
     Begun { blocks: Vec<Block> },
+    /// The person cleared the chat's short-term memory: everything above
+    /// stays to be read, and the model begins with nothing of it.
+    #[serde(rename = "cleared")]
+    Cleared { at: String },
 }
 
 /// What a log holds of a step its process did not live to finish.
@@ -413,6 +417,10 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
                 unfinished = Unfinished::default();
                 messages = snapshot;
             }
+            SessionRecord::Cleared { .. } => {
+                unfinished = Unfinished::default();
+                messages.clear();
+            }
             loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. } | SessionRecord::Begun { .. }) => unfinished.note(loose),
         }
     })?;
@@ -444,9 +452,69 @@ pub fn append_log_message(path: &Path, message: &Message) -> Result<()> {
     append_line(path, &RecordRef::Message { message, timestamp: Utc::now().to_rfc3339() })
 }
 
+/// The same at a time of its own, for tests.
+#[cfg(test)]
+pub(crate) fn append_line_at(path: &Path, message: &Message, timestamp: &str) {
+    append_line(path, &RecordRef::Message { message, timestamp: timestamp.to_string() }).unwrap();
+}
+
 /// Append a snapshot (the whole live history) to a subagent's log.
 pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })
+}
+
+/// The last line of a log, if it is a short one.
+fn last_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const END: u64 = 4096;
+    let mut file = fs::File::open(path).ok()?;
+    let from = file.metadata().ok()?.len().saturating_sub(END);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end).trim_end().to_string();
+    match end.rsplit_once('\n') {
+        Some((_, last)) => Some(last.to_string()),
+        None => (from == 0).then_some(end),
+    }
+}
+
+/// Whether the model begins with nothing in this session: nothing was said
+/// in it, or it was cleared and nothing was said since.
+pub(crate) fn begins_empty(path: &Path) -> bool {
+    last_line(path).is_none_or(|line| line.is_empty() || line.starts_with(CLEARED_PREFIX) || line.starts_with("{\"type\":\"meta\"")) && path.is_file()
+}
+
+/// Whether nothing was said in this session since it was cleared.
+pub(crate) fn just_cleared(path: &Path) -> bool {
+    last_line(path).is_some_and(|line| line.starts_with(CLEARED_PREFIX))
+}
+
+/// The model begins afresh from here. The session keeps its place in the
+/// list, for nobody said anything in it.
+pub(crate) fn append_cleared(path: &Path) -> Result<()> {
+    let used = fs::metadata(path)?.modified()?;
+    append_log_record(path, &SessionRecord::Cleared { at: now_iso() })?;
+    if let Ok(file) = fs::File::options().append(true).open(path) {
+        let _ = file.set_modified(used);
+    }
+    Ok(())
+}
+
+/// The folder a session was begun in.
+pub(crate) fn folder_of(path: &Path) -> Option<PathBuf> {
+    use std::io::BufRead as _;
+    let mut first = String::new();
+    std::io::BufReader::new(fs::File::open(path).ok()?).read_line(&mut first).ok()?;
+    match serde_json::from_str(first.trim()).ok()? {
+        SessionRecord::Meta { meta } => Some(PathBuf::from(meta.cwd)),
+        _ => None,
+    }
+}
+
+/// What a session is called in the list.
+pub(crate) fn title_of(path: &Path) -> Option<String> {
+    scan_session(path).ok()?.title
 }
 
 /// One record as one line, in one write, torn-line safe like
@@ -564,13 +632,16 @@ pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
 struct SessionScan {
     meta: SessionMeta,
     title: Option<String>,
+    /// Of one that was cleared and has nothing new, those there are to read.
     message_count: usize,
     last_reply: Option<String>,
     unfinished: bool,
+    cleared: bool,
 }
 
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
 const SNAPSHOT_PREFIX: &str = "{\"type\":\"snapshot\"";
+const CLEARED_PREFIX: &str = "{\"type\":\"cleared\"";
 
 fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut meta: Option<SessionMeta> = None;
@@ -585,10 +656,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut newest = String::new();
     // Something of a step stands behind it whose message never came.
     let mut loose = false;
+    let (mut spoken, mut cleared) = (0usize, false);
     for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
-            loose = false;
+            spoken += 1;
+            (loose, cleared) = (false, false);
             newest.clear();
             newest.push_str(line);
             if derived.is_none() && line.contains("\"role\":\"user\"") {
@@ -607,6 +680,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
             loose = false;
             return;
         }
+        if line.starts_with(CLEARED_PREFIX) {
+            snapshot = None;
+            count = 0;
+            (loose, cleared) = (false, true);
+            return;
+        }
         match serde_json::from_str::<SessionRecord>(line) {
             Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
             Ok(SessionRecord::Title { title: t }) => title = Some(t),
@@ -622,11 +701,11 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
             None => every_snapshot_counted = Some(count_messages_in_full(path)?),
         }
     }
-    let count = every_snapshot_counted.unwrap_or(count);
+    let count = if cleared { spoken } else { every_snapshot_counted.unwrap_or(count) };
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
-    let unfinished = loose || stops_mid_turn(&newest);
-    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished })
+    let unfinished = !cleared && (loose || stops_mid_turn(&newest));
+    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished, cleared })
 }
 
 /// Whether nothing answered this newest message, or it is a step whose
@@ -674,6 +753,8 @@ fn count_messages_in_full(path: &Path) -> Result<usize> {
             if let Some(len) = snapshot_len(line) {
                 count = len;
             }
+        } else if line.starts_with(CLEARED_PREFIX) {
+            count = 0;
         }
     })?;
     Ok(count)
@@ -781,15 +862,15 @@ impl SessionStore {
         // Newest first; only the chosen session is fully loaded.
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, path) in candidates {
-            match scan_session(&path) {
-                Ok(scan) if scan.message_count > 0 => {}
+            let cleared = match scan_session(&path) {
+                Ok(scan) if scan.message_count > 0 => scan.cleared,
                 _ => continue,
-            }
+            };
             held::reads(&path);
             let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
-            if messages.is_empty() {
+            if messages.is_empty() && !cleared {
                 continue;
             }
             return Ok(Some(Self::loaded(meta, path, messages, logged)));
@@ -866,6 +947,7 @@ impl SessionStore {
             _ => true,
         };
         if !text.lines().filter(|line| !line.trim().is_empty()).any(used) && fs::remove_file(&self.path).is_ok() {
+            held::forget(&self.path);
             // It stays when something is in it.
             let _ = fs::remove_dir(self.files_dir());
         }
@@ -873,6 +955,94 @@ impl SessionStore {
 
     pub fn files_dir(&self) -> PathBuf {
         self.path.with_extension("files")
+    }
+
+    /// The bytes of the session on the disk, with everything in its folder.
+    pub fn size(&self) -> u64 {
+        let in_it = walkdir::WalkDir::new(self.files_dir()).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file());
+        in_it.map(|m| m.len()).sum::<u64>() + fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Why it cannot be deleted now, if something goes on in it that has no
+    /// window: a mission that will wake up in it, or a command it started.
+    fn goes_on(&self) -> Option<String> {
+        let files = self.files_dir();
+        let missions = crate::daemon::mission::load_all(&crate::daemon::state_dir());
+        if let Some(mission) = missions.iter().find(|m| !m.status.is_finished() && (m.session_id.as_deref() == Some(self.id()) || m.session_dir.as_deref() == Some(files.as_path()))) {
+            return Some(format!("a mission goes on in this session. Stop it first: meccha daemon cancel {}", mission.short_id()));
+        }
+        let job = self.commands().into_iter().find(|job| job.start_time.is_some())?;
+        Some(format!("a command this session started still runs (process {}): {}", job.pid, crate::render::sanitize(job.command.lines().next().unwrap_or(""))))
+    }
+
+    /// The commands it or a helper started that run on without it.
+    fn commands(&self) -> Vec<crate::daemon::jobs::JobRecord> {
+        use crate::daemon::jobs;
+        let folders = crate::daemon::janitor::copies::with_helpers(&self.files_dir());
+        folders.iter().flat_map(|dir| jobs::all(dir)).filter(|job| jobs::state(job) == jobs::JobState::Running).collect()
+    }
+
+    /// Why nobody can say whether something has it open, where that is so.
+    fn untold(&self, stands: &held::Stands) -> Option<&'static str> {
+        match stands {
+            held::Stands::Open => None,
+            held::Stands::Untold(why) => Some(*why),
+            held::Stands::Closed(_) => self.commands().iter().any(|job| job.start_time.is_none()).then_some("an earlier version of Meccha started a command in it that may still run"),
+        }
+    }
+
+    /// `open`, `closed`, or `unknown` with why nobody can say.
+    pub fn stands(&self) -> (&'static str, Option<&'static str>) {
+        let stands = held::stands(&self.path);
+        match (self.untold(&stands), stands) {
+            (Some(why), _) => ("unknown", Some(why)),
+            (None, held::Stands::Open) => ("open", None),
+            (None, _) => ("closed", None),
+        }
+    }
+
+    /// Delete the session for good: what was said, its pictures, its helpers'
+    /// work and what undoing needs. Nothing goes while something works in it or
+    /// has it open. `closed`: the person said it is not, for where nobody else
+    /// can say. What it noted in its memory and what was exported stays.
+    pub fn delete(self, closed: bool) -> Result<()> {
+        // A link would lead out of Meccha's own folder.
+        let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+        let files = self.files_dir();
+        if linked(&self.path) || linked(&files) || self.path.parent().is_some_and(linked) {
+            return Err(anyhow!("nothing was deleted: {} is a link to another place", self.path.display()));
+        }
+        let Some(_working) = held::Working::begin(&self.path) else {
+            return Err(anyhow!("nothing was deleted: Meccha works in this session now. Stop it first"));
+        };
+        let stands = held::stands(&self.path);
+        if matches!(stands, held::Stands::Open) || crate::daemon::janitor::copies::held(&files) {
+            return Err(anyhow!("nothing was deleted: this session is open in another window. Close it there first"));
+        }
+        if let Some(why) = self.goes_on() {
+            return Err(anyhow!("nothing was deleted: {why}"));
+        }
+        if let Some(why) = self.untold(&stands).filter(|_| !closed) {
+            return Err(anyhow!("nothing was deleted: it cannot be told whether this session is open in another window: {why}. When none has it open, add --closed"));
+        }
+        // The folder first, in one step: where a file in it is in use, Windows
+        // refuses this, and the session is still whole.
+        let gone = self.path.with_extension("gone");
+        let had = files.is_dir();
+        if had {
+            fs::rename(&files, &gone).with_context(|| format!("nothing was deleted: {} is in use", files.display()))?;
+        }
+        if let Err(err) = fs::remove_file(&self.path) {
+            if had {
+                let _ = fs::rename(&gone, &files);
+            }
+            return Err(err).with_context(|| format!("nothing was deleted: {}", self.path.display()));
+        }
+        held::forget(&self.path);
+        if had {
+            fs::remove_dir_all(&gone).with_context(|| format!("the session is deleted, but not all of its files: {}", gone.display()))?;
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
@@ -906,7 +1076,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished }) = scan_session(&path) else {
+            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished, .. }) = scan_session(&path) else {
                 continue;
             };
             if message_count == 0 {
@@ -1289,6 +1459,151 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_deleted_session_is_gone_with_all_of_its_files() {
+        let dir = tempdir().unwrap();
+        let make = |id: &str| {
+            let mut store = SessionStore::create(dir.path(), "m", Some(id.into()), None, None).unwrap();
+            store.append_message(&Message::user_text("one")).unwrap();
+            for file in ["pictures/1.png", "subagents/a1/transcript.jsonl"] {
+                let file = store.files_dir().join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, [0; 1000]).unwrap();
+            }
+            store
+        };
+        let (store, other) = (make("delete-this"), make("delete-not"));
+        let (log, files) = (store.path.clone(), store.files_dir());
+        assert_eq!(store.size(), 2000 + fs::metadata(&log).unwrap().len());
+        store.delete(true).unwrap();
+        let left = |name: &str| fs::read_dir(log.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(name)).count();
+        assert!(!log.exists() && !files.exists() && SessionStore::open(dir.path(), "delete-this").is_err());
+        assert_eq!((left("delete-this"), left("delete-not")), (0, 2), "nothing of it is left, and the other is whole");
+        other.delete(true).unwrap();
+    }
+
+    #[test]
+    fn a_session_another_program_has_open_is_not_deleted() {
+        let dir = tempdir().unwrap();
+        for (id, mark) in [("delete-at-work", "delete-at-work.working"), ("delete-open", "delete-open.files/undo.lock")] {
+            let mut store = SessionStore::create(dir.path(), "m", Some(id.into()), None, None).unwrap();
+            store.append_message(&Message::user_text("one")).unwrap();
+            fs::create_dir_all(store.files_dir()).unwrap();
+            let (log, mark) = (store.path.clone(), store.path.with_file_name(mark));
+            // As the other program holds it: by a handle of its own.
+            let theirs = fs::File::create(&mark).unwrap();
+            meccha_sys::fs::try_lock(&theirs).unwrap();
+            let why = store.delete(true).unwrap_err().to_string();
+            assert!(why.starts_with("nothing was deleted"), "{why}");
+            assert!(log.is_file() && log.with_extension("files").is_dir());
+            drop(theirs);
+            SessionStore::open(dir.path(), id).unwrap().0.delete(true).unwrap();
+        }
+    }
+
+    /// A session with something in it.
+    fn talked(dir: &Path, id: &str) -> SessionStore {
+        let mut store = SessionStore::create(dir, "m", Some(id.into()), None, None).unwrap();
+        store.append_message(&Message::user_text("one")).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_session_that_only_stands_open_is_not_deleted() {
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-idle");
+        let (log, mark) = (store.path.clone(), store.path.with_extension("open"));
+        // Two windows have it open, and nothing is asked in either.
+        let (one, two) = (held::open(&log).unwrap(), held::open(&log).unwrap());
+        assert_eq!(store.stands().0, "open");
+        drop(one);
+        // Their word that it is closed does not count against what is known.
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("nothing was deleted") && why.contains("open in another window"), "{why}");
+        assert!(log.is_file());
+        drop(two);
+        // What a process that is gone left there, and the number in it is that
+        // of a program which runs, says nothing.
+        assert!(mark.is_file());
+        fs::write(&mark, std::process::id().to_string()).unwrap();
+        assert_eq!(store.stands(), ("closed", None));
+        store.delete(false).unwrap();
+        assert!(!log.exists() && !mark.exists());
+    }
+
+    #[test]
+    fn where_nobody_can_say_whether_it_is_open_the_person_is_told() {
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-untold");
+        let (open, why) = store.stands();
+        assert!(open == "unknown" && why.unwrap().contains("earlier version"), "{why:?}");
+        let why = store.clone().delete(false).unwrap_err().to_string();
+        assert!(why.contains("nothing was deleted") && why.contains("cannot be told") && why.contains("--closed"), "{why}");
+        assert!(store.path.is_file());
+        store.delete(true).unwrap();
+    }
+
+    #[test]
+    fn a_session_in_which_something_runs_on_is_not_deleted() {
+        use crate::daemon::{jobs, mission, process_start_time, state_dir};
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-runs-on");
+        drop(held::open(&store.path));
+        let me = std::process::id() as i32;
+        let mut job = jobs::JobRecord {
+            id: "b1".into(),
+            command: "npm run dev".into(),
+            description: String::new(),
+            pid: me,
+            pgid: me,
+            start_time: process_start_time(me),
+            started_at: now_iso(),
+            log: dir.path().join("log"),
+            exit_file: dir.path().join("exit"),
+            cwd: dir.path().into(),
+        };
+        let helper = store.files_dir().join("subagents/a1");
+        fs::create_dir_all(jobs::jobs_dir(&helper)).unwrap();
+        jobs::save(&helper, &job).unwrap();
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("still runs") && why.contains("npm run dev"), "{why}");
+        // The number is that of another program now.
+        job.start_time = job.start_time.map(|t| t.wrapping_sub(1));
+        jobs::save(&helper, &job).unwrap();
+        assert_eq!(store.stands(), ("closed", None));
+        // Of one that was noted without its start nobody can say.
+        job.start_time = None;
+        jobs::save(&helper, &job).unwrap();
+        assert_eq!(store.stands().0, "unknown");
+        assert!(store.clone().delete(false).is_err());
+
+        let mut record = mission::MissionRecord::new(&mission::MissionSpec { goal: "Go on".into(), cwd: dir.path().into(), ..Default::default() });
+        record.session_id = Some("delete-runs-on".into());
+        record.status = mission::Status::Parked;
+        fs::create_dir_all(mission::missions_dir(&state_dir())).unwrap();
+        mission::save(&state_dir(), &record).unwrap();
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("a mission goes on") && why.contains(record.short_id()), "{why}");
+        fs::remove_file(mission::missions_dir(&state_dir()).join(format!("{}.json", record.id))).unwrap();
+        store.delete(true).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_followed() {
+        let (dir, away) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut store = SessionStore::create(dir.path(), "m", Some("delete-link".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("one")).unwrap();
+        fs::write(away.path().join("theirs.txt"), "theirs").unwrap();
+        let (log, files) = (store.path.clone(), store.files_dir());
+        let _ = fs::remove_dir_all(&files);
+        std::os::unix::fs::symlink(away.path(), &files).unwrap();
+        assert!(store.delete(true).is_err());
+        assert!(log.is_file() && away.path().join("theirs.txt").is_file());
+        fs::remove_file(files).unwrap();
+        fs::remove_file(log).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

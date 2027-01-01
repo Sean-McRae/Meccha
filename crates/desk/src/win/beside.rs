@@ -2,9 +2,9 @@
 //! would have caused there, sent to the very control. Nothing else on the
 //! desktop hears of it, and the window may lie behind others.
 
+use super::joined::{with_theirs, Joined, BUSY, ONLY, OVER, PATIENT};
 use super::*;
 use crate::{Person, Sent};
-use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 
@@ -32,7 +32,7 @@ pub(super) struct Handed {
     /// Keys held, with the control they went to; Shift, Ctrl and Alt among
     /// them make the program's thread think they are down.
     keys: Vec<(HWND, u16, bool, String)>,
-    joined: Option<u32>,
+    joined: Option<Joined>,
     /// Where the button went down that was moved since.
     dragged: Option<(i32, i32)>,
     /// Whether a window has a password field, and when that was looked up.
@@ -120,17 +120,6 @@ fn general(vk: u16) -> Option<u16> {
     })
 }
 
-/// "True", as UI Automation takes it.
-fn yes() -> VARIANT {
-    let mut v = VARIANT::default();
-    unsafe {
-        let inner = &mut *v.Anonymous.Anonymous;
-        inner.vt = VT_BOOL;
-        inner.Anonymous.boolVal = VARIANT_BOOL(-1);
-    }
-    v
-}
-
 impl Windows {
     /// Where the window is covered, only controls that are windows themselves
     /// can be told.
@@ -175,30 +164,42 @@ impl Windows {
     }
 
     /// The control keys go to, and what it makes of them.
-    fn keys_go(&mut self, top: HWND, node: Option<&str>) -> (HWND, Sent) {
+    fn keys_go(&mut self, top: HWND, node: Option<&str>) -> Result<(HWND, Sent)> {
+        // One that is a window itself is known without asking its program.
+        let small = node.and_then(reads::window_of).map(|w| HWND(w as *mut c_void));
+        if let Some(h) = small.filter(|h| *h != top && unsafe { GetAncestor(*h, GA_ROOT) } == top) {
+            return Ok((h, kind(h)));
+        }
         if let Some(el) = node.and_then(|id| self.els.get(id)) {
+            // The two questions would wait for seconds each.
+            if !reads::answers(top, PATIENT) {
+                return Err(BUSY.into());
+            }
             let own = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid() && *h != top);
             if let Some(h) = own {
-                return (h, kind(h));
+                return Ok((h, kind(h)));
             }
             // Only drawn: it has them after a click was handed to it.
             let r = unsafe { el.CurrentBoundingRectangle() }.map(rect).unwrap_or_default();
-            return match self.handed.clicked {
+            return Ok(match self.handed.clicked {
                 Some((h, x, y)) if r.holds(x, y) => (h, kind(h).min(Sent::Perhaps)),
                 _ => (top, Sent::No),
-            };
+            });
         }
         let h = focused(top);
-        (h, kind(h))
+        Ok((h, kind(h)))
     }
 
     /// Give a control the keyboard within its own window. Not where the
     /// person is in another window of that program: it would take it from there.
     pub(super) fn settle(&mut self, top: HWND, node: &str) {
-        let (w, takes) = self.keys_go(top, Some(node));
+        let Ok((w, takes)) = self.keys_go(top, Some(node)) else { return };
         let thread = unsafe { GetWindowThreadProcessId(w, None) };
-        let theirs = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
-        if takes == Sent::No || w == top || w == focused(top) || thread == 0 || thread == theirs && front() != top || self.handed.joined.is_some() {
+        if takes == Sent::No || w == top || w == focused(top) || thread == 0 || with_theirs(thread) && front() != top || self.handed.joined.is_some() {
+            return;
+        }
+        // Nobody joins a program that does not answer.
+        if unsafe { IsHungAppWindow(top) }.as_bool() || !reads::answers(w, PATIENT) {
             return;
         }
         // A field that gets the keyboard may mark all it holds, and the next
@@ -207,31 +208,43 @@ impl Windows {
         let marks = class(w).to_lowercase().contains("edit") && ask(w, EM_GETSEL, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize).is_some();
         // Leaving a field may bring up a question, and that would hold us.
         let (done, heard) = std::sync::mpsc::channel();
+        let (says, who) = std::sync::mpsc::channel();
         let to_it = w.0 as usize;
         std::thread::spawn(move || unsafe {
             let me = GetCurrentThreadId();
+            let _ = says.send(me);
             if AttachThreadInput(me, thread, true).as_bool() {
                 let _ = SetFocus(Some(HWND(to_it as *mut c_void)));
                 let _ = AttachThreadInput(me, thread, false);
             }
             let _ = done.send(());
         });
-        if heard.recv_timeout(Duration::from_millis(400)).is_ok() && marks {
+        if heard.recv_timeout(Duration::from_millis(400)).is_err() {
+            // It may wait as long as it likes, but not in that queue.
+            if let Ok(it) = who.try_recv() {
+                let _ = unsafe { AttachThreadInput(it, thread, false) };
+            }
+        } else if marks {
             ask(w, EM_SETSEL, from as usize, to as i32 as isize);
         }
     }
 
+    /// Whether a password field is in this window, by what was read of it: its
+    /// program is not told to search all of itself, which would hold it up.
+    /// One that is not read to its end may have one.
     fn has_secrets(&mut self, top: HWND) -> bool {
         let id = top.0 as usize as u64;
         if let Some((_, is)) = self.handed.secrets.get(&id).filter(|s| s.0.elapsed() < Duration::from_secs(5)) {
             return *is;
         }
-        let is = unsafe {
-            let root = self.uia.ElementFromHandle(top);
-            let want = self.uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &yes());
-            // An empty answer is an error here.
-            root.and_then(|r| r.FindFirst(TreeScope_Subtree, &want?)).is_ok()
-        };
+        // Letters come one after the other: it is not read for each of them.
+        let read = |s: &Self| s.sweeps.get(&id).is_some_and(|s| s.fresh(Duration::from_secs(1)));
+        if !read(self) && self.tree(id, usize::MAX).is_err() {
+            return true;
+        }
+        let end = Instant::now() + Duration::from_millis(300);
+        while self.more(id, Duration::from_millis(100)).is_ok_and(|left| left > 0) && Instant::now() < end {}
+        let is = self.sweeps.get(&id).is_none_or(|s| s.left() > 0 || s.any(|n| n.secret));
         self.handed.secrets.insert(id, (Instant::now(), is));
         is
     }
@@ -253,12 +266,12 @@ impl Windows {
                 }
             }
             Step::Press { key } | Step::Let { key } => {
-                let (w, takes) = self.keys_go(top, node);
+                let (w, takes) = self.keys_go(top, node)?;
                 let letter = key.chars().count() == 1 && self.handed.joined.is_none();
                 if key == "win" || letter && node.is_none() && self.unsafe_for_letters(top, w)? { Sent::No } else { takes }
             }
             Step::Text { .. } => {
-                let (w, takes) = self.keys_go(top, node);
+                let (w, takes) = self.keys_go(top, node)?;
                 if node.is_none() && self.unsafe_for_letters(top, w)? { Sent::No } else { takes }
             }
         })
@@ -342,13 +355,13 @@ impl Windows {
                     }
                 }
                 Step::Text { text } => {
-                    let (w, _) = self.keys_go(top, node);
+                    let (w, _) = self.keys_go(top, node)?;
                     for unit in text.encode_utf16() {
                         post(w, WM_CHAR, if unit == 10 { 13 } else { unit as usize }, 1)?;
                     }
                 }
                 Step::Press { key } => {
-                    let (w, _) = self.keys_go(top, node);
+                    let (w, _) = self.keys_go(top, node)?;
                     let held = |vk: u16| self.handed.keys.iter().any(|k| general(k.1) == Some(vk));
                     if key == "a" && held(0x11) && !held(0x10) && !held(0x12) && class(w).to_lowercase().contains("edit") {
                         // Some of them know "select all" only as this.
@@ -388,6 +401,9 @@ impl Windows {
         };
         if let Some(general) = general(vk) {
             self.pretend(w, vk, general, true)?;
+        } else if self.handed.joined.as_ref().is_some_and(Joined::over) {
+            // Without them it would be a letter.
+            return Err(OVER.into());
         }
         self.handed.keys.push((w, vk, extended, key.to_string()));
         // Known before it is down.
@@ -426,28 +442,21 @@ impl Windows {
     }
 
     /// Have the thread of a window behind the front one see Shift, Ctrl or Alt
-    /// as held. The person's own keys are those of another thread.
+    /// as held. The person's own keys are those of another thread; where they
+    /// are not, theirs would become other keys by it.
     fn pretend(&mut self, w: HWND, vk: u16, general: u16, down: bool) -> Result<()> {
-        unsafe {
-            let (me, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(w, None));
-            if self.handed.joined.is_none() {
-                if !AttachThreadInput(me, other, true).as_bool() {
-                    return Err("this program takes key combinations only from the real keyboard".into());
-                }
-                self.handed.joined = Some(other);
+        if self.handed.joined.is_none() {
+            let (thread, top) = unsafe { (GetWindowThreadProcessId(w, None), GetAncestor(w, GA_ROOT)) };
+            if down && with_theirs(thread) && top != front() {
+                return Err(ONLY.into());
             }
-            let mut keys = [0u8; 256];
-            let _ = GetKeyboardState(&mut keys);
-            for k in [vk, general] {
-                keys[k as usize] = if down { 0x80 } else { 0 };
-            }
-            let _ = SetKeyboardState(&keys);
-            if !down && !self.handed.keys.iter().any(|k| self::general(k.1).is_some()) {
-                let _ = AttachThreadInput(me, other, false);
-                self.handed.joined = None;
-            }
+            self.handed.joined = Some(Joined::to(w, !down)?);
         }
-        Ok(())
+        let done = self.handed.joined.as_ref().is_some_and(|j| j.set(vk, general, down));
+        if (!down || !done) && !self.handed.keys.iter().any(|k| self::general(k.1).is_some()) {
+            self.handed.joined = None;
+        }
+        if down && !done { Err(OVER.into()) } else { Ok(()) }
     }
 
     /// What is held in one control: which, where the button went down, and
@@ -505,9 +514,7 @@ impl Windows {
         if self.handed.dragged.take().is_some() {
             self.owe();
         }
-        if let Some(other) = self.handed.joined.take() {
-            let _ = unsafe { AttachThreadInput(GetCurrentThreadId(), other, false) };
-        }
+        self.handed.joined = None;
     }
 
     // ── What a control does that UI Automation leaves half done ─────────

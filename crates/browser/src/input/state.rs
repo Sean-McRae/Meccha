@@ -15,11 +15,18 @@ use super::super::daemon_state::DaemonState;
 use super::super::session::BrowserInstance;
 use super::super::traits::ActionCtx;
 use super::num::PyNum;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default)]
 struct Inner {
     owner: Weak<BrowserInstance>,
+    /// Each agent has its own.
+    of: HashMap<String, Hands>,
+}
+
+#[derive(Default)]
+struct Hands {
     /// Where the last raw mouse action left the
     /// dispatched cursor (`None` until the first one).
     mouse_pos: Option<(PyNum, PyNum)>,
@@ -32,7 +39,7 @@ struct Inner {
 pub struct InputState(Mutex<Inner>);
 
 impl InputState {
-    fn with<T>(&self, inst: &Arc<BrowserInstance>, f: impl FnOnce(&mut Inner) -> T) -> T {
+    fn with<T>(&self, inst: &Arc<BrowserInstance>, f: impl FnOnce(&mut Hands) -> T) -> T {
         let mut g = self.0.lock().unwrap();
         if !std::ptr::eq(g.owner.as_ptr(), Arc::as_ptr(inst)) {
             *g = Inner {
@@ -40,7 +47,7 @@ impl InputState {
                 ..Default::default()
             };
         }
-        f(&mut g)
+        f(g.of.entry(inst.cdp().together().whose_turn()).or_default())
     }
 }
 
@@ -66,9 +73,4 @@ pub fn held_mods(ctx: &ActionCtx) -> i64 {
 /// `browser_session._meccha_held_mods = bits`.
 pub fn set_held_mods(ctx: &ActionCtx, bits: i64) {
     input_state(&ctx.state).with(&ctx.instance, |s| s.held_mods = bits);
-}
-
-/// The held modifiers of `instance` (for a daemon-side reader).
-pub fn held_mods_for(state: &DaemonState, instance: &Arc<BrowserInstance>) -> i64 {
-    input_state(state).with(instance, |s| s.held_mods)
 }

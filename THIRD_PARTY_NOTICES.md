@@ -34,43 +34,11 @@ SOFTWARE.
 
 `crates/browser/src/capture/aileron_subset.ttf` is a subset of the Aileron typeface by Sora Sagano, dedicated to the public domain (CC0 1.0).
 
-## sonora
+## ptts and xn
 
-To take what the computer plays out of what the microphone hears (built in, and switched off in this version) there is [sonora](https://github.com/dignifiedquire/sonora) 0.3.0, a Rust port of the audio processing of [WebRTC](https://webrtc.org).
+Meccha's own voice runs on [ptts](https://github.com/gradium-ai/xn-ptts) 0.10.2 and [xn](https://github.com/gradium-ai/xn) 0.2.17 by Gradium, licensed MIT or Apache-2.0; Meccha uses them under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).
 
-```
-Copyright (c) 2011, The WebRTC Project Authors. All rights reserved.
-Copyright (c) 2016, Arun Raghavan and contributors. All rights reserved.
-Copyright (c) 2026, dignifiedquire. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-  * Redistributions of source code must retain the above copyright
-    notice, this list of conditions and the following disclaimer.
-
-  * Redistributions in binary form must reproduce the above copyright
-    notice, this list of conditions and the following disclaimer in
-    the documentation and/or other materials provided with the
-    distribution.
-
-  * Neither the name of Google nor the names of its contributors may
-    be used to endorse or promote products derived from this software
-    without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
+The voice itself is not part of Meccha. It is downloaded when a person agrees to it: the model [phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en) and 30 English voices of [phonon-voices](https://huggingface.co/gradium/phonon-voices) by Gradium, both published under the Apache License, Version 2.0. The pages do not say who the speakers are. The page of the model asks not to use it to impersonate a real person, to deceive listeners about who is speaking or to clone a voice without the speaker's consent, and to tell listeners when speech is synthetic where that matters.
 
 ## Desktop app
 

@@ -8,7 +8,8 @@
 //!
 //! `~word` is a word the engine is unsure of; `heard>meant` is shown as
 //! `heard` until it settles. Directions: `[pause:SECONDS]`, `[muted]`,
-//! `[halt]` (a silence that may be the end) and `[said]` (the end of one thing said), both in voice mode, `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
+//! `[halt]` (a silence that may be the end) and `[said]` (the end of one thing said) and `[over]` (what
+//! follows is said over Meccha's own voice), all in voice mode, `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
 //! `[none]` (no microphone), `[download:MB]`, `[download-fails]`,
 //! `[opening:SECONDS]`, `[finishing:SECONDS]`.
 
@@ -80,6 +81,7 @@ pub(super) fn script(text: &str) -> crate::voice::script::Script {
                     words.clear();
                     settled = 0;
                 }
+                "over" => steps.push(Step::CutsIn),
                 "muted" => steps.push(notice(NoticeKind::Silent, "Your microphone is muted · unmute it in the sound settings")),
                 "quiet" => steps.push(notice(NoticeKind::TooQuiet, "You are hard to hear · move closer to the microphone")),
                 "clipping" => steps.push(notice(NoticeKind::Clipping, "Too loud, the sound is cut off · move back or lower the input level")),

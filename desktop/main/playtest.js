@@ -25,8 +25,9 @@ const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
 const { crew } = require('./playtest-crew.js');
 const { web } = require('./playtest-web.js');
-const { memory } = require('./playtest-memory.js');
+const { memory, clearing } = require('./playtest-memory.js');
 const { voice } = require('./playtest-voice.js');
+const { everly } = require('./playtest-everly.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
 
@@ -265,13 +266,15 @@ async function run(win) {
       else await withScriptedModel(t);
       await updateFlow(t);
     }
-    if (!realModel && part('walk')) await walk(t);
+    if (!realModel && part('walk')) await walk({ ...t, standIn });
+    if (!realModel && !standIn && part('walk')) await clearing(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && part('web')) await web({ ...t, standIn, configure: (more) => configure(scripted(), more) });
+    if (!realModel && part('everly')) await everly(t);
     if (!realModel && playtestPart === 'memory') await memory(t);
     if (!realModel && playtestPart === 'voice') await voice(t);
     // Needs a start of its own, with nothing saved.

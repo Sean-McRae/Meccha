@@ -493,7 +493,7 @@ export function agentsOf(calls) {
     };
     const id = agent.session;
     if (id) byId.set(id, agent);
-    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
+    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^(?:The person|Another agent) wrote to you while/.test(result)) {
       // Background helpers end with the reply that started them.
       const state = str((call.msg.agents || {})[id]);
       agent.status = call.msg.done ? (call.msg.stopped ? 'stopped' : 'ok') : state === 'queued' ? 'queued' : 'running';
@@ -623,6 +623,43 @@ export function listeningOf(chat) {
   if (said && !names.includes(said)) names.push(said);
   return names.length ? { names, what: what || '' } : null;
 }
+
+/**
+ * What Meccha watches along just now: { names, what }, else null. The camera
+ * has a sign of its own (camera.js), so it is asked for by itself.
+ */
+export function watchingOf(chat, camera = false) {
+  const all = ((chat && chat.live && chat.live.watching) || []).filter((w) => !!w.camera === camera);
+  if (!all.length) return null;
+  const once = (list) => [...new Set(list.map(oneLine).filter(Boolean))];
+  const cost = all.reduce((sum, w) => sum + (Number(w.tokens_a_minute) || 0), 0);
+  const to = once(all.map((w) => w.to));
+  const unseen = all.filter((w) => w.unseen).map((w) => (all.length > 1 ? `${w.name}: ${w.unseen}` : w.unseen));
+  return {
+    names: once(all.map((w) => w.name)),
+    what: [...once(unseen), to.length && `Small pictures go to ${to.join(', ')}`, cost && `about ${cost.toLocaleString('en-US')} tokens a minute`].filter(Boolean).join(' · ').replace(/^./, (c) => c.toUpperCase()),
+  };
+}
+
+/**
+ * Those that can be ended one by one: [{ id, name }], when more than one thing
+ * is watched. The camera has a button of its own; an older program names no ids.
+ */
+export function watchedApart(chat) {
+  const all = (chat && chat.live && chat.live.watching) || [];
+  return all.length > 1 ? all.filter((w) => !w.camera && Number.isSafeInteger(w.id)).map((w) => ({ id: w.id, name: oneLine(w.name) })) : [];
+}
+
+/** What Meccha films just now: { names, what: the files }, else null. */
+export function recordingOf(chat) {
+  const all = (chat && chat.live && chat.live.recording) || [];
+  if (!all.length) return null;
+  const once = (list) => [...new Set(list.map(oneLine).filter(Boolean))];
+  return { names: once(all.map((r) => r.name)), what: once(all.map((r) => String(r.to || '').split(/[\\/]/).pop())).join(' · ') };
+}
+
+/** Meccha hears, sees or films something along: this goes on between replies too. */
+export const isAlong = (chat) => !!(listeningOf(chat) || watchingOf(chat) || watchingOf(chat, true) || recordingOf(chat));
 
 /** { share: 0..1, used, window } or null. */
 export function contextOf(live) {

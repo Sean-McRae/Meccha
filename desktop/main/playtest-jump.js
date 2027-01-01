@@ -74,9 +74,10 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
     await wait(i * 25);
     await js(`(async () => { const m = window.__meccha; await Promise.all([m.engine.send(${JSON.stringify(text)}, { when: ${i % 2 ? `'now'` : `'next'`} }), new Promise((r) => setTimeout(r, ${i % 3} * 4)).then(() => { const c = m.currentChat(); const q = c.queue[0]; return q && Promise.all([m.engine.interruptWith(c.id, q.id), m.engine.interruptWith(c.id, q.id)]); })]); return 1; })()`);
     const over = await until(`m.idle() && !chat.queue.length && m.replyText().includes('NEXT-OK')`, 20000);
-    if (!over || (await times(text)) !== 1) wrong = { i, over, chat: await get('chat') };
+    const reached = model.requests.some((r) => r.whole.includes(text));
+    if (!over || !reached || (await times(text)) !== 1) wrong = { i, over, reached, chat: await get('chat') };
   }
-  check('whatever the moment, it is there once and answered', !wrong, wrong);
+  check('whatever the moment, it is there once, reaches the model and is answered', !wrong, wrong);
 
   // The program ends by itself while messages wait.
   await call('createChat');
@@ -87,6 +88,41 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   breakDown(await get('chat.id'));
   await js(`(() => { const c = window.__meccha.currentChat(); window.__meccha.engine.interruptWith(c.id, c.queue[0].id); return 1; })()`);
   check('a program that ended is started again for it', (await until(`m.idle() && !chat.queue.length && m.replyText().includes('HELLO-OK')`, 25000)) && (await times('PLAY: hello')) === 1, await get('chat'));
+
+  // Stopped before the model had it: a hook of the person's takes its time before each message.
+  const mind = path.join(project(), '..', 'mind');
+  fs.mkdirSync(mind, { recursive: true });
+  const [hold, begun] = ['hold', 'begun'].map((name) => path.join(mind, name));
+  fs.writeFileSync(hold, '');
+  fs.writeFileSync(path.join(mind, 'hook.js'), "const fs = require('fs');\nfs.writeFileSync('begun', '');\nconst look = () => fs.existsSync('hold') && setTimeout(look, 50);\nlook();\n");
+  const files = ['sea.txt', 'two boats.txt'].map((name) => path.join(mind, name));
+  for (const file of files) fs.writeFileSync(file, 'The boats leave at six.\n');
+  const hooks = path.join(process.env.MECCHA_CONFIG_DIR, 'settings.json');
+  fs.writeFileSync(hooks, JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node hook.js' }] }] } }));
+  // Nobody set it in Meccha, so it counts only once the person has said yes to it.
+  await call('engine.send', '/security settings');
+  await until(`document.querySelector('.ask-option')`, 10000);
+  await shot('jump-6-new-in-the-settings');
+  await js(`(() => { const b = [...document.querySelectorAll('.ask-option')].find((x) => x.textContent.includes('Take them')); if (b) b.click(); return 1; })()`);
+  check('a hook from elsewhere is asked about, and taken with a yes', await until(`m.idle() && !chat.asks.length && last.role === 'command' && last.done && /Taken/.test(last.markdown)`, 10000), await get('[last, chat.asks]'));
+  await call('openWorkspace', mind); // the program reads its hooks as it starts
+  await call('createChat');
+  const before = model.requests.length;
+  const inBox = `({ text: document.querySelector('#composer textarea').value, files: [...document.querySelectorAll('.composer-files [role=listitem]')].map((x) => x.textContent) })`;
+  await call('engine.send', 'PLAY: hello, and look at both', { attachments: files.map((file) => ({ path: file, name: path.basename(file), kind: 'file' })) });
+  for (let i = 0; i < 200 && !fs.existsSync(begun); i += 1) await wait(50);
+  await js(`[...document.querySelectorAll('#composer button')].find((b) => b.dataset.tip === 'Stop the reply').click(); 1`);
+  const back = await until(`m.idle() && !chat.messages.length && document.querySelector('#composer textarea').value === 'PLAY: hello, and look at both'`, 10000);
+  const box = await js(inBox);
+  check('stopped before the model had it, a message is in the box again with its files, and not in the chat', back && box.files.length === 2 && files.every((file, i) => box.files[i].includes(path.basename(file))) && model.requests.length === before, [box, await get('chat')]);
+  await shot('jump-7-back-in-the-box');
+  fs.rmSync(hold);
+  await js(`[...document.querySelectorAll('#composer button')].find((b) => /^Send/.test(b.dataset.tip || b.getAttribute('aria-label') || '')).click(); 1`);
+  const went = await until(`m.idle() && m.replyText().includes('HELLO-OK')`, 20000);
+  const heard = model.requests.slice(before).filter((r) => r.ask.includes('PLAY: hello, and look at both'));
+  check('and goes out from there once, with both', went && heard.length > 0 && files.every((file) => heard.at(-1).ask.includes(path.basename(file))) && heard.at(-1).ask.split('and look at both').length === 2 && (await get(`chat.messages.length === 2 && chat.messages[0].attachments.length === 2`)), [heard.map((r) => r.ask), await get('chat')]);
+  fs.rmSync(hooks);
+  await call('openWorkspace', project());
   if (!standIn) return;
 
   // A step that does not listen.

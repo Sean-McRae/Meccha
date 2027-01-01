@@ -134,7 +134,7 @@ struct Eyes {
 
 /// Calls that make or change things.
 pub(crate) fn works(name: &str) -> bool {
-    matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit" | "Bash" | "Script" | "Repl" | "Terminal" | "Agent" | "AgentWait" | "Paint" | "Generate") || name.starts_with("mcp__")
+    matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit" | "Bash" | "Script" | "Repl" | "Terminal" | "Agent" | "AgentWait" | "Paint" | "Mark" | "Record" | "Generate") || name.starts_with("mcp__")
 }
 
 /// A page's address without the port, which changes with every server

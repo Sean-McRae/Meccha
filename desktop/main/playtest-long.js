@@ -78,12 +78,22 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
     requestAnimationFrame(tick);
   })`);
   const said = ({ frames, blank, jumps }) => ({ typical: Math.round(middle(frames) * 10) / 10, slow: Math.round(share(frames, 0.99) * 10) / 10, worst: Math.round(Math.max(...frames)), late: frames.filter((f) => f > 34).length, of: frames.length, blank, jumps });
+  // What this machine manages with a page of nothing but words: some draw only every other frame.
+  at.plain = said(await js(`new Promise((resolve) => {
+    const page = document.createElement('div');
+    page.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto;background:#fff;color:#000';
+    for (let i = 0; i < 600; i += 1) page.append(Object.assign(document.createElement('p'), { textContent: 'The boats leave at six and come back at nine. '.repeat(4) }));
+    document.body.append(page);
+    const frames = []; let last = performance.now();
+    const tick = (now) => { frames.push(now - last); last = now; page.scrollTop += 60; if (frames.length > 200) { page.remove(); resolve({ frames: frames.slice(1), blank: 0 }); } else requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  })`));
   await open();
   at.wheel = said(await roll(-120, 400));
   at.fast = said(await roll(-2500, 200));
   at.back = said(await roll(4000, 200));
   at.scrolled = await held();
-  console.log('Scrolling (ms a frame):', JSON.stringify({ wheel: at.wheel, fast: at.fast, back: at.back }), JSON.stringify(at.scrolled));
+  console.log('Scrolling (ms a frame):', JSON.stringify({ plain: at.plain, wheel: at.wheel, fast: at.fast, back: at.back }), JSON.stringify(at.scrolled));
 
   // Writing in it: the frames while a reply is written, and what is held after more of them.
   await open();
@@ -102,7 +112,8 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   check('two thousand messages open at once', middle(at.open) < 400, at.open);
   // Jumps count for the wheel only: the other two move by more than a screen, so nothing seen before is still there to compare.
   check('they scroll without a gap or a jump', ['wheel', 'fast', 'back'].every((n) => !at[n].blank) && !at.wheel.jumps, at);
-  check('and smoothly, also while a reply is written', at.wheel.typical < 25 && at.wheel.slow < 70 && at.writing.typical < 25 && at.writing.slow < 70, [at.wheel, at.writing]);
+  const pace = Math.max(25, at.plain.typical * 1.2);
+  check('and smoothly, also while a reply is written', at.wheel.typical < pace && at.wheel.slow < 70 && at.writing.typical < pace && at.writing.slow < 70, [at.plain, at.wheel, at.writing]);
   check('only what is near the screen is held', at.scrolled.nodes < 25000 && at.after.nodes < 25000 && at.after.page - at.empty.page < 250, at);
 
   // Nothing of it is out of reach.

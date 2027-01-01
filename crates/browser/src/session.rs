@@ -63,6 +63,10 @@ pub struct TargetInfo {
     pub ready: bool,
     /// The renderer crashed (`Inspector.targetCrashed`).
     pub crashed: bool,
+    /// Chrome says when it closes, as of every tab and frame. Of a worker,
+    /// or a window of Chrome's own, only the end of our session is told.
+    #[serde(skip)]
+    pub(crate) listed: bool,
 }
 
 impl TargetInfo {
@@ -90,6 +94,7 @@ impl TargetInfo {
             parent_session_id: None,
             ready: false,
             crashed: false,
+            listed: false,
         })
     }
 
@@ -194,6 +199,31 @@ impl TargetRegistry {
         order.iter().filter_map(|id| targets.get(id).cloned()).collect()
     }
 
+    /// What Chrome says a target is now, and whether it is a new one.
+    fn told(&self, info: TargetInfo, new: bool) {
+        self.update(|m| match m.get_mut(&info.target_id) {
+            Some(t) => {
+                t.merge_cdp(info);
+                t.listed |= new;
+            }
+            None if new => drop(m.insert(info.target_id.clone(), TargetInfo { listed: true, ..info })),
+            // One that is gone.
+            None => {}
+        });
+    }
+
+    /// A session ended. Nothing more is heard of a target that is not listed:
+    /// kept, it would be taken for a tab whose short name is the same.
+    fn detached(&self, session_id: &str) {
+        self.update(|m| {
+            m.retain(|_, t| t.listed || t.session_id.as_deref() != Some(session_id));
+            for t in m.values_mut().filter(|t| t.session_id.as_deref() == Some(session_id)) {
+                t.session_id = None;
+                t.ready = false;
+            }
+        });
+    }
+
     fn update(&self, f: impl FnOnce(&mut HashMap<String, TargetInfo>)) {
         {
             let mut targets = self.targets.lock().unwrap();
@@ -218,12 +248,15 @@ impl TargetRegistry {
     ) -> Option<TargetInfo> {
         let mut rx = self.version.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut known = false;
         loop {
             rx.borrow_and_update();
-            if let Some(t) = self.get(target_id) {
-                if pred(&t) {
-                    return Some(t);
-                }
+            match self.get(target_id) {
+                Some(t) if pred(&t) => return Some(t),
+                Some(_) => known = true,
+                // It closed: no session of it comes any more.
+                None if known => return None,
+                None => {}
             }
             if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
                 return None;
@@ -299,12 +332,7 @@ async fn target_manager(
                             url: info.url.clone(),
                         });
                     }
-                    registry.update(|m| match m.get_mut(&info.target_id) {
-                        Some(t) => t.merge_cdp(info),
-                        None => {
-                            m.insert(info.target_id.clone(), info);
-                        }
-                    });
+                    registry.told(info, ev.method == "Target.targetCreated");
                 }
             }
             "Target.targetDestroyed" => {
@@ -357,14 +385,7 @@ async fn target_manager(
             }
             "Target.detachedFromTarget" => {
                 if let Some(sid) = p.get("sessionId").and_then(Value::as_str) {
-                    registry.update(|m| {
-                        for t in m.values_mut() {
-                            if t.session_id.as_deref() == Some(sid) {
-                                t.session_id = None;
-                                t.ready = false;
-                            }
-                        }
-                    });
+                    registry.detached(sid);
                 }
             }
             "Inspector.targetCrashed" => {
@@ -678,6 +699,16 @@ impl BrowserInstance {
         if let Some(stand) = stand.clone() {
             cdp.on_input(move || stand.acts());
         }
+        let tabs = Arc::downgrade(&registry);
+        cdp.tabs_by(move |session| {
+            let tabs = tabs.upgrade()?;
+            let mut target = tabs.by_session(session)?;
+            // A frame of another process hangs on the page it is in.
+            while !target.is_page() {
+                target = tabs.by_session(target.parent_session_id.as_deref()?)?;
+            }
+            Some(target.target_id)
+        });
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
             pid,
@@ -907,10 +938,11 @@ impl BrowserInstance {
         self.headless
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
-    /// The cursor drawn over the window; `None` without one to draw on, or
+    /// The cursor drawn over the window, that of the agent whose turn it is;
+    /// `None` without one to draw on, or
     /// when it is turned off.
-    pub fn cursor(&self) -> Option<&Arc<Cursor>> {
-        self.cursor.as_ref()
+    pub fn cursor(&self) -> Option<Arc<Cursor>> {
+        self.cursor.as_ref().map(Cursor::mine)
     }
     pub fn version(&self) -> &Value {
         &self.version
@@ -1006,6 +1038,19 @@ impl BrowserInstance {
                 target_id: target_id.into(),
                 reason: "attachToTarget returned no session".into(),
             })
+    }
+
+    /// A session beside the one the tab has, for live pictures of one's own. The
+    /// tab keeps its session, also when this one ends, and nothing is set up
+    /// or started in it. Attached with [`Self::attach`] it would take its place.
+    pub async fn attach_beside(&self, target_id: &str) -> Result<SessionId> {
+        self.registry.expect_guest(target_id);
+        let session = self.attach(target_id).await;
+        if session.is_err() {
+            // None will come.
+            self.registry.is_guest(target_id);
+        }
+        session
     }
 
     /// A place of its own in this browser: its tabs share no cookies, storage
@@ -1129,9 +1174,19 @@ impl BrowserInstance {
         self.page(&target_id).await
     }
 
+    /// An error where a target is closed. One the events have not told of may
+    /// be new: Chrome is asked.
+    async fn is_there(&self, target_id: &str) -> Result<()> {
+        if self.registry.get(target_id).is_some() || self.refresh_targets().await?.iter().any(|t| t.target_id == target_id) {
+            return Ok(());
+        }
+        Err(BrowserError::TargetGone { target_id: target_id.into(), reason: "no such target".into() })
+    }
+
     /// A [`Page`] for an existing page target, once attached and prepared.
     pub async fn page(self: &Arc<Self>, target_id: &str) -> Result<Page> {
         self.ensure_alive()?;
+        self.is_there(target_id).await?;
         let ready = self
             .registry
             .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
@@ -1139,17 +1194,8 @@ impl BrowserInstance {
         let info = match ready {
             Some(t) => t,
             None => {
+                self.is_there(target_id).await?;
                 // Not auto-attached (or slow): attach explicitly.
-                let known = self.registry.get(target_id);
-                if known.is_none() {
-                    let all = self.refresh_targets().await?;
-                    if !all.iter().any(|t| t.target_id == target_id) {
-                        return Err(BrowserError::TargetGone {
-                            target_id: target_id.into(),
-                            reason: "no such target".into(),
-                        });
-                    }
-                }
                 self.attach(target_id).await?;
                 self.registry
                     .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
@@ -1807,6 +1853,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BrowserError::Js { ref text, .. } if text.starts_with("Error: boom")));
+    }
+
+    #[test]
+    fn of_what_is_gone_nothing_is_kept() {
+        let registry = TargetRegistry::default();
+        let info = |id: &str, kind: &str| TargetInfo::from_cdp(&json!({"targetId": id, "type": kind})).unwrap();
+        let attached = |id: &str, kind: &str| {
+            registry.update(|m| m.entry(id.into()).or_insert(info(id, kind)).session_id = Some(format!("to {id}")));
+        };
+        registry.told(info("tab", "page"), true);
+        for (id, kind) in [("tab", "page"), ("worker", "service_worker"), ("popup", "browser_ui")] {
+            attached(id, kind);
+        }
+        // Chrome calls a window of its own a page once it closes.
+        registry.told(info("popup", "page"), false);
+        for id in ["worker", "popup", "tab"] {
+            registry.detached(&format!("to {id}"));
+        }
+        registry.told(info("popup", "page"), false);
+        let left = registry.snapshot();
+        assert_eq!(left.iter().map(|t| (t.target_id.as_str(), &t.session_id)).collect::<Vec<_>>(), [("tab", &None)]);
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_tab_that_closed() {
+        let registry = Arc::new(TargetRegistry::default());
+        let tab = TargetInfo::from_cdp(&json!({"targetId": "T", "type": "page"})).unwrap();
+        let wait = |registry: Arc<TargetRegistry>| async move {
+            let t0 = Instant::now();
+            (registry.wait_for("T", ATTACH_WAIT, |t| t.ready).await.is_some(), t0.elapsed() < ATTACH_WAIT / 3)
+        };
+        // Its session goes first, then the tab.
+        registry.update(|m| drop(m.insert("T".into(), tab.clone())));
+        let closes = registry.clone();
+        let (said, ()) = tokio::join!(wait(registry.clone()), async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            closes.update(|m| drop(m.remove("T")));
+        });
+        assert_eq!(said, (false, true));
+        // A new one is told of a little later.
+        let opens = registry.clone();
+        let (said, ()) = tokio::join!(wait(registry.clone()), async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            opens.update(|m| drop(m.insert("T".into(), TargetInfo { ready: true, ..tab })));
+        });
+        assert_eq!(said, (true, true));
     }
 
     #[test]

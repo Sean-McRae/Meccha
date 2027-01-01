@@ -27,6 +27,13 @@ each leaf remembering the layer that set it:
    `effort` (or `MECCHA_EFFORT`, or `--effort` for one run) and a
    free-form `provider.profile` patch
 
+Sampling has one step more, off until it is switched on
+(`"provider": {"profile": {"sampling": {"follow_server": true}}}`): what the
+server reports for the model (`/props`, `/api/show`, or a `temperature` in the
+model list) then goes before layers 1 to 3 and after 6 and 7, value by value.
+A greedy report is not used, and Meccha's own values are sent. No report, or
+one with a value that cannot be, changes nothing. `doctor --model` shows it.
+
 Sections: `limits`, `reasoning`, `effort`, `sampling`, `request`,
 `messages`, `calls`, `cache`, `speed`, `errors`, and two extension
 sections other modules own: `tools` (per-model tool profile: `tier` and
@@ -110,7 +117,7 @@ too; only when chosen), `standard` (the extension tools such as Terminal,
 Monitor, Script and Repl wait), `compact` (also rarely used named tools and
 any tool heavier than 2,000 tokens), `lean` (only the lean core up front:
 Read, Write, Edit, Bash, BashOutput, TaskStop, Glob, Grep, WebFetch,
-WebSearch, Agent, AgentWait, TodoWrite, GoalUpdate, AskUserQuestion, Skill,
+WebSearch, Agent, AgentWait, Tell, TodoWrite, GoalUpdate, AskUserQuestion, Skill,
 ToolSearch, plan mode, Wait, Board) and `minimal` (Read, Write, Edit, Bash,
 Glob, Grep, TodoWrite, ToolSearch). Every tier sends more than 12 connected
 MCP tools through ToolSearch too.

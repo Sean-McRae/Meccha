@@ -91,6 +91,9 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     if live {
         crate::live::turn_begins();
     }
+    // Theirs to have back, should it not come to the model.
+    let theirs = agent.typed.as_deref().or(agent.polish_original.as_deref()).unwrap_or(prompt).trim().to_string();
+    agent.took_prompt = false;
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: if live { OutputFormat::StreamJson } else { OutputFormat::Text },
@@ -148,12 +151,18 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         if interrupted {
             agent.state.account.broken_off();
         }
+        let unsent = interrupted && !agent.took_prompt && !theirs.is_empty();
+        if unsent && live {
+            crate::live::draft(&theirs);
+        } else if unsent {
+            set_composer_draft(theirs);
+        }
         if let Some(ends) = ends {
             // The last word of the turn, should it not have come to it. One
             // counts.
             let end = end.unwrap_or_else(|| {
                 let account = agent.state.account.take();
-                crate::agent::TurnResult { account, ..crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false) }
+                crate::agent::TurnResult { account, ..crate::agent::TurnResult::new(&crate::live::session(), if unsent { "not_sent" } else { "interrupted" }, false) }
             });
             let _ = ends.send(AgentEvent::Result(end));
         }
@@ -793,6 +802,11 @@ impl Repl {
                     }
                     continue;
                 }
+                Some(Asked::StopWatching) => {
+                    crate::tools::watch::stop(&self.agent.session_id);
+                    crate::tools::record::stop(&self.agent.session_id);
+                    continue;
+                }
                 Some(Asked::Transcript) => "/transcript",
                 Some(Asked::Agents) => "/subagents",
                 // Said at the top of the loop.
@@ -883,6 +897,10 @@ impl Repl {
 
     /// What the prompt offers and says when it opens.
     fn prepare_prompt(&mut self) {
+        // One that was stopped before the model had it.
+        if let Some(draft) = take_composer_draft() {
+            self.give_back(&draft);
+        }
         let agent = &self.agent;
         publish_mode(agent);
         publish_commands(&all_slash_entries(agent));
@@ -991,8 +1009,20 @@ impl Repl {
         false
     }
 
+    /// Told to stop before its turn began: then `line` is given back.
+    fn stopped_before(&self, line: &str) -> bool {
+        let stopped = crate::live::on() && crate::live::waiting::stopped();
+        if stopped {
+            self.give_back(line);
+        }
+        stopped
+    }
+
     /// Give a message to the agent and let it work.
     async fn send(&mut self, line: &str, typed: bool) {
+        if self.stopped_before(line) {
+            return;
+        }
         let (color, verbose) = (self.color, self.verbose);
         let expanded = expand_pastes(line);
         let text = expanded.trim();
@@ -1045,9 +1075,8 @@ impl Repl {
                 return;
             }
         };
-        if crate::live::on() && crate::live::waiting::stopped() {
+        if self.stopped_before(line) {
             self.agent.polish_original = None;
-            self.give_back(line);
             return;
         }
         crate::pace::mark("worded");

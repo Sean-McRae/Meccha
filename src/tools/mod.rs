@@ -12,6 +12,7 @@ pub mod find;
 pub mod fs_tools;
 pub mod generate;
 pub mod listen;
+pub mod mark;
 pub mod monitor;
 pub mod names;
 mod office;
@@ -20,6 +21,7 @@ pub mod pages;
 pub mod picture;
 pub mod readers;
 pub mod ready;
+pub mod record;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -29,6 +31,7 @@ pub mod shell;
 pub mod so_far;
 pub mod solid;
 pub mod stops;
+pub mod tell;
 pub mod terminal;
 pub mod watch;
 pub mod web;
@@ -306,6 +309,10 @@ pub struct SubagentRecord {
     /// Directory holding the subagent's saved `messages.json` once it ends.
     #[serde(default)]
     pub session_dir: String,
+    /// What the other agents called it (`tools::tell`); empty for one they
+    /// could not write to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub called: String,
 }
 
 fn elapsed_since(started_at: &str) -> u64 {
@@ -395,6 +402,8 @@ pub struct AppState {
     pub security: crate::security::SessionSecurity,
     /// What the person wants kept to, for every agent of the session.
     pub rules: crate::rules::Register,
+    /// Whether the person wants their camera open in this session.
+    pub camera: watch::Yes,
     /// The web of what this work knows (`crate::brain`).
     pub brain: crate::brain::facts::Open,
     /// What may be attacked in this session (`crate::scope`).
@@ -447,6 +456,7 @@ impl Default for AppState {
             security: crate::security::SessionSecurity::default(),
             brain: Default::default(),
             rules: Default::default(),
+            camera: Default::default(),
             scope: Default::default(),
         }
     }
@@ -792,6 +802,10 @@ impl ToolContext {
     pub fn unattended_mission(&self) -> bool {
         let mission = self.state.mission.lock().unwrap_or_else(|p| p.into_inner());
         mission.as_ref().filter(|m| m.is_live()).is_some_and(|m| self.runtime.unattended || m.ext.unattended)
+    }
+    /// A helper that judges, and is told nothing that others concluded.
+    pub fn judges_alone(&self) -> bool {
+        self.depth > 0 && self.state.org.judges_alone(&self.session_id)
     }
 }
 
@@ -1260,6 +1274,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
     let writing = crate::abilities::before(ctx, name, &run);
+    let for_all = (name == "Bash").then(|| crate::abilities::for_all(ctx));
     let taken = crate::reason::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
@@ -1267,6 +1282,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     if name == "Bash" {
         crate::security::rewind::after_bash(ctx);
         outcome.output.extend(crate::abilities::strangers(ctx));
+    }
+    if let Some(before) = for_all {
+        outcome.output.push_str(&crate::abilities::came(ctx, &before));
     }
     if let Some(writing) = writing.filter(|_| !outcome.is_error) {
         outcome.output.push_str(&writing.done(ctx));
@@ -1357,6 +1375,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
+        tell::TOOL => tell::tell(ctx, &value).await,
         "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value).await,
@@ -2000,6 +2019,8 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = crate::skill_text::skill(ctx, &skill, args).await;
     if let Some(caution) = crate::skill_record::caution(ctx, &skill) {
         out.insert_str(0, &caution);
+        // What is written after it may say what the web said.
+        ctx.state.memory.taint();
     }
     crate::abilities::opened(&ctx.runtime, &skill);
     // The skill a plugin is named after stands for all of it.
@@ -2180,7 +2201,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebFetch",
-            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. Prefer it to curl or wget for reading pages: it returns the readable text instead of raw markup, only the sections relevant to prompt on large pages, PDFs as text, and repeats from the cache. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing). The address of a picture shows it and saves it.",
+            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. Prefer it to curl or wget for reading pages. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing). The address of a picture shows it and saves it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2198,7 +2219,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains (youtube.com, github.com, any other) is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
+            "Search the whole web: ordinary search pages in a browser of its own, search services and open archives; the first usable list, with title, URL, snippet and date. A site named in allowed_domains is searched itself. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Use short, broad queries first, then narrow, in the words a page on the subject would use. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both). With pictures, you also see what the pages show: when how something looks matters, look.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2212,7 +2233,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Agent",
-            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel, and read-only tool batches run concurrently. Spawn as many subagents as are useful, including hundreds or thousands at once: there is no limit on how many you spawn or queue. Only the number that talk to the model at once is limited by measured throughput (stated below), and the rest queue automatically, first come first served. While you wait for your own subagents your working slot is lent to them, so delegating never blocks progress: to get work done first, spawn the agent and wait for it. With run_in_background=true the call returns an agent id immediately and you keep working; the report arrives later as an <agent-report> message (AgentWait blocks for it, TaskStop cancels it). Your turn does not end while your background agents still run. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            "Start an agent that works beside you: on a part, or on the same question from another side. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one message run in parallel. Start as many as are useful, hundreds or thousands at once; those over the measured limit (stated below) queue by themselves. While you wait for your own, your working slot is lent to them: to get work done first, start the agent and wait for it. With run_in_background=true the call returns an agent id immediately and you keep working; the report arrives later as an <agent-report> message (AgentWait blocks for it, TaskStop cancels it). Your turn does not end while your background agents still run. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2241,6 +2262,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 }
             }),
         ),
+        tell::tool_def(),
         ToolDef::new(
             "TodoWrite",
             "Replace the session todo list. Keep exactly one item in_progress when working. Meccha looks up each item's search before the step begins.",
@@ -2537,6 +2559,7 @@ pub(crate) mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         }
     }
 
@@ -2658,6 +2681,9 @@ pub(crate) mod tests {
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
+            theirs: String::new(),
+            parts: vec![],
+            read_at: crate::memory::clear::now(),
             memory_files: vec![],
             skills: BTreeMap::new(),
             commands: BTreeMap::new(),

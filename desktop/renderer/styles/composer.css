@@ -749,6 +749,20 @@
   font-size: var(--fs-small);
 }
 
+/* Several at once: each can end alone. */
+.control-each {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.control-one {
+  max-width: 100%;
+}
+
 .notice.away {
   padding-right: 8px;
 }

@@ -81,6 +81,7 @@ function remember(message) {
 const tasks = new Map(); // id -> { id, command, status, tail, proc }
 const agents = new Map();
 const more = { todos: [], mission: null, listening: [] }; // what a script sets
+let filmed = null; // what is being filmed; the recorded sessions are from before there was such a thing
 const rules = new Set(); // "don't ask again" for this session
 const trusted = () => !fs.existsSync(path.join(options.cwd, '.meccha')) || Object.keys((() => {
   try {
@@ -106,6 +107,7 @@ const stateNow = () => ({
   title: options.title || (messages.find((m) => m.said) || { said: null }).said,
   trust: trusted() ? 'trusted' : 'restricted',
   ...more,
+  ...(filmed ? { recording: filmed } : {}),
 });
 let due = null;
 /** On any change, at most five a second. */
@@ -373,6 +375,18 @@ const TOOLS = {
     state();
     return 'Noted.';
   },
+  async Record(input) {
+    if (input.do === 'end') {
+      const [film] = filmed || [];
+      filmed = [];
+      state();
+      return film ? `The film is finished: ${film.to}` : 'Nothing is recorded.';
+    }
+    if (input.do !== 'begin') return 'The next chapter began.';
+    filmed = [{ name: input.of, to: path.resolve(options.cwd, input.to), goes_on: !!input.goes_on }];
+    state();
+    return `Recording ${input.of} into ${input.to}.`;
+  },
   async Computer(input, id) {
     if (input.action === 'listen') {
       const answer = await ask({ kind: 'permission', tool: 'Computer', tool_use_id: id, input, title: `Listen to ${input.program}`, warnings: [], said: null, reason: '', allow: 'Yes', always: null, deny: 'No' });
@@ -410,7 +424,13 @@ async function model(request) {
 let turn = null; // { id, stopped, stop(), onStop(fn) }
 const waiting = []; // { id, text, files, when, why? }
 const tellQueue = () => say({ type: 'queue', ids: waiting.map((m) => m.id) });
-const words = (m) => [m.text, ...(m.files || []).map((f) => `@${f}`)].filter(Boolean).join('\n');
+// As the program names files: on one line, from the folder it works in.
+const named = (file) => {
+  const near = path.relative(options.cwd, file);
+  const shown = near.startsWith('..') || path.isAbsolute(near) ? file : near;
+  return /\s/.test(shown) ? `"${shown}"` : `@${shown}`;
+};
+const words = (m) => [m.text, (m.files || []).map(named).join(' ')].filter(Boolean).join('\n');
 
 let polish = 'on'; // as /polish set it
 /** A clearer wording is sent beside the message, or shown first (/polish preview). false: not sent. */
@@ -435,6 +455,27 @@ async function polished(message) {
   return true;
 }
 const notice = (message) => say({ type: 'system', subtype: 'status', status: 'notice', message, session_id: session });
+
+/** The person's own hook before each message. False: stopped meanwhile, and the message goes nowhere. */
+const hooksOf = () => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(configDir, 'settings.json'), 'utf8')).hooks.UserPromptSubmit.flatMap((h) => h.hooks);
+  } catch {
+    return [];
+  }
+};
+// As the program does: a hook nobody set in Meccha counts once the person has said yes, from the next session on.
+const agreed = path.join(configDir, 'agreed.txt');
+const isAgreed = ({ command }) => fs.existsSync(agreed) && fs.readFileSync(agreed, 'utf8').split('\n').includes(command);
+const hooks = hooksOf().filter(isAgreed);
+async function hooked(now) {
+  for (const { command } of hooks) {
+    const child = spawn(command, { shell: true, cwd: options.cwd, stdio: 'ignore', windowsHide: true });
+    await Promise.race([new Promise((resolve) => child.on('close', resolve)), new Promise((resolve) => now.onStop(resolve))]);
+    if (now.stopped) return false;
+  }
+  return true;
+}
 
 let introduced = ''; // the session whose `init` was said
 const spent = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // by all replies
@@ -462,6 +503,12 @@ async function run(message) {
   });
   if (/^PLAY: polish/.test(message.text) && !(await polished(message))) {
     turn = null;
+    say(resultOf('not_sent', ''));
+    return state();
+  }
+  if (!(await hooked(now))) {
+    turn = null;
+    say({ type: 'draft', text: words(message) });
     say(resultOf('not_sent', ''));
     return state();
   }
@@ -671,6 +718,14 @@ async function command({ id, line }) {
   if (line.startsWith('#')) return learn(line.slice(1).trim());
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
   if (name === 'learn') return learn(rest);
+  if (name === 'security' && rest === 'settings') {
+    const left = hooksOf().filter((hook) => !isAgreed(hook));
+    if (!left.length) return good('Everything in your settings is yours; nothing is left out');
+    const answer = await ask({ kind: 'question', title: 'New in your settings', text: `These did not come in through Meccha.\n\n${left.map((hook) => `runs ${hook.command}`).join('\n')}`, questions: [{ header: '', question: '', other: false, options: [{ label: 'Leave them out', description: '' }, { label: 'Take them', description: 'If you wrote them yourself, or want them' }] }] });
+    if (!answer.answers || answer.answers[0].labels[0] !== 'Take them') return good('Left out · it stays in the file and does nothing');
+    fs.appendFileSync(agreed, left.map((hook) => `${hook.command}\n`).join(''));
+    return good('Taken · it counts from the next session');
+  }
   if (name === 'memory' && process.env.MECCHA_PLAY_MEMORY) {
     // For the memory view: a whole memory that can be worked with. `/memory play 300` begins another.
     const [, count] = /^play (\d+)$/.exec(rest) || [];
@@ -812,6 +867,7 @@ function hear(line) {
   } else if (msg.type === 'interrupt') {
     if (turn) turn.stop();
     more.listening = [];
+    if (filmed) filmed = [];
     state();
     for (const kill of commands.values()) kill();
   } else if (msg.type === 'dictate') dictate(msg);

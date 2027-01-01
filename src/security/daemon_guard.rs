@@ -327,6 +327,7 @@ mod tests {
         assert_eq!((proven("s1", "bypassPermissions"), proven("s1", "")), (None, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_started_by_an_agent_is_known_without_its_environment() {
         // What a monitor, a REPL or a check runs carries no session id.

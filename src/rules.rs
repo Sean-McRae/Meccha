@@ -18,7 +18,7 @@ use std::sync::Mutex;
 pub const HEADING: &str = "## Still holds (the person's standing wishes, in their exact words)";
 /// How the section opens in a model's reply.
 const REPLY_HEADING: &str = "## Still holds";
-const FILE: &str = "rules.json";
+pub(crate) const FILE: &str = "rules.json";
 /// Longer is a text, not a rule.
 const MAX_RULE: usize = 1_000;
 /// A helper does not wait longer than this for its rules to be named.
@@ -55,6 +55,8 @@ struct Kept {
 pub struct Register {
     kept: Mutex<Kept>,
     file: Mutex<Option<PathBuf>>,
+    /// Their messages since this session was opened, whole, as they came.
+    said: Mutex<Vec<String>>,
     /// One reading at a time: five helpers started together share it, and
     /// that a model had no answer for so many messages.
     reading: tokio::sync::Mutex<usize>,
@@ -111,6 +113,14 @@ impl Register {
         known
     }
 
+    /// The person cleared what this session holds: nothing stands any more,
+    /// and nothing is written before it is opened again.
+    pub fn forget(&self) {
+        *self.file.lock().unwrap() = None;
+        *self.kept.lock().unwrap() = Kept::default();
+        self.said.lock().unwrap().clear();
+    }
+
     /// Take over the list of a session this one goes on from.
     pub fn carry_from(&self, dir: &Path) {
         let Some(old) = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|text| serde_json::from_str::<Kept>(&text).ok()) else { return };
@@ -131,6 +141,20 @@ impl Register {
 
     /// The person wrote `text`.
     pub fn hear(&self, text: &str) {
+        if !text.trim().is_empty() {
+            self.said.lock().unwrap().push(text.to_string());
+            self.take_up(text);
+        }
+    }
+
+    /// What they said since this session was opened, not what an older log
+    /// has of them.
+    pub fn heard(&self) -> Vec<String> {
+        self.said.lock().unwrap().clone()
+    }
+
+    /// Have `text` of theirs read for rules, also one from before.
+    pub fn take_up(&self, text: &str) {
         if text.trim().is_empty() {
             return;
         }

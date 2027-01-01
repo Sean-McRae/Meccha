@@ -553,6 +553,7 @@ mod tests {
             entries: Vec::new(),
             prompt: "Look for memory bugs".into(),
             session_dir: String::new(),
+            called: String::new(),
         }
     }
 

@@ -109,6 +109,27 @@ pub struct CaptureState {
     pub shot_seq: AtomicU64,
     /// `/shot`'s own count, and the files it still keeps.
     pub(crate) pictures: Mutex<(u64, VecDeque<PathBuf>)>,
+    /// What stood where in the last ones, while it is being read.
+    pub(crate) read: Mutex<VecDeque<(PathBuf, tokio::task::JoinHandle<Option<Read>>)>>,
+}
+
+/// What a page showed in a picture of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Read {
+    pub page: String,
+    /// Its words, and where: x, y, width, height in the picture's pixels.
+    pub words: Vec<(String, [f64; 4])>,
+}
+
+/// What stood in this picture, where it is known: once, when it was read.
+pub async fn words_in(state: &DaemonState, picture: &std::path::Path) -> Option<Read> {
+    let reading = {
+        let cap = state.ext::<CaptureState>();
+        let mut read = cap.read.lock().unwrap();
+        let at = read.iter().position(|(p, _)| p == picture)?;
+        read.remove(at)?.1
+    };
+    reading.await.ok()?
 }
 
 /// Set the links (the control package calls this when it composes the packages, and again

@@ -344,6 +344,12 @@
   color: var(--text-2);
 }
 
+.reply-words {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
 .disclosure:hover {
   color: var(--text);
 }

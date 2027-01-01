@@ -1,12 +1,17 @@
 import { h } from '../ui/dom.js';
-import { section, row, choices } from './kit.js';
-import { notYet } from './facts.js';
+import { confirmDialog } from '../ui/dialog.js';
+import { countText, goneText, sizeText } from '../kept-pictures.js';
+import { section, row, choices, errorText } from './kit.js';
+import { notYet, place } from './facts.js';
 import { configSections, configPlace, configControl } from './config.js';
 import { SETTING, agreeToAutonomy, autonomyHere, autonomySetting, coversEl, everywhereIs, stillAsks, turnOff } from '../autonomy.js';
 
 // The program's names for the two other settings, and for what the second can be.
 const CURSOR = 'own-cursor';
 const MOUSE = 'shared-mouse';
+const STAY = 'pictures-it-saw';
+const LIMIT = 'pictures-per-chat';
+const STAYS = { keep: 'Until I delete them', '30 days': '30 days after a chat was last used', '90 days': '90 days after a chat was last used' };
 const TURNS = {
   'ask me': { label: 'Ask me first', icon: 'hand', detail: 'Meccha says what it needs the mouse for, and takes it only after your yes.' },
   'when I am idle': { label: 'Take it while I pause', icon: 'clock', detail: 'Meccha waits until your hands are off the mouse and the keyboard, and gives it back at once.' },
@@ -18,7 +23,39 @@ const MOUSE_TITLE = 'When a program only follows your real mouse';
 export function computerSettings(settings) {
   const rows = configSections(settings).flatMap((s) => s.rows);
   const find = (name) => rows.find((one) => one.name === name && one.options.length) || null;
-  return { autonomy: find(SETTING), cursor: find(CURSOR), mouse: find(MOUSE) };
+  return { autonomy: find(SETTING), cursor: find(CURSOR), mouse: find(MOUSE), stay: find(STAY), limit: find(LIMIT) };
+}
+
+/** What the kept pictures take, and the way to delete them all. */
+const keptText = ({ pictures, bytes, shown }) => [
+  pictures ? `${countText(pictures)} in all chats, ${sizeText(bytes)}.` : 'No pictures.',
+  shown && `The copies you see in your chats take ${sizeText(shown)} more. They are part of a chat and go when you delete it.`,
+].filter(Boolean).join(' ');
+
+function keptRow(ctx) {
+  const said = h('div', { role: 'status' });
+  const draw = (sum) => {
+    const button = h('button.btn', { type: 'button', disabled: !sum.pictures, onclick: async () => {
+      const yes = await confirmDialog({
+        title: 'Delete the kept pictures of all chats?',
+        body: [`${countText(sum.pictures)}, ${sizeText(sum.bytes)}. This cannot be undone.`, 'Pictures that a report in a chat shows stay. So do your chats, and pictures that were saved as files.'],
+        confirm: 'Delete pictures',
+        danger: true,
+        careful: true,
+      });
+      if (!yes) return;
+      button.disabled = true;
+      said.textContent = 'Deleting';
+      const res = await window.meccha.keptClear().catch((err) => ({ ok: false, error: errorText(err) }));
+      if (!ctx.alive()) return;
+      said.replaceChildren(h('p.set-text', res.ok ? goneText(res) : res.error || 'The pictures could not be deleted.'));
+      list.read();
+    } }, 'Delete all');
+    return row({ id: 'kept-pictures', label: 'Kept now', detail: keptText(sum), control: button });
+  };
+  const list = place({ ctx, label: 'Counting the pictures', title: 'The pictures could not be counted.', load: () => window.meccha.keptPictures({}).catch((err) => ({ ok: false, error: errorText(err) })), draw });
+  list.read();
+  return [list, said];
 }
 
 export default {
@@ -28,6 +65,9 @@ export default {
   entries: [
     { id: SETTING, label: 'Full autonomy', words: 'autonomous unattended never ask without asking bypass permissions alone by itself computer browser programs' },
     { id: CURSOR, label: 'Show Meccha’s cursor', words: 'pointer mouse arrow see watch screen' },
+    { id: 'kept-pictures', label: 'Kept pictures', words: 'screenshots delete storage disk space size room privacy' },
+    { id: STAY, label: 'How long pictures stay', words: 'screenshots days delete old keep' },
+    { id: LIMIT, label: 'Limit for one chat', words: 'pictures screenshots megabytes size oldest' },
     { id: MOUSE, label: MOUSE_TITLE, words: 'use my mouse nothing else works cursor pointer shared take turns idle pause ask control screen' },
   ],
   build(ctx) {
@@ -41,8 +81,8 @@ export default {
       only.replaceChildren(...(here ? [h('p.set-text.autonomy-only', 'It is on in the open chat only. ', h('button.btn.sm', { type: 'button', onclick: turnOff }, 'Turn it off there'))] : []));
     };
     const list = configPlace(ctx, (settings, put) => {
-      const { autonomy, cursor, mouse } = computerSettings(settings);
-      if (!autonomy && !cursor && !mouse) return notYet();
+      const { autonomy, cursor, mouse, stay, limit } = computerSettings(settings);
+      if (!autonomy && !cursor && !mouse && !stay) return notYet();
       const found = autonomySetting(autonomy);
       const mouseEl = mouse && section(MOUSE_TITLE,
         h('p.set-text', 'Meccha has a cursor of its own and leaves yours alone. A few programs do not notice it. There Meccha would have to move your mouse for a moment.'),
@@ -93,6 +133,11 @@ export default {
           control: configControl(cursor, put, 'Show Meccha’s cursor'),
         })) : null,
         more,
+        stay ? section('Kept pictures',
+          h('p.set-text', 'Meccha keeps the pictures of programs and pages it looked at, so that a report can show how it really looked. They stay on this computer. None is deleted unless you choose it here, and one that a report shows never goes by itself.'),
+          keptRow(ctx),
+          row({ id: STAY, label: 'How long pictures stay', detail: 'After a time that you choose, those of chats you no longer use are deleted.', control: configControl(stay, put, 'How long pictures stay', STAYS) }),
+          limit ? row({ id: LIMIT, label: 'Limit for one chat', detail: 'When its pictures take more, the oldest are deleted.', control: configControl(limit, put, 'Limit for one chat') }) : null) : null,
       ];
     }, (one) => (one.name === SETTING ? 'Full autonomy' : one.label));
     for (const name of ['autonomy', 'mode', 'live']) ctx.on(name, drawOnly);

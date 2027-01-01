@@ -305,7 +305,7 @@ fn lock_with(file: &File, flags: u32) -> io::Result<()> {
     let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
     at.Anonymous.Anonymous.Offset = u32::MAX - 1;
     at.Anonymous.Anonymous.OffsetHigh = i32::MAX as u32;
-    if unsafe { LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | flags, 0, 1, 0, &mut at) } == 0 {
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } == 0 {
         return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
     }
     Ok(())
@@ -314,11 +314,17 @@ fn lock_with(file: &File, flags: u32) -> io::Result<()> {
 /// Wait for the exclusive lock on `file`, which is held until it is closed.
 /// It binds only those who ask for it: anyone can read and write the file.
 pub fn lock(file: &File) -> io::Result<()> {
-    lock_with(file, 0)
+    lock_with(file, LOCKFILE_EXCLUSIVE_LOCK)
 }
 
 /// [`lock`] without waiting: an error when someone else holds it.
 pub fn try_lock(file: &File) -> io::Result<()> {
+    lock_with(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)
+}
+
+/// Like [`try_lock`], for a lock that any number may have together, as long as
+/// nobody has it alone.
+pub fn try_share(file: &File) -> io::Result<()> {
     lock_with(file, LOCKFILE_FAIL_IMMEDIATELY)
 }
 

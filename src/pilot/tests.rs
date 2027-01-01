@@ -209,6 +209,24 @@ async fn the_page_reads_as_controls_and_text() {
     a.stop().await;
 }
 
+// Each page a call looked at is handed on whole, with what it was answered
+// with: an answer that names or quotes it needs no other fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stood_on_a_page_is_handed_on_with_its_address_and_status() {
+    let Some(a) = Agent::on(&[("/order", "<h1>Order 1042</h1><p>See <a href=/terms>the terms</a> for more.</p><input type=password value=geheim>")]).await else { return };
+    let page = |path: &str, r: &Reply| r.looked.iter().rev().find(|p| p.url == format!("{}{path}", a.base)).cloned().unwrap_or_else(|| panic!("{path}: {:?}", r.looked));
+    let r = a.call("navigate", json!({"url": format!("{}/order", a.base)})).await;
+    let seen = page("/order", &r);
+    assert_eq!(seen.status, Some(200));
+    assert!(crate::research::citations::quote_in_text("See the terms for more.", &seen.text), "{}", seen.text);
+    assert!(!seen.text.contains("geheim"), "{}", seen.text);
+    let r = a.call("read", json!({})).await;
+    assert!(page("/order", &r).text.contains("Order 1042"));
+    let r = a.call("navigate", json!({"url": format!("{}/broken", a.base)})).await;
+    assert_eq!(page("/broken", &r).status, Some(507));
+    a.stop().await;
+}
+
 // What stands in a grid reads as one, empty places included, whichever way
 // the page places it; a key press answers with the grid as it now is, and
 // several keys go in one call.
@@ -1628,8 +1646,17 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
         wrong.push(format!("an element's text: {}", r.output));
     }
     // It never rests: said at the limit, with where it moved.
-    let since = std::time::Instant::now();
-    let r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    let mut since = std::time::Instant::now();
+    let mut r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    // A busy machine may give a single picture in the last half second, the
+    // same as the one before: then it says that it does not know.
+    for _ in 0..4 {
+        if !r.output.contains("too few to be sure") {
+            break;
+        }
+        since = std::time::Instant::now();
+        r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    }
     println!("never at rest: {}", r.output);
     if !r.is_error || since.elapsed() < std::time::Duration::from_secs(2) || !r.output.contains("not at rest") {
         wrong.push(format!("never at rest: {}", r.output));
@@ -1660,4 +1687,80 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     a.stop().await;
+}
+
+// What a picture of a page shows is known with its places, in the pixels of
+// the picture, also of a part that is shown larger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_of_a_page_knows_its_words_and_where_they_are() {
+    let page = "<style>body{margin:0;background:#fff}#b{position:absolute;left:40px;top:60px;width:120px;height:30px;background:#c00;border:0;color:#c00}\
+        #t{position:absolute;left:40px;top:120px}#h{display:none}</style><button id=b>Send order</button><div id=t>Order 1041</div><div id=h>hidden words</div><input type=password value=hunter22 style='position:absolute;top:200px'>";
+    let Some(a) = Agent::on(&[("/shop", page)]).await else { return };
+    // Its title is its path here.
+    a.go("/shop").await;
+    for (asked, scale, off) in [(json!({}), 1.0, (0.0, 0.0)), (json!({"clip": "20,50,200,100", "scale": 2}), 2.0, (20.0, 50.0))] {
+        let r = a.call("shot", asked).await;
+        let path = r.image_path.expect("a picture");
+        let read = crate::browser::capture::words_in(a.hub.state(), &path).await.unwrap_or_else(|| panic!("nothing was read: {}", r.output));
+        assert!(read.page.ends_with("/shop \"/shop\""), "{}", read.page);
+        let place = |words: &str| read.words.iter().filter(|(w, _)| w == words).map(|(_, at)| *at).max_by(|a, b| a[2].total_cmp(&b[2]));
+        let [x, y, w, h] = place("Send order").unwrap_or_else(|| panic!("{:?}", read.words));
+        let wanted = [(40.0 - off.0) * scale, (60.0 - off.1) * scale, 120.0 * scale, 30.0 * scale];
+        assert!([x, y, w, h].iter().zip(wanted).all(|(is, should)| (is - should).abs() < 2.0), "{:?} is not {wanted:?}", [x, y, w, h]);
+        let picture = image::open(&path).unwrap().to_rgb8();
+        let [red, green, _] = picture.get_pixel((x + w / 2.0) as u32, (y + 4.0) as u32).0;
+        assert!(red > 150 && green < 60, "{red} {green}");
+        assert!(place("Order 1041").is_some() && place("hidden words").is_none());
+        assert!(!read.words.iter().any(|(w, _)| w.contains("hunter22")));
+    }
+    a.stop().await;
+}
+
+// A film of the page needs no window: it is what the browser draws, and it
+// goes along when the agent goes to another tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
+    let Some(a) = Agent::on(&[("/", "<body style='background:#c81e1e'>"), ("/two", "<body style='background:#1e1ec8'>")]).await else { return };
+    a.go("/").await;
+    let inst = a.hub.state().instance().expect("a browser");
+    let front = inst.clone();
+    let opens = crate::tools::record::page::opens(inst.clone(), move || front.focused_target());
+    let (say, seen) = std::sync::mpsc::channel();
+    let film = std::thread::spawn(move || {
+        let mut views = opens().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let mut last = [0; 3];
+        while std::time::Instant::now() < until {
+            match views.next() {
+                meccha_watch::stream::Look::New(_, image) => {
+                    let now = image.get_pixel(image.width() / 2, image.height() / 2).0;
+                    if now.iter().zip(last).any(|(a, b)| a.abs_diff(b) > 40) {
+                        last = now;
+                        if say.send((now, image.dimensions())).is_err() {
+                            return;
+                        }
+                    }
+                }
+                meccha_watch::stream::Look::Gone(_) => return,
+                _ => {}
+            }
+        }
+    });
+    let like = |c: [u8; 3], red: bool| if red { c[0] > 150 && c[2] < 90 } else { c[2] > 150 && c[0] < 90 };
+    let next = |red: bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (color, size) = seen.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("a picture in time");
+            if like(color, red) {
+                break size;
+            }
+        }
+    };
+    let size = tokio::task::block_in_place(|| next(true));
+    assert!(size.0 >= 300 && size.1 >= 200, "{size:?}");
+    a.ok("navigate", json!({"url": format!("{}/two", a.base), "new_tab": true})).await;
+    tokio::task::block_in_place(|| next(false));
+    drop(seen);
+    a.stop().await;
+    drop(film);
 }

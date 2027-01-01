@@ -120,6 +120,21 @@ fn leaving_and_clearing_take_two_presses() {
 }
 
 #[test]
+fn esc_ends_what_is_watched_between_turns_and_leaves_the_draft() {
+    let mut c = composer(&[]);
+    c.watched = true;
+    press(&mut c, &[Key::Esc]);
+    assert_eq!(c.take_asked(), [Asked::StopWatching]);
+    c.watched = true;
+    write(&mut c, "abc");
+    press(&mut c, &[Key::Esc]);
+    assert_eq!((c.take_asked(), c.editor.text.as_str()), (vec![Asked::StopWatching], "abc"));
+    // Nothing is watched any more: it is for the draft again.
+    press(&mut c, &[Key::Esc, Key::Esc]);
+    assert!(c.take_asked().is_empty() && c.editor.text.is_empty());
+}
+
+#[test]
 fn while_a_turn_runs_the_same_keys_stop_it_instead() {
     let mut c = composer(&["earlier"]);
     c.busy = true;

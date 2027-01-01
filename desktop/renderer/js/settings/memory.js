@@ -4,7 +4,7 @@ import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { openDialog, confirmDialog } from '../ui/dialog.js';
 import { runAction } from '../actions.js';
-import { section, uid } from './kit.js';
+import { row, section, uid } from './kit.js';
 import { runLine, facts } from './session.js';
 import { factRow, factList, fold, nothing, place, trouble, words } from './facts.js';
 
@@ -35,6 +35,7 @@ export default {
     { id: 'rules', label: 'Rules of this chat', words: 'keep to standing instructions strike' },
     { id: 'credit', label: 'Did the lessons help?', words: 'worked checks credit' },
     { id: 'registers', label: 'Questions, dead ends and decisions', words: 'claims open register' },
+    { id: 'clear', label: 'Clear memory', words: 'purge delete forget wipe reset erase empty everything long-term short-term' },
     { id: 'loads', label: 'What every chat begins with', words: 'index context loads tidy consolidate merge' },
   ],
   build(ctx) {
@@ -196,6 +197,7 @@ export default {
       spot.read();
     };
 
+    ctx.on('memory-cleared', () => { items = []; clear(found); clear(said); list.read(); });
     ctx.on('workspace', () => { items = []; clear(list); folder.textContent = shortPath(state.activeWorkspace); list.read(); });
     const folder = h('span.selectable', shortPath(state.activeWorkspace));
     list.read();
@@ -216,6 +218,7 @@ export default {
         fold({ id: 'credit', title: 'Did the lessons help?', detail: 'How checks went when a lesson, a skill or a note was in use.', load: answer('/memory credit') }),
         fold({ id: 'registers', title: 'Questions, dead ends and decisions', detail: 'What is still open, what did not work, and what was settled.', load: answer('/memory open') }),
         fold({ id: 'loads', title: 'What every chat begins with', detail: 'The part of the memory that is read into each new chat.', load: answer('/memory index', {}, (spot) => go('Tidy up now', 'Tidying up', '/memory consolidate', () => { list.read(); spot.read(); })) })),
+      section('Begin afresh', row({ id: 'clear', label: 'Clear memory', detail: 'All of it, or only what you tick: entries, notes, brains, skills, what chats keep for themselves. You see how much there is before anything goes.', control: h('button.btn', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => runAction('memory.clear') }, icon('trash-2', 14), 'Clear memory') })),
     ];
   },
 };

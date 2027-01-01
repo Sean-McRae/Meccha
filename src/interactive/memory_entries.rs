@@ -5,6 +5,7 @@
 use super::*;
 use crate::brain::{self, Brain};
 use crate::evolve::Lesson;
+use crate::memory::clear;
 use crate::memory::edit::{self, Act, Did, Place};
 use crate::memory::entries::{self, short, Entry};
 use crate::memory::graph::{self, Part};
@@ -20,16 +21,20 @@ pub(super) enum Back {
     Brain { path: PathBuf, entries: Vec<(Option<brain::Entry>, brain::Entry)>, links: Vec<brain::Link>, about: Option<brain::About> },
 }
 
-/// By the folder of the chat it was done in.
-static LAST: std::sync::Mutex<Option<(PathBuf, Back)>> = std::sync::Mutex::new(None);
+/// By the folder of the chat it was done in, with when that was.
+static LAST: std::sync::Mutex<Option<(PathBuf, i64, Back)>> = std::sync::Mutex::new(None);
 
 pub(super) fn last(chat: &Path, back: Back) {
-    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((chat.to_path_buf(), back));
+    *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((chat.to_path_buf(), clear::now(), back));
 }
 
-fn take_last(chat: &Path) -> Option<Back> {
+/// Not from before a clearing: that has no way back.
+fn take_last(agent: &Agent) -> Option<Back> {
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-    if last.as_ref().is_some_and(|(of, _)| of == chat) { last.take().map(|(_, back)| back) } else { None }
+    if last.as_ref().is_none_or(|(of, ..)| *of != agent.session_dir) {
+        return None;
+    }
+    last.take().filter(|(_, at, _)| clear::since(&agent.runtime.config_dir, &agent.runtime.cwd, *at).is_empty()).map(|(.., back)| back)
 }
 
 const BACK: &str = "/memory undo takes it back";
@@ -76,6 +81,7 @@ fn into_prompt(agent: &mut Agent, old: Option<Lesson>, new: Option<Lesson>) {
 /// it holds in this folder, and a model is asked beside the work whether it
 /// is about the person: then it moves, and says so.
 pub(super) fn remember(agent: &mut Agent, words: &str, everywhere: Option<bool>) -> Result<()> {
+    let _hand = clear::by_hand();
     let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure!(!words.is_empty(), "There is nothing to remember in that");
     if let Some(known) = crate::memory::tidy::known(&agent.runtime.config_dir, &agent.runtime.cwd, &words) {
@@ -164,6 +170,7 @@ fn with_words<'a>(all: &'a [Entry], words: &str) -> Result<&'a Entry> {
 /// Whether the entries know this act. The ids of the older page are left to
 /// that page.
 pub(super) fn act(agent: &mut Agent, act: &str, rest: &str, color: bool) {
+    let _hand = clear::by_hand();
     let first = rest.split_whitespace().next().unwrap_or("");
     if matches!(act, "read" | "forget" | "move" | "change") && memory_page::has(agent, first) {
         return memory_page::memory_act(agent, act, rest, color);
@@ -271,7 +278,7 @@ fn changed(agent: &mut Agent, act: &str, rest: &str) -> Result<Said> {
 }
 
 fn undo(agent: &mut Agent, color: bool) {
-    let Some(back) = take_last(&agent.session_dir) else {
+    let Some(back) = take_last(agent) else {
         return out_note("There is nothing to take back", color);
     };
     let done: Result<String> = match back {
@@ -374,6 +381,55 @@ fn keep(agent: &mut Agent, id: &str) -> Result<Said> {
     Ok(Said::new(format!("Remembered for good: “{}”", short(&text, 200)), vec![id.to_string()]))
 }
 
+// ── Clearing ────────────────────────────────────────────────────────────
+
+/// `/memory clear [now] [WHAT … [here]]`: what would go, and with a yes, or
+/// `now`, it goes. Only the person does this.
+pub(super) fn clear(agent: &mut Agent, rest: &str, color: bool) {
+    let (config, cwd) = (agent.runtime.config_dir.clone(), agent.runtime.cwd.clone());
+    let chat = agent.session.as_ref().map(|session| session.path.clone());
+    let (now, words) = match rest.split_once(char::is_whitespace).unwrap_or((rest, "")) {
+        ("now", words) => (true, words),
+        _ => (false, rest),
+    };
+    let wish = match clear::Wish::of(words) {
+        Ok(wish) => wish,
+        Err(err) => return out_err(&format!("Nothing was cleared: {err:#}"), color),
+    };
+    if !now {
+        let look = clear::look(&config, &cwd, chat.as_deref());
+        if live::on() {
+            return page::data("memory_clear", look);
+        }
+        out_heading("Clear memory", color);
+        out_small(&clear::told(&look, &wish), color);
+        out_small(&look["stays"].as_array().into_iter().flatten().filter_map(|s| s["text"].as_str().map(str::to_string)).collect::<Vec<_>>(), color);
+        if wish.is_empty() {
+            return out_note(&format!("/memory clear and what: {}", clear::WORDS), color);
+        }
+        let rows = [("Clear it".to_string(), "It cannot be undone".to_string()), ("Leave it".to_string(), String::new())];
+        if !matches!(pick_or_leave("Clear memory", if wish.here { "In this folder only?" } else { "In every folder?" }, &rows, color), Picked::Chosen(0)) {
+            return out_note("Nothing was cleared", color);
+        }
+    }
+    let done = crate::security::daemon_guard::refuse_from_agent("clear the memory").map_err(anyhow::Error::msg).and_then(|()| clear::run(&config, &cwd, &wish, chat.as_deref()));
+    let done = match done {
+        Ok(done) => done,
+        Err(err) => return out_err(&format!("Nothing was cleared: {err:#}"), color),
+    };
+    // Beside a turn there is only a copy of the agent: the chat takes it in
+    // when the turn is over.
+    if live::beside::told().is_none() {
+        agent.take_in_clearing();
+    }
+    if done.left.iter().all(|left| left.later) { out_ok(&done.said(), color) } else { out_note(&done.said(), color) }
+    out_small(&done.lines(), color);
+    page::data("memory_cleared", done.facts(&wish));
+    if live::on() {
+        live::emit(json!({"type": "memory_cleared", "what": wish.names(), "here": wish.here}));
+    }
+}
+
 // ── The picture ─────────────────────────────────────────────────────────
 
 /// `/memory graph [all|chat|brain <id>]`.
@@ -456,6 +512,7 @@ pub(crate) fn tidied(ctx: &ToolContext, done: crate::memory::tidy::Done) {
 
 /// `/memory brain [<id> [act …]]`.
 pub(super) fn brain_act(agent: &mut Agent, rest: &str, color: bool) {
+    let _hand = clear::by_hand();
     let root = brain::root(&agent.runtime.config_dir);
     let ctx = agent.tool_context();
     let open = ctx.state.brain.brain().map(|b| b.about.id.clone());
@@ -513,6 +570,7 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
     };
     match act {
         "open" => {
+            ensure!(!known.about.stays || known.about.home() == ctx.cwd.display().to_string(), "“{}” stays in {}: open it there, or let other folders find it first", known.about.name, known.about.home());
             brain::tool::open(ctx, &known.about.id, "", "you")?;
             return plain(format!("This chat works with the brain “{}” now", known.about.name));
         }
@@ -522,6 +580,14 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
                 ctx.state.brain.set(&ctx.session_dir, None, "");
             }
             return Ok(Said::new(format!("Closed the brain “{}”; it stays readable", known.about.name), Vec::new()));
+        }
+        "here" => {
+            about(&|a| a.stays = true)?;
+            return Ok(Said::new(format!("“{}” stays in {} now: no other folder finds it or is offered it", known.about.name, known.about.home()), Vec::new()));
+        }
+        "everywhere" => {
+            about(&|a| a.stays = false)?;
+            return Ok(Said::new(format!("Other folders can find what “{}” learned", known.about.name), Vec::new()));
         }
         "rename" => {
             ensure!(!rest.is_empty(), "It needs a name");
@@ -595,7 +661,7 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
             }
             "strike" => (brain::Entry { gone: true, ..old }, format!("Struck {}", quoted(i))),
             "restore" => (brain::Entry { gone: false, into: String::new(), ..old }, format!("Brought back {}", quoted(i))),
-            _ => bail!("A brain knows: open, close, rename, add, read, change, state, strike, restore, link, unlink, same, apart"),
+            _ => bail!("A brain knows: open, close, here, everywhere, rename, add, read, change, state, strike, restore, link, unlink, same, apart"),
         }
     };
     let ((id, before, after), moved) = brain::change(&path, "you", |draft| {

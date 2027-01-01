@@ -813,7 +813,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             out
         }
     };
-    if let Some(note) = crate::scope::refused(ctx) {
+    if let Some(note) = crate::scope::refused(ctx, command).await {
         out.output.push_str(&format!("\n\n{note}"));
     }
     if let Some(label) = sandboxed {

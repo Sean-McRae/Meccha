@@ -155,6 +155,12 @@ pub fn ready(ctx: &ToolContext, request: &str, window: usize) -> Ready {
             rows.push_str(&format!("- {} (what earlier work here found out; for a request that goes on from it): {}\n", about.name.replace(": ", " "), about.goal.split_whitespace().collect::<Vec<_>>().join(" ")));
             added = true;
         }
+        for brain in crate::brain::tool::of_elsewhere(ctx).iter().filter(|b| crate::brain::tool::near(b, request)).take(BRAINS) {
+            // Its goal, which may be a request about somebody, only judged that.
+            let brain = crate::brain::for_others(brain);
+            rows.push_str(&format!("- {} (what earlier work in another folder learned; for a request close to it): {}\n", brain.about.name.replace(": ", " "), crate::brain::look::gist(&brain)));
+            added = true;
+        }
     }
     let rows: Vec<(&str, &str)> = rows.lines().map(|l| l.split_once(": ").unwrap_or((l, ""))).collect();
     let few: Vec<String> = rows.iter().map(|(head, words)| line(head, words, FEW_WORDS)).collect();
@@ -188,13 +194,14 @@ pub fn tool_named(ctx: &ToolContext, said: &str) -> Option<String> {
     servers.chain(crate::tools::registry::waiting(ctx).into_iter().map(|(name, _)| name)).find(|name| name.eq_ignore_ascii_case(said)).or_else(|| brain_named(ctx, said).map(|b| b.about.name.clone()))
 }
 
-/// The brain of earlier work here that `said` names, while none is open.
+/// The brain of earlier work that `said` names, one from here first, while
+/// none is open.
 pub fn brain_named(ctx: &ToolContext, said: &str) -> Option<std::sync::Arc<crate::brain::Brain>> {
     let plain = |text: &str| text.replace(": ", " ").trim_matches(['“', '”', '"', ' ']).to_lowercase();
     if ctx.depth > 0 || ctx.state.brain.path().is_some() {
         return None;
     }
-    crate::brain::tool::of_here(ctx).into_iter().find(|b| plain(&b.about.name) == plain(said))
+    crate::brain::tool::of_here(ctx).into_iter().chain(crate::brain::tool::of_elsewhere(ctx).iter().map(crate::brain::for_others)).find(|b| plain(&b.about.name) == plain(said))
 }
 
 /// Rows of what came later, in as much room as the list itself has half of.

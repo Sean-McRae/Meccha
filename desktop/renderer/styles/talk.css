@@ -69,8 +69,7 @@
 
 .talk-notice:empty,
 .talk-doing:empty,
-.talk-theirs:empty,
-.talk-own:empty {
+.talk-theirs:empty {
   display: none;
 }
 
@@ -105,6 +104,15 @@
   line-height: 1.4;
 }
 
+/* It was held there. */
+.talk-unsaid {
+  color: var(--text-3);
+}
+
+.talk-notice.hint {
+  color: var(--text-2);
+}
+
 .talk-doing {
   max-width: 100%;
   margin: 0;
@@ -135,6 +143,35 @@
 .talk-hint {
   color: var(--text-2);
   font-size: var(--fs-small);
+}
+
+.camera-sign {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s1) var(--s2);
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.camera-sign.hidden {
+  display: none;
+}
+
+.camera-sign svg {
+  color: var(--accent);
+}
+
+.camera-sign strong {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.talk-stage > .control-line {
+  width: min(100%, 520px);
+  text-align: start;
 }
 
 .talk-screen {

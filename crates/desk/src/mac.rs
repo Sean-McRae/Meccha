@@ -6,8 +6,10 @@
 //! the place where it is turned on.
 
 pub mod cursor;
+mod pass;
 
 use crate::patience::{runs, Patience};
+use crate::sweep::{Ask, Is, Kid, Sweep, SOON};
 use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
@@ -125,9 +127,11 @@ const DOUBLE: isize = 13;
 /// The program did not answer in time: it is showing a menu or a dialog that
 /// the action itself opened.
 const BUSY: i32 = -25_204;
+/// Where an event says who made it, in a number of their own choice.
+const MARK: u32 = 42;
 
 /// Something of CoreFoundation's, counted.
-struct Cf(Ptr);
+pub struct Cf(Ptr);
 
 impl Drop for Cf {
     fn drop(&mut self) {
@@ -314,6 +318,14 @@ fn rect(at: Point, size: Point) -> Rect {
     Rect::new(at.x.round() as i32, at.y.round() as i32, size.x.round() as i32, size.y.round() as i32)
 }
 
+/// Of what holds more than this only what is in view is taken.
+const KIDS: usize = 5_000;
+/// How long one question to a program may take, and while a window is read.
+const ANSWER: f32 = 3.0;
+const QUICK: f32 = 0.5;
+/// So long is waited to hear who is in front.
+const FRONT: Duration = Duration::from_millis(250);
+
 const ASKED: &[&str] = &[
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXHelp", "AXIdentifier", "AXEnabled", "AXFocused", "AXSelected", "AXExpanded", "AXPosition", "AXSize", "AXChildren", "AXPlaceholderValue", "AXTitleUIElement",
     "AXMinValue", "AXMaxValue", "AXVisibleRows",
@@ -398,10 +410,16 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
-    /// When macOS last took long and did not say which program is in front.
+    /// The windows as far as they were read, and what lies in the controls
+    /// that were read last.
+    sweeps: HashMap<u64, (u32, Sweep<Cf>)>,
+    bars: HashMap<u32, Bar>,
+    kids: HashMap<String, Vec<Cf>>,
+    /// Who is in front is being asked: the program, once it is known, and who
+    /// says the rest. `None` for the window: that is still to come.
+    /// `unsaid`: that took long, and it is asked again only then.
     unsaid: Option<Instant>,
-    /// The program in front that last let itself be waited for, and when.
-    slow: Option<(u32, Instant)>,
+    fronts: Option<(u32, std::sync::mpsc::Receiver<(u32, Option<Option<u64>>)>)>,
     /// Programs that did not say which windows they have, and when.
     mute: HashMap<u32, Instant>,
     /// When what was handed to a window last began and ended: the system
@@ -416,6 +434,10 @@ pub struct Mac {
     /// Where a pointer of its own was left, there.
     beside: Point,
     own: Vec<u32>,
+    /// What is posted here is marked with this.
+    mark: i64,
+    /// The person's keys go their own way while a list is open.
+    pass: Option<pass::Pass>,
 }
 
 /// Where the key of a sign is on a keyboard with Latin letters.
@@ -560,6 +582,21 @@ fn file_of(pid: u32) -> String {
     path_of(pid).rsplit('/').next().unwrap_or("").to_string()
 }
 
+/// How long every question to a program may take from here on.
+fn patient(seconds: f32) {
+    if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
+        unsafe { AXUIElementSetMessagingTimeout(all.0, seconds) };
+    }
+}
+
+/// The menus of a program that are still to be read, by name, and what those
+/// held that are read.
+#[derive(Default)]
+struct Bar {
+    left: Vec<(String, Cf)>,
+    got: Vec<Node>,
+}
+
 /// The processes this one runs in: its shell and its terminal.
 fn own() -> Vec<u32> {
     let all: HashMap<u32, u32> = run_out(Command::new("/bin/ps").args(["-axo", "pid=,ppid="])).map(|o| String::from_utf8_lossy(&o).lines().filter_map(|l| l.trim().split_once(char::is_whitespace).and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))).collect()).unwrap_or_default();
@@ -575,6 +612,52 @@ fn own() -> Vec<u32> {
 /// The program the person has to allow: the terminal, or Meccha itself.
 fn who(own: &[u32]) -> String {
     own.iter().rev().find_map(|p| path_of(*p).split(".app/").next().filter(|s| s.starts_with('/') && !s.ends_with(&file_of(*p))).and_then(|s| s.rsplit('/').next().map(str::to_string))).unwrap_or_else(|| "the terminal Meccha runs in".into())
+}
+
+/// A control tells what lies in it along with what it is.
+impl Ask for Mac {
+    type El = Cf;
+
+    fn each(&mut self, els: &[Cf], until: Instant) -> Vec<Option<Node>> {
+        els.iter()
+            .map(|e| {
+                if Instant::now() >= until {
+                    return None;
+                }
+                let (n, kids) = self.read(e, 0)?;
+                self.kids.insert(n.id.clone(), kids);
+                Some(n)
+            })
+            .collect()
+    }
+
+    fn below(&mut self, of: &[(Cf, Node)], until: Instant) -> Vec<Option<Vec<Kid<Cf>>>> {
+        of.iter()
+            .map(|(e, n)| {
+                let kids = match self.kids.remove(&n.id) {
+                    Some(k) => k,
+                    None if Instant::now() < until => self.read(e, 0)?.1,
+                    None => return None,
+                };
+                Some(kids.into_iter().map(|k| Kid { id: self.number(&k).to_string(), el: k, is: Is::There }).collect())
+            })
+            .collect()
+    }
+
+    fn shut(&self, n: &Node, _: bool) -> bool {
+        n.role == "scroll bar" || n.role == "menu" && n.rect.empty()
+    }
+
+    fn clips(&self, n: &Node) -> bool {
+        matches!(n.role.as_str(), "table" | "tree" | "list" | "pane")
+    }
+
+    /// What a web page's list holds is no menu.
+    fn fit(&self, n: &mut Node, parent: Option<&Node>, _: Option<Rect>) {
+        if n.role == "menu item" && parent.is_some_and(|p| matches!(p.role.as_str(), "list" | "combo box")) {
+            n.role = "list item".into();
+        }
+    }
 }
 
 impl Mac {
@@ -598,11 +681,11 @@ impl Mac {
     }
 
     pub fn open() -> Result<Mac> {
-        if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
-            unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
-        }
+        patient(ANSWER);
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), unsaid: None, slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        static COUNT: AtomicU32 = AtomicU32::new(1);
+        let mark = (std::process::id() as i64) << 16 | COUNT.fetch_add(1, Ordering::Relaxed) as i64 & 0xFFFF;
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), fronts: None, unsaid: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own(), mark, pass: None })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -714,14 +797,14 @@ impl Mac {
             n.open = Some(number == Some(1.0));
         }
         n.can.push(Can::Show);
-        // A table's rows are its children; what is not in view of thousands
-        // of them is not read.
+        // A table's rows are its children; of very many only those in view
+        // are taken.
         let mut kids = get("AXChildren").map(Cf::list).unwrap_or_default();
-        if kids.len() > 300 {
+        if kids.len() > KIDS {
             if let Some(seen) = get("AXVisibleRows").map(Cf::list).filter(|v| !v.is_empty()) {
                 kids = seen;
             }
-            kids.truncate(300);
+            kids.truncate(KIDS);
         }
         // Entries of web pages carry their words as a value, or in a text of
         // their own.
@@ -729,30 +812,6 @@ impl Mac {
             n.name = value.and_then(Cf::text).filter(|v| !v.is_empty()).or_else(|| kids.iter().take(3).find_map(|k| attribute(k, "AXValue").or_else(|| attribute(k, "AXTitle"))?.text().filter(|t| !t.is_empty()))).unwrap_or_default();
         }
         Some((n, kids))
-    }
-
-    fn collect(&mut self, e: &Cf, depth: usize, clip: Rect, most: usize, end: Instant, out: &mut Tree) {
-        if out.nodes.len() >= most || Instant::now() > end {
-            out.cut = true;
-            return;
-        }
-        let Some((mut n, kids)) = self.read(e, depth) else { return };
-        // What a web page's list holds is no menu.
-        if n.role == "menu item" && out.nodes.iter().rev().find(|p| p.depth < depth).is_some_and(|p| matches!(p.role.as_str(), "list" | "combo box")) {
-            n.role = "list item".into();
-        }
-        // Menus lie over the window, wherever they open.
-        let over = matches!(n.role.as_str(), "menu" | "menu item" | "menu bar");
-        n.away = !over && !n.rect.empty() && n.rect.meet(&clip).empty();
-        let scrolls = !n.rect.empty() && (n.role == "table" || n.role == "tree" || n.role == "list" || n.role == "pane");
-        let inner = if scrolls { clip.meet(&n.rect) } else { clip };
-        let shut = n.role == "scroll bar" || n.role == "menu" && n.rect.empty();
-        out.nodes.push(n);
-        if !shut {
-            for k in kids {
-                self.collect(&k, depth + 1, if over { clip } else { inner }, most, end, out);
-            }
-        }
     }
 
     /// Whether a program did not answer just now.
@@ -938,6 +997,7 @@ impl Mac {
     fn post(&self, e: Ptr, flags: bool) -> Result<()> {
         let e = Cf::own(e).ok_or("macOS did not make the input")?;
         unsafe {
+            CGEventSetIntegerValueField(e.0, MARK, self.mark);
             if flags {
                 CGEventSetFlags(e.0, self.held.iter().map(|k| flag(k)).fold(0, |a, b| a | b));
             }
@@ -1057,30 +1117,55 @@ impl Mac {
         self.shift(e, down as f64, 0.0) && (right == 0 || self.shift(e, 0.0, right as f64))
     }
 
+    /// While the program in front hangs, macOS itself waits for it. So a thread
+    /// of its own asks, one at a time, and what takes longer is not waited for:
+    /// then the uppermost window counts, or of a known program its upper one.
+    /// Waiting takes no more than a tenth of the time.
     fn front(&mut self) -> (u32, Option<u64>) {
-        let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
-        // While the one in front hangs, macOS itself may wait for it: the
-        // uppermost window counts, until it is asked again.
-        if self.unsaid.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+        // As long as a list is open macOS names the program it is of.
+        if let Some(p) = &self.pass {
+            return p.theirs;
+        }
+        if self.unsaid.is_some_and(|again| Instant::now() < again) {
             return (0, None);
         }
-        let began = Instant::now();
-        let app = attribute(&all, "AXFocusedApplication");
-        self.unsaid = (app.is_none() && began.elapsed() > Duration::from_millis(400)).then(Instant::now);
-        let Some(app) = app else { return (0, None) };
-        let mut pid = 0;
-        unsafe { AXUIElementGetPid(app.0, &mut pid) };
-        let pid = pid as u32;
-        // One that hangs must not hold up every look at the desktop: of its
-        // windows the upper one counts, until it is asked again.
-        if self.slow.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(2)) {
-            return (pid, None);
+        let fresh = self.fronts.is_none();
+        let (pid, hear) = self.fronts.get_or_insert_with(|| {
+            let (say, hear) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let app = Cf::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|all| attribute(&all, "AXFocusedApplication"));
+                let Some(app) = app else {
+                    let _ = say.send((0, Some(None)));
+                    return;
+                };
+                let mut pid = 0;
+                unsafe { AXUIElementGetPid(app.0, &mut pid) };
+                let _ = say.send((pid as u32, None));
+                unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
+                let _ = say.send((pid as u32, Some(attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of))));
+            });
+            (0, hear)
+        });
+        let end = Instant::now() + if fresh { FRONT } else { Duration::ZERO };
+        loop {
+            match hear.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok((known, None)) => *pid = known,
+                Ok((known, Some(window))) => {
+                    self.fronts = None;
+                    if fresh {
+                        return (known, window);
+                    }
+                    // It came between two looks, and is of a while ago.
+                    self.unsaid = Some(Instant::now() + FRONT * 9);
+                    return (0, None);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return (*pid, None),
+                Err(_) => {
+                    self.fronts = None;
+                    return (0, None);
+                }
+            }
         }
-        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
-        let began = Instant::now();
-        let window = attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of);
-        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now()));
-        (pid, window)
     }
 }
 
@@ -1088,6 +1173,13 @@ impl Mac {
 fn screen_area() -> i64 {
     let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     rect(b.at, b.size).area()
+}
+
+/// Whatever ends the work here: nothing stays held.
+impl Drop for Mac {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Desk for Mac {
@@ -1163,7 +1255,7 @@ impl Desk for Mac {
             if layer == 8 {
                 asks.push((pid, id));
             }
-            out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, ..Window::default() });
+            out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, sealed: d.at("kCGWindowSharingState").and_then(|v| v.real()) == Some(0.0), ..Window::default() });
         }
         // Others say so of themselves, or leave no way out but an answer.
         self.modal.retain(|id, _| out.iter().any(|w| w.id == *id));
@@ -1227,16 +1319,24 @@ impl Desk for Mac {
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree> {
         let (w, e) = self.found(window)?;
-        if self.next > 60_000 {
+        if self.by_id.len() > 60_000 {
             self.els.clear();
             self.by_id.clear();
+            self.sweeps.clear();
+            self.kids.clear();
+            self.bars.clear();
             self.folds.clear();
             self.unfolded.clear();
             self.menus.clear();
         }
-        let end = Instant::now() + Duration::from_millis(3_000);
-        let mut out = Tree::default();
-        self.collect(&e, 0, w.rect, most, end, &mut out);
+        if self.sweeps.len() > 12 {
+            self.sweeps.clear();
+        }
+        let root = self.number(&e);
+        let mut sweep = self.sweeps.remove(&window).map(|s| s.1).filter(|s| s.root() == root.to_string()).unwrap_or_else(|| Sweep::new(root.to_string(), e));
+        patient(QUICK);
+        let mut out = if sweep.look(self, w.rect, Instant::now() + SOON) { sweep.tree(self, most) } else { Tree { cut: true, ..Tree::default() } };
+        self.sweeps.insert(window, (w.pid, sweep));
         // The menus of its program are at the top of the screen.
         let mut closed = Vec::new();
         if let Some(bar) = app(w.pid).and_then(|a| attribute(&a, "AXMenuBar")) {
@@ -1249,7 +1349,11 @@ impl Desk for Mac {
                     if open {
                         out.nodes.push(n);
                         for m in menus {
-                            self.collect(&m, 2, w.rect, most, end, &mut out);
+                            // An open one is all in view.
+                            let mut below = Sweep::new(self.number(&m).to_string(), m);
+                            if below.look(self, Rect::default(), Instant::now() + SOON) {
+                                out.nodes.extend(below.tree(self, most).nodes.into_iter().map(|n| Node { depth: n.depth + 2, ..n }));
+                            }
                         }
                     } else {
                         closed.push((n.name.clone(), menus));
@@ -1259,24 +1363,44 @@ impl Desk for Mac {
             }
         }
         // They seldom change; whether one can be used is asked when it is.
-        let known = self.menus.get(&w.pid).filter(|(t, _)| t.elapsed() < Duration::from_secs(20)).map(|(_, all)| all.clone());
-        let all = match known {
-            Some(all) => all,
-            None => {
-                let mut all = Vec::new();
-                let end = Instant::now() + Duration::from_millis(1_200);
-                for (name, menus) in closed {
-                    for m in menus {
-                        self.below(&m, w.pid, &name, end, &mut all);
-                    }
-                }
-                self.menus.insert(w.pid, (Instant::now(), all.clone()));
-                all
-            }
-        };
-        out.nodes.extend(all);
+        // That takes a second in some, so it is done between the calls.
+        patient(ANSWER);
+        if self.menus.get(&w.pid).is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(20)) && !self.bars.contains_key(&w.pid) {
+            let left = closed.into_iter().rev().flat_map(|(name, menus)| menus.into_iter().map(move |m| (name.clone(), m))).collect();
+            self.bars.insert(w.pid, Bar { left, got: Vec::new() });
+        }
+        match self.menus.get(&w.pid) {
+            Some((_, all)) => out.nodes.extend(all.iter().cloned()),
+            None => out.rest += self.bars.get(&w.pid).map_or(0, |b| b.left.len()),
+        }
         out.nodes.extend(self.unfolded.iter().filter(|((pid, _), _)| *pid == w.pid).flat_map(|(_, all)| all.iter().cloned()));
         Ok(out)
+    }
+
+    fn more(&mut self, window: u64, most: Duration) -> Result<usize> {
+        let end = Instant::now() + most;
+        let Some((pid, mut sweep)) = self.sweeps.remove(&window) else { return Ok(0) };
+        patient(QUICK);
+        // The menus first: they are few, and everything is in them.
+        let mut left = 0;
+        if let Some(mut bar) = self.bars.remove(&pid) {
+            while Instant::now() < end {
+                let Some((name, menu)) = bar.left.pop() else { break };
+                self.below(&menu, pid, &name, end + Duration::from_millis(300), &mut bar.got);
+            }
+            left = bar.left.len();
+            if left > 0 {
+                self.bars.insert(pid, bar);
+            } else {
+                self.menus.insert(pid, (Instant::now(), bar.got));
+            }
+        }
+        if left == 0 {
+            left = sweep.more(self, end);
+        }
+        patient(ANSWER);
+        self.sweeps.insert(window, (pid, sweep));
+        Ok(left)
     }
 
     fn unfold(&mut self, id: &str) -> Result<bool> {
@@ -1318,7 +1442,7 @@ impl Desk for Mac {
             let kind = attribute(&p, "AXRole").and_then(|r| r.text()).unwrap_or_default();
             if matches!(kind.as_str(), "AXScrollArea" | "AXWindow") {
                 if let (Some(a), Some(s)) = (attribute(&p, "AXPosition").and_then(|v| v.point(1)), attribute(&p, "AXSize").and_then(|v| v.point(2))) {
-                    n.away |= rect(a, s).meet(&n.rect).empty() && !n.rect.empty();
+                    n.away |= !n.rect.empty() && crate::sweep::past(&n, &rect(a, s));
                 }
             }
             if matches!(kind.as_str(), "AXWindow" | "AXMenu" | "AXApplication") {
@@ -1381,6 +1505,17 @@ impl Desk for Mac {
                 done(r)
             }
             Act::Open(open) => {
+                // An open list is a menu inside, and it is this that shuts.
+                let role = |e: &Cf| attribute(e, "AXRole").and_then(|r| r.text());
+                let menu = || attribute(&e, "AXChildren").filter(|_| role(&e).as_deref() != Some("AXMenuBarItem")).and_then(|c| c.list().into_iter().find(|c| role(c).as_deref() == Some("AXMenu")));
+                if let Some(menu) = (!*open).then(menu).flatten() {
+                    let done = done(perform(&menu, "AXCancel"));
+                    let end = Instant::now() + Duration::from_millis(500);
+                    while done && role(&menu).is_some() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    return Ok(done);
+                }
                 let is = attribute(&e, "AXExpanded").map(|v| v.yes());
                 is == Some(*open) || is.is_some() && put(&e, "AXExpanded", &truth(*open)) == 0 || done(perform(&e, if *open { "AXPress" } else { "AXCancel" }))
             }
@@ -1460,8 +1595,32 @@ impl Desk for Mac {
 
     /// While a menu is open every key goes to it.
     fn grabs(&mut self, id: &str) -> Result<bool> {
+        let began = Instant::now();
         let kind = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).and_then(|e| attribute(e, "AXRole")).and_then(|r| r.text());
-        Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
+        // Not known is not no: what is pressed there would open later.
+        if kind.is_none() && began.elapsed() > Duration::from_millis(400) {
+            return Err("that program does not answer now, so nothing was done there. Look with screenshot, or try again in a moment".into());
+        }
+        Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton" | "AXMenuBarItem")))
+    }
+
+    fn leave_keys(&mut self, opens: Option<u64>) -> Result<bool> {
+        let Some(window) = opens else {
+            self.pass = None;
+            return Ok(true);
+        };
+        let ours = self.there(window)?.pid;
+        self.pass = None;
+        let (theirs, at) = match self.front() {
+            (0, _) => self.windows()?.iter().find(|w| w.front).map_or((0, None), |w| (w.pid, Some(w.id))),
+            known => known,
+        };
+        // Within one program both go the same way.
+        if theirs == 0 || theirs == ours || self.trusted().is_err() {
+            return Ok(false);
+        }
+        self.pass = pass::Pass::start(theirs, at, self.mark);
+        Ok(self.pass.is_some())
     }
 
     /// An event posted to a program is lost without a word when it does not
@@ -1724,6 +1883,7 @@ impl Desk for Mac {
     }
 
     fn release(&mut self) {
+        self.pass = None;
         for (button, count) in std::mem::take(&mut self.down) {
             let _ = self.input(&[Step::Up { button, count }]);
         }

@@ -224,7 +224,7 @@ impl Compared {
 
     fn add(&mut self, pairs: impl Iterator<Item = String>) {
         let new: Vec<String> = pairs.filter(|key| self.pairs.insert(key.clone())).collect();
-        if !new.is_empty() {
+        if !new.is_empty() && super::clear::barred(&self.file).is_ok() {
             let _ = crate::durable::append_line(&self.file, &new.join("\n"), false);
         }
     }
@@ -494,7 +494,7 @@ mod tests {
     fn cell(verdict: &str) -> impl Fn(String) -> std::future::Ready<Option<String>> + '_ {
         move |question: String| {
             let count = question.matches("\nA: ").count();
-            std::future::ready(Some(if count == 0 { "no".into() } else { (1..=count).map(|n| format!("{n} | - | {verdict}\n")).collect() }))
+            std::future::ready(Some(if count == 0 { "no".into() } else { (1..=count).map(|n| format!("{n} | - | never | {verdict}\n")).collect() }))
         }
     }
 
@@ -568,7 +568,7 @@ mod tests {
         let judge = |sum: &'static str| {
             move |question: String| {
                 let a: Vec<&str> = question.lines().filter_map(|l| l.strip_prefix("A: ")).collect();
-                std::future::ready(Some(if a.is_empty() { sum.to_string() } else { a.iter().enumerate().map(|(n, a)| format!("{} | - | {}\n", n + 1, if a.contains("meeting") { "against" } else { "different" })).collect() }))
+                std::future::ready(Some(if a.is_empty() { sum.to_string() } else { a.iter().enumerate().map(|(n, a)| format!("{} | - | never | {}\n", n + 1, if a.contains("meeting") { "against" } else { "different" })).collect() }))
             }
         };
         let mut done = Done::default();

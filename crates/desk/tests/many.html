@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Desk many</title>
+<style>body{margin:8px;font:14px sans-serif}.row{height:30px;display:flex;gap:12px;align-items:center}</style>
+<div id="all"></div>
+<script>
+// Rows of a text, a field and a button, far more than can be seen: #1000 is a
+// thousand of them, #1000,700 one more on top every 700 ms, for ever.
+const [many, beat] = location.hash.slice(1).split(',').map(Number)
+let last = many || 1000
+const row = n => {
+  const d = document.createElement('div')
+  d.className = 'row'
+  d.innerHTML = `<span>Request ${n}</span><input aria-label="Note"><button>Accept</button>`
+  d.lastChild.onclick = () => { document.title = `Desk many: accepted ${n}` }
+  return d
+}
+for (let n = last; n >= 1; n--) all.append(row(n))
+// What the window itself knows: which row is on top, how many are seen whole.
+const truth = () => {
+  let seen = 0
+  while (all.children[seen]?.getBoundingClientRect().bottom <= innerHeight) seen++
+  document.title = `Desk many ${last} ${seen}`
+}
+truth()
+onresize = truth
+if (beat) setInterval(() => { all.prepend(row(++last)); truth() }, beat)
+</script>

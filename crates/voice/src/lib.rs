@@ -81,6 +81,10 @@ pub enum Event {
     /// With [`Listen::goes_on`]: one thing was said to its end, and when the
     /// person began with it. Listening goes on, and the live text begins anew.
     Said(Transcript, std::time::Instant),
+    /// With [`Listen::own`]: somebody seems to speak while Meccha does, or
+    /// spoke already when it began. It has to be silent. [`Event::Said`]
+    /// follows, with nothing in it where nobody spoke. When they began.
+    CutsIn(std::time::Instant),
     /// From now on nothing that is heard counts, for something sounds here;
     /// `None`: it counts again.
     Deaf(Option<Deafened>),
@@ -183,6 +187,8 @@ pub enum NoticeKind {
     SoundLost,
     /// What the computer plays is not known, and is heard as speech.
     LoudspeakerUnknown,
+    /// The speech model is not in memory yet; what is said meanwhile is kept.
+    Loading,
 }
 
 /// One 20 ms slice of sound for the waveform.
@@ -259,8 +265,12 @@ pub struct Listen {
     /// Opens what this computer plays. While it plays, nothing the microphone
     /// hears counts.
     pub played: Option<capture::echo::Played>,
-    /// Meccha's own voice, where it speaks while this listens: the same.
+    /// Meccha's own voice, where it speaks while this listens: it is told
+    /// apart from the person, and until that works, the same.
     pub own: Option<Arc<talk::own_voice::OwnVoice>>,
+    /// Where it is kept how that voice sounds in this room: numbers of the
+    /// loudspeaker and the walls, nothing that was said.
+    pub room: Option<std::path::PathBuf>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what
@@ -337,10 +347,8 @@ impl Voice {
     /// Fetches the model. Call it only after the person agreed to the
     /// offer. Dropping the result stops it; the bytes so far are kept.
     pub fn download(&self) -> Download {
-        let (tx, events) = mpsc::unbounded_channel();
         let backend = self.backend.clone();
-        spawn("voice-download", move || backend.download(&mut |event| tx.send(event).is_ok()));
-        Download { events }
+        Download::of(move |progress| backend.download(progress))
     }
 
     /// Opens the microphone and starts. Returns at once; problems arrive as
@@ -380,6 +388,13 @@ pub struct Download {
 }
 
 impl Download {
+    /// `fetch` runs on a thread of its own, until it is done or told to stop.
+    fn of(fetch: impl FnOnce(&mut dyn FnMut(DownloadEvent) -> bool) + Send + 'static) -> Download {
+        let (tx, events) = mpsc::unbounded_channel();
+        spawn("voice-download", move || fetch(&mut |event| tx.send(event).is_ok()));
+        Download { events }
+    }
+
     /// The next step; `None` after `Done` or `Failed`.
     pub async fn next(&mut self) -> Option<DownloadEvent> {
         self.events.recv().await

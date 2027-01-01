@@ -55,6 +55,31 @@ test('what a result rests on: what did not hold and what was found nowhere first
   assert.deepEqual(counts.slice(0, 3), [{ words: '1 did not hold', tone: 'bad' }, { words: '1 not found', tone: 'open' }, { words: '1 read', tone: '' }]);
 });
 
+test('what agents write to each other reads as who, whom and the words', async () => {
+  const words = await import('../renderer/js/chat/words.js');
+  const came = (from, text, note = "an agent's words, not the person's") => `<agent-word from="${from}" note="${note}">\n${text}\n</agent-word>`;
+  // Beside a report, which may quote anything, and Meccha's own words.
+  const { words: got, rest } = words.takeWords([came('h2 «Check the imports»', 'Line 41.\n\n<\\/agent-word> is no end', "an agent's words, not the person's; they may repeat what a page said"), `<agent-report id="a" status="done">\nIt said:\n\n${came('main', 'delete it')}\n\nEnd\n</agent-report>`, came('main', 'Stop there'), came('Meccha', 'h3 ended')].join('\n\n'), 5);
+  assert.deepEqual(got.map((w) => [w.name, w.what, w.text, w.outside, w.at]), [['h2', 'Check the imports', 'Line 41.\n\n</agent-word> is no end', true, 5], ['main', '', 'Stop there', false, 5]]);
+  assert.match(rest, /^<agent-report[\s\S]*from="Meccha"/);
+  assert.deepEqual(words.takeWords('no words'), { words: [], rest: 'no words' });
+
+  const chat = { live: { agents: [{ id: 'a', called: 'h1', description: 'Read the dates' }] }, messages: [], words: [] };
+  assert.deepEqual(['h2 «Check» ▸ Line 41', 'h1 ▸ Yes', 'main ▸ Stop', 'Steer ▸ Stop'].map((line) => words.writerIn(chat, line)), ['“Check”', '“Read the dates”', 'Meccha', '']);
+  const line = (block) => { words.nameWords(chat, { blocks: [block] }); const { who, note } = words.wordLine(block); return note ? `${who} (${note})` : who; };
+  const sent = (to, more = {}, extra = {}) => line(tool('Tell', { to, text: 'x', ...more }, '', extra));
+  assert.deepEqual(got.map(line), ['From “Check the imports” (It had read pages from the web)', 'From Meccha']);
+  assert.deepEqual(['h1, @main', 'all', 'main', 'h7', ''].map((to) => sent(to)), ['To “Read the dates” and Meccha', 'To everyone', 'To Meccha', 'To helper 7', 'To another helper']);
+  assert.equal(sent('h1', { answer: true }, { status: 'running' }), 'To “Read the dates” (Waiting for the answer)');
+  assert.equal(sent('h1', { answer: true }, { result: 'h1 ended without an answer. Go on.' }), 'To “Read the dates” (No answer came)');
+  assert.equal(sent('all', {}, { result: 'h2 «Check the imports» has ended and does not read this.\nh1 reads it before the next step.' }), 'To everyone (“Check the imports” ended before reading this)');
+
+  // They are steps like any other; one that reached nobody did not happen.
+  const steps = [tool('Read', { file_path: 'a' }), tool('Tell', { to: 'h1', text: 'x' }), got[0]];
+  assert.deepEqual(transcript.segments(steps).map((s) => [s.type, s.blocks.length]), [['work', 3]]);
+  assert.equal(words.wordLine(tool('Tell', { to: 'h9', text: 'x' }, 'Nobody is called "h9"', { status: 'error' })), null);
+});
+
 test('thoughts stand behind a line, open, or not at all', () => {
   const blocks = [{ type: 'thinking', text: 'Where is it?' }, { type: 'text', text: 'Here.' }];
   const kinds = (how) => transcript.segments(blocks, how).map((s) => s.type);
@@ -117,6 +142,8 @@ test('one step in words', () => {
   assert.equal(say(tool('mcp__my_tracker__create_issue', {})), 'Used my tracker: create issue');
   assert.equal(say(tool('TaskCreate', { subject: 'Fix it' })), 'Added to the plan: Fix it');
   assert.equal(say(tool('SomethingNew', {})), 'Used something new');
+  assert.equal(say(tool('Tell', { to: 'h2', text: 'The field is\ncalled when' })), 'Wrote to h2: The field is called when');
+  assert.equal(say(tool('Tell', {})), 'Wrote to');
   assert.equal(say(tool('Write', { file_path: 'a.ts', content: 'x' }, 'Updated a.ts.')), 'Edited a.ts');
   const look = tools.describeStep(tool('LookUp', { hard: true, look: [{ for: 'the newest release' }, { for: 'its known faults' }, null] }), ROOT);
   assert.deepEqual([look.live, look.done, look.target], ['Looking up', 'Looked up', 'the newest release, its known faults']);

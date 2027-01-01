@@ -170,6 +170,7 @@ fn root_record(record: &MissionRecord) -> SubagentRecord {
         entries: Vec::new(),
         prompt: record.goal.clone(),
         session_dir: record.session_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+        called: String::new(),
     }
 }
 
@@ -973,6 +974,7 @@ impl Daemon {
             if super::breaker::gate_open(&runtime.provider.config.base_url) || !self.quiet(in_use) {
                 return None;
             }
+            let _remembers = crate::memory::clear::begins(&runtime.config_dir);
             let (report, spend) = verify::run(&runtime, checks, &|| self.quiet(in_use)).await;
             if report.calls > 0 {
                 verify::mark_checked(&self.state_dir, &cwd, &today);

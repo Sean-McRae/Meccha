@@ -286,6 +286,11 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// Clear what Meccha remembers
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// List, show, and export saved sessions
     Sessions {
         #[command(subcommand)]
@@ -488,6 +493,22 @@ pub enum DaemonAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum MemoryAction {
+    /// Clear all of it, or only some kinds; without a word it says what there is
+    Clear {
+        /// all, long, entries, notes, brains, brain NAME, skills or short; here for this folder only
+        #[arg(value_name = "WHAT")]
+        what: Vec<String>,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum SessionsAction {
     /// List saved sessions, newest first
     #[command(alias = "ls")]
@@ -516,6 +537,9 @@ pub enum SessionsAction {
         /// With --json: everything one of its helpers did
         #[arg(long, value_name = "AGENT_ID", requires = "json", conflicts_with_all = ["whole", "helpers"])]
         helper: Option<String>,
+        /// With --json: what it and its helpers wrote to each other
+        #[arg(long, requires = "json", conflicts_with_all = ["whole", "helpers", "helper"])]
+        words: bool,
     },
     /// Export a session to a Markdown file
     Export {
@@ -525,6 +549,36 @@ pub enum SessionsAction {
         /// Output file [default: exports/<id>-<title>.md in the config directory]
         #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
+    },
+    /// Say what the pictures Meccha was shown take on the disk, or delete them
+    Pictures {
+        /// Session id or unique prefix [default: all sessions]
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+        /// Delete them for good; those a report in the session shows stay
+        #[arg(long)]
+        delete: bool,
+        /// With --delete: do not ask
+        #[arg(long, requires = "delete")]
+        yes: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a session for good, with its pictures and its helpers' work
+    Delete {
+        /// Session id or unique prefix
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+        /// No other window has it open, where Meccha cannot tell that itself
+        #[arg(long)]
+        closed: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -627,6 +681,21 @@ pub struct VoiceArgs {
     /// Save a microphone choice and exit ("default" clears it)
     #[arg(long = "set-microphone", value_name = "ID")]
     pub set_microphone: Option<String>,
+    /// Download Meccha's own voice, then exit
+    #[arg(long)]
+    pub download_voice: bool,
+    /// Save who speaks and exit: a name from `meccha voice --status --json`, or "system" for this computer's own voice
+    #[arg(long, value_name = "NAME")]
+    pub set_voice: Option<String>,
+    /// Save how fast it speaks and exit (1 is its own speed, 0.5 to 3)
+    #[arg(long, value_name = "TIMES")]
+    pub set_speed: Option<f32>,
+    /// Say this text aloud, then exit
+    #[arg(long, value_name = "TEXT")]
+    pub say: Option<String>,
+    /// With --say: write a WAV file instead of playing it
+    #[arg(long, value_name = "FILE", requires = "say")]
+    pub out: Option<std::path::PathBuf>,
     /// Say how texts are read aloud: a request on stdin, the sentences on stdout, line by line
     #[arg(long)]
     pub aloud: bool,

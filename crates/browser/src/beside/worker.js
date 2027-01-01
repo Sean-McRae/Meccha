@@ -31,6 +31,10 @@ chrome.tabs.onRemoved.addListener((tab) => {
   for (const [target, id] of known) if (id === tab) known.delete(target);
 });
 
+// Whether nobody but Meccha has used the mouse and the keyboard lately. Chrome
+// only knows that somebody did.
+globalThis.alone = false;
+
 // The title of the window of this browser the person is in, null when they
 // are in another program, true where the system does not say. (Chrome itself
 // takes a window for focused that asked for it and was not let.)
@@ -41,7 +45,8 @@ const inFront = () => new Promise((done) => {
   waiting.set(++last, done);
   mecchaAsks(JSON.stringify({ front: last }));
 });
-globalThis.told = (n, title) => {
+globalThis.told = (n, title, nobody) => {
+  alone = nobody;
   waiting.get(n)?.(title);
   waiting.delete(n);
 };
@@ -49,7 +54,7 @@ globalThis.told = (n, title) => {
 // The tab in front of the person, when somebody has touched the computer in
 // the last minute.
 async function front(title) {
-  if (title === null) return undefined;
+  if (title === null || alone) return undefined;
   const windows = await chrome.windows.getAll({ populate: true });
   const shows = (w) => w?.tabs?.find((t) => t.active);
   // The system says it first: on a slow computer Chrome does not know yet that
@@ -65,7 +70,7 @@ const named = (window, tab) => typeof window === "string" && !!tab && window.sta
 async function isFront(tab) {
   const title = await inFront();
   if ((await front(title)) === tab.id) return true;
-  if (!tab.incognito || !tab.active || !named(title, tab.title)) return false;
+  if (alone || !tab.incognito || !tab.active || !named(title, tab.title)) return false;
   visited.add(tab.id);
   return true;
 }
@@ -84,7 +89,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
   if (before === tabId) return;
   const title = await inFront();
   const from = sources.get(tabId);
-  const opened = fresh.delete(tabId) && before !== undefined && (title === null || (from !== undefined && from !== before));
+  const opened = fresh.delete(tabId) && before !== undefined && globalThis.mecchaAsks && (title === null || (from !== undefined && from !== before));
   if (opened && (await chrome.tabs.update(before, { active: true }).catch(() => null))) return;
   shown.set(windowId, tabId);
   front(title);
@@ -118,12 +123,14 @@ globalThis.rest = async (target, title) => {
 };
 
 // Whether the person is in a tab, or was since it was last looked at; `seen`
-// says that it is looked at now, `name` what the tab is called.
-globalThis.met = async (target, seen, title, name) => {
+// says that it is looked at now, `name` what the tab is called, `nobody` what
+// `alone` is.
+globalThis.met = async (target, seen, title, name, nobody) => {
+  alone = nobody;
   const id = await tabOf(target);
   if (id === undefined) return { here: false, been: false };
   const listed = await chrome.tabs.get(id).then(() => true, () => false);
-  const here = listed ? (await front(title)) === id : named(title, name);
+  const here = listed ? (await front(title)) === id : !alone && named(title, name);
   if (here) visited.add(id);
   const been = visited.has(id);
   if (seen && !here) visited.delete(id);
@@ -137,11 +144,16 @@ chrome.runtime.onMessage.addListener((said, { tab }, answer) => {
     isFront(tab).then(answer);
     return true;
   }
-  // A link to a new tab (links.js): behind, unless it was the person's click.
-  if (said.opens) Promise.all([isFront(tab), targetOf(tab.id)]).then(([theirs, source]) => {
-    if (globalThis.mecchaAsks) mecchaAsks(JSON.stringify({ ...said, theirs, source }));
-    else chrome.tabs.create({ url: said.opens, active: theirs, openerTabId: tab.id });
-  });
+  // A link to a new tab (links.js): opened behind, unless it was the person's
+  // click or nobody hears of it. The answer says which.
+  if (said.opens) {
+    Promise.all([isFront(tab), targetOf(tab.id)]).then(([theirs, source]) => {
+      const ours = !theirs && !!globalThis.mecchaAsks;
+      if (ours) mecchaAsks(JSON.stringify({ ...said, source }));
+      answer(ours);
+    }).catch(() => answer(false));
+    return true;
+  }
 });
 
 // What was copied is kept where the scripts in the pages find it.

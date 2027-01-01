@@ -4,12 +4,17 @@
 //! from stdin. A live session (`crate::live::dictation`) tells the same events.
 
 use std::io::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::AsyncBufReadExt as _;
 
 use crate::cli::VoiceArgs;
+use crate::voice::aloud;
+use crate::voice::settings::{self, SPEEDS, SYSTEM};
+use crate::voice::talk::mouth::{self, Mouth as _};
+use crate::voice::talk::natural;
 use crate::voice::{DownloadEvent, ErrorKind, Event, Listen, LiveText, Readiness, State, VoiceError};
 
 fn say(text: &str) {
@@ -102,6 +107,7 @@ impl Teller {
                 (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
             }
             Some(Event::SoFar(text)) => (json!({ "type": "halt", "text": text }), None),
+            Some(Event::CutsIn(_)) => (json!({ "type": "cuts_in" }), None),
             Some(Event::Deaf(why)) => (json!({ "type": "deaf", "deaf": why.is_some() }), None),
             Some(Event::Said(transcript, _)) => {
                 self.live = LiveText::default();
@@ -123,6 +129,21 @@ impl Teller {
     }
 }
 
+/// Who speaks, who else there is, and what it takes to have them.
+pub(crate) fn speaks() -> Value {
+    let set = settings::Settings::load().unwrap_or_default();
+    let voices: Vec<Value> = natural::VOICES.iter().map(|v| json!({ "name": v.name, "accent": v.accent, "woman": v.woman })).collect();
+    json!({
+        "voice": mouth::speaker(&set).map_or(SYSTEM, |v| v.name),
+        "speed": exactly(set.speed.unwrap_or(1.0)),
+        "language": natural::LANGUAGE,
+        "downloaded": natural::installed(),
+        "asked": crate::dictate::settings().asked_voice,
+        "offer": offer_json(&natural::offer()),
+        "voices": voices,
+    })
+}
+
 async fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
     let settings = crate::dictate::settings();
     let microphones = engine.microphones().await.unwrap_or_default();
@@ -134,6 +155,7 @@ async fn status(engine: &crate::voice::Voice, json_mode: bool) -> i32 {
         value["microphone"] = json!(settings.microphone);
         value["language"] = json!(settings.language);
         value["microphones"] = microphones_json.clone();
+        value["speaks"] = speaks();
         value
     };
     let on = settings.on;
@@ -216,8 +238,96 @@ async fn set_microphone(engine: &crate::voice::Voice, wanted: &str, json_mode: b
     }
 }
 
-async fn download(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
-    let mut dl = engine.download();
+/// Saves one setting of the voice that speaks.
+fn set(what: &str, key: &str, value: Value, json_mode: bool) -> i32 {
+    match crate::dictate::save(key, value) {
+        Ok(()) if json_mode => emit(json!({ "ok": true })),
+        Ok(()) => say(&format!("{what} saved.")),
+        Err(error) => return failed(&VoiceError::new(ErrorKind::Internal, format!("The setting could not be saved ({error})"), "Try again"), json_mode),
+    }
+    0
+}
+
+fn failed(error: &VoiceError, json_mode: bool) -> i32 {
+    if json_mode {
+        emit(error_json(error));
+    } else {
+        eprintln!("{error}");
+    }
+    1
+}
+
+fn set_voice(name: &str, json_mode: bool) -> i32 {
+    match natural::speaker(name).map(|v| v.name).or(name.trim().eq_ignore_ascii_case(SYSTEM).then_some(SYSTEM)) {
+        Some(name) => {
+            // Who chose a voice need not be asked any more whether they want one.
+            let _ = crate::dictate::save("asked_voice", json!(true));
+            set("Voice", "speaks_as", json!(name), json_mode)
+        }
+        None => {
+            let names = natural::VOICES.iter().map(|v| v.name).collect::<Vec<_>>().join(", ");
+            failed(&VoiceError::new(ErrorKind::Settings, format!("There is no voice {}", name.trim()), format!("Choose {SYSTEM} or one of: {names}")), json_mode)
+        }
+    }
+}
+
+/// As it was written: 1.2, not 1.2000000476837158.
+fn exactly(number: f32) -> f64 {
+    number.to_string().parse().unwrap_or(1.0)
+}
+
+fn set_speed(speed: f32, json_mode: bool) -> i32 {
+    if SPEEDS.contains(&speed) {
+        return set("Speed", "speed", json!(exactly(speed)), json_mode);
+    }
+    failed(&VoiceError::new(ErrorKind::Settings, format!("{speed} is no speed it can speak at"), format!("Choose one from {} to {}", SPEEDS.start(), SPEEDS.end())), json_mode)
+}
+
+/// Says a text, aloud or into a file.
+fn speak(text: &str, args: &VoiceArgs) -> i32 {
+    let mut voice = mouth::chosen();
+    let mut out: Option<(u32, Box<dyn crate::voice::play::Speaker>)> = None;
+    let (mut rate, mut all, mut wrong) = (0, Vec::new(), None);
+    for sentence in aloud::sentences(&aloud::markdown::blocks(text), args.language.as_deref(), false) {
+        let said = voice.say(&sentence.say, sentence.language, &mut |of: u32, sound: &[f32]| {
+            if args.out.is_some() {
+                // One file has one rate: that of its first sentence.
+                let sound = if rate == 0 || rate == of { sound.to_vec() } else { crate::voice::sound::Resampler::between(of, rate).push(sound) };
+                rate = if rate == 0 { of } else { rate };
+                all.extend(sound);
+                return true;
+            }
+            if out.as_ref().is_none_or(|(open, _)| *open != of) {
+                match crate::voice::play::own(of) {
+                    Ok(speaker) => out = Some((of, speaker)),
+                    Err(error) => (out, wrong) = (None, Some(error)),
+                }
+            }
+            let Some((_, speaker)) = &mut out else { return false };
+            wrong = sound.chunks((of / 50).max(1) as usize).find_map(|part| speaker.play(part).err());
+            wrong.is_none()
+        });
+        if let Some(error) = said.err().or(wrong.take()) {
+            return failed(&error, args.json);
+        }
+    }
+    if let Some(file) = &args.out {
+        if let Err(error) = std::fs::write(file, mouth::as_wave(rate, &all)) {
+            return failed(&VoiceError::new(ErrorKind::Internal, format!("{} could not be written ({error})", file.display()), "Choose another place"), args.json);
+        }
+    } else if out.is_some() {
+        // Its last moment still sounds.
+        std::thread::sleep(Duration::from_millis(u64::from(crate::voice::play::AHEAD)));
+    }
+    if args.json {
+        emit(json!({ "ok": true, "who": voice.who() }));
+    } else {
+        say(&format!("Spoken by {}.", voice.who()));
+    }
+    0
+}
+
+async fn download(mut dl: crate::voice::Download, args: &VoiceArgs) -> i32 {
     let mut failed = None;
     while let Some(event) = dl.next().await {
         match event {
@@ -232,14 +342,16 @@ async fn download(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
                 }
             }
             DownloadEvent::Done => {
-                crate::dictate::downloaded();
+                if args.download {
+                    crate::dictate::downloaded();
+                }
                 if args.enable {
                     let _ = crate::dictate::save("on", json!(true));
                 }
                 if args.json {
                     emit(json!({ "type": "done" }));
                 } else {
-                    say("Voice is ready.");
+                    say(if args.download { "Voice is ready." } else { "Meccha's voice is ready." });
                 }
                 return 0;
             }
@@ -283,6 +395,7 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         goes_on: None,
         played: None,
         own: None,
+        room: None,
     });
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -330,7 +443,7 @@ fn sentences(line: &str) -> Value {
     struct Read {
         #[serde(default)]
         id: Value,
-        blocks: Vec<crate::voice::aloud::Block>,
+        blocks: Vec<aloud::Block>,
         #[serde(default)]
         language: Option<String>,
         #[serde(default)]
@@ -338,26 +451,96 @@ fn sentences(line: &str) -> Value {
     }
     match serde_json::from_str::<Read>(line) {
         Ok(Read { id, blocks, language, chosen }) => {
-            json!({ "type": "sentences", "id": id, "sentences": crate::voice::aloud::sentences(&blocks, language.as_deref(), chosen) })
+            let set = settings::Settings::load().unwrap_or_default();
+            // For these the voice is Meccha's: it is asked for with "say".
+            let own = mouth::is_natural(&set, natural::LANGUAGE).then_some(natural::LANGUAGE);
+            if let Some(speaker) = mouth::speaker(&set).filter(|_| own.is_some()) {
+                // The first sentence does not wait for the voice to load.
+                std::thread::spawn(move || natural::warm_up(speaker));
+            }
+            json!({ "type": "sentences", "id": id, "sentences": aloud::sentences(&blocks, language.as_deref(), chosen), "own": own })
         }
         Err(error) => json!({ "type": "error", "message": format!("This is no text to read aloud ({error})"), "fix": "" }),
     }
 }
 
-/// Answers until stdin closes: whoever reads much aloud starts this once.
-async fn aloud() -> i32 {
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !line.trim().is_empty() {
-            emit(sentences(&line));
+/// `{"type":"say","id":…,"text":"…","language":"en"}`: one sentence as sound,
+/// with `voice` and `speed` where it is not to be as in the settings. Answered
+/// by `sound` (`rate`, `samples`: 16 bits each, in Base64), piece by piece as
+/// it is made, and at the end by `said` with `who`, or by `error`.
+#[derive(serde::Deserialize)]
+struct Say {
+    #[serde(default)]
+    id: Value,
+    text: String,
+    language: String,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    speed: Option<f32>,
+}
+
+/// Says one after the other. What was asked for before the last `hush` is
+/// not said any more, and what is being said ends.
+fn say_all(asked: std::sync::mpsc::Receiver<(u64, Say)>, round: &AtomicU64) {
+    use base64::Engine as _;
+    let mut voice = mouth::Chosen::default();
+    for (of, one) in asked {
+        let wanted = || round.load(Ordering::SeqCst) == of;
+        if !wanted() {
+            continue;
+        }
+        (voice.voice, voice.speed) = (one.voice, one.speed);
+        let said = voice.say(&one.text, &one.language, &mut |rate: u32, sound: &[f32]| {
+            let bytes: Vec<u8> = sound.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+            if wanted() {
+                emit(json!({ "type": "sound", "id": one.id, "rate": rate, "samples": base64::engine::general_purpose::STANDARD.encode(bytes) }));
+            }
+            wanted()
+        });
+        if !wanted() {
+            continue;
+        }
+        match said {
+            Ok(()) => emit(json!({ "type": "said", "id": one.id, "who": voice.who() })),
+            Err(error) => {
+                let mut error = error_json(&error);
+                error["id"] = one.id;
+                emit(error);
+            }
         }
     }
+}
+
+/// Answers until stdin closes: whoever reads much aloud starts this once.
+async fn read_aloud() -> i32 {
+    let round = std::sync::Arc::new(AtomicU64::new(0));
+    let (say, asked) = std::sync::mpsc::channel();
+    let of = round.clone();
+    std::thread::spawn(move || say_all(asked, &of));
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        let what = serde_json::from_str::<Value>(line).unwrap_or_default();
+        match what["type"].as_str() {
+            Some("hush") => {
+                round.fetch_add(1, Ordering::SeqCst);
+            }
+            Some("say") => match serde_json::from_value::<Say>(what) {
+                Ok(one) => drop(say.send((round.load(Ordering::SeqCst), one))),
+                Err(error) => emit(json!({ "type": "error", "message": format!("This is no sentence to say ({error})"), "fix": "" })),
+            },
+            _ if !line.is_empty() => emit(sentences(line)),
+            _ => {}
+        }
+    }
+    round.fetch_add(1, Ordering::SeqCst);
     0
 }
 
 pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
     if args.aloud {
-        return Ok(aloud().await);
+        return Ok(read_aloud().await);
     }
     crate::dictate::reload_settings();
     let engine = crate::dictate::engine();
@@ -368,7 +551,19 @@ pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
         return Ok(set_microphone(&engine, id, args.json).await);
     }
     if args.download {
-        return Ok(download(&engine, &args).await);
+        return Ok(download(engine.download(), &args).await);
+    }
+    if args.download_voice {
+        return Ok(download(natural::download(), &args).await);
+    }
+    if let Some(name) = &args.set_voice {
+        return Ok(set_voice(name, args.json));
+    }
+    if let Some(speed) = args.set_speed {
+        return Ok(set_speed(speed, args.json));
+    }
+    if let Some(text) = args.say.clone() {
+        return Ok(tokio::task::spawn_blocking(move || speak(&text, &args)).await?);
     }
     Ok(dictate(&engine, &args).await)
 }

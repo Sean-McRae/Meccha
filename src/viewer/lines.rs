@@ -1913,6 +1913,7 @@ mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         };
         let records = vec![mk("a", "main"), mk("b", "main"), mk("c", "a")];
         assert_eq!(list_order(&records), vec![(0, 0), (2, 1), (1, 0)]);
@@ -1938,6 +1939,7 @@ mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         };
         let wide = list_row(&record, 0, false, 100, false);
         assert_eq!(wide[0], "  ● interrupted · general-purpose · Audit error handling paths · 12 tool uses · 41s");
@@ -1968,6 +1970,7 @@ mod tests {
             entries: Vec::new(),
             prompt: "audit the parser".into(),
             session_dir: String::new(),
+            called: String::new(),
         };
         let row = list_row(&record, 0, false, 100, false);
         assert_eq!(row[1].trim(), "⎿  The parser has no memory bugs; every buffer is bounds-checked.");

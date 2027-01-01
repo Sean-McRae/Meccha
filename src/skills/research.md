@@ -144,9 +144,10 @@ again. It does not need to be general.
 
 - A script for a repeated multi-step chore (in the project, or the scratch
   directory for one-offs).
-- A skill: `.meccha/skills/<name>/SKILL.md` for this project, or
-  `{skills_dir}/<name>/SKILL.md` for every project. Frontmatter `name:` and
-  `description:` (say when to use it), then short, parameterized steps.
+- A skill: `{skills_dir}/<name>/SKILL.md` when it holds in any folder, or
+  `.meccha/skills/<name>/SKILL.md` when it speaks of this project. Frontmatter
+  `name:` and `description:` (say when to use it), then short, parameterized
+  steps, where they come from, how you tried them and what is still unsure.
 - A tool: a small CLI, or an MCP server configured in `.meccha/mcp.json`.
 
 Run it on a real case before you save or rely on it, keep it small, and

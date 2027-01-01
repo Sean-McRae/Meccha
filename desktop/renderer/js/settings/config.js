@@ -20,15 +20,16 @@ export function configSections(settings, skip = () => false) {
 
 export const sentence = (text) => (text ? text[0].toUpperCase() + text.slice(1) : '');
 
-/** The control for one setting: a switch for on and off, else a list. */
-export function configControl(one, put, label = one.label) {
+/** The control for one setting: a switch for on and off, else a list. `said`: a choice in the words of this window. */
+export function configControl(one, put, label = one.label, said = {}) {
+  const words = (value) => said[value] || sentence(value);
   const known = one.options.some((o) => o.label === one.value);
   if (known && one.options.length === 2 && one.options.every((o) => ['on', 'off'].includes(o.label))) {
     const control = onOff({ label, checked: one.value === 'on', onchange: (on) => put(one, on ? 'on' : 'off', () => control.set(one.value === 'on')) });
     return control;
   }
-  const options = one.options.map((o) => ({ value: o.label, label: sentence(o.label) }));
-  const control = select({ label, options: known ? options : [{ value: one.value, label: sentence(one.value) }, ...options], value: one.value, onchange: (value) => put(one, value, () => control.set(one.value)) });
+  const options = one.options.map((o) => ({ value: o.label, label: words(o.label) }));
+  const control = select({ label, options: known ? options : [{ value: one.value, label: words(one.value) }, ...options], value: one.value, onchange: (value) => put(one, value, () => control.set(one.value)) });
   return control;
 }
 
