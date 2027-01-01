@@ -344,7 +344,9 @@ mod tests {
         };
         let work: Vec<Message> = (1..9).flat_map(step).collect();
         let request = format!("{ask}. {said}");
-        let turn = methods::Turn { request: &request, messages: &work, proof: vec![said.clone()], seconds: 9, model: "m", trust: Trust::Trusted };
+        let mut way = methods::Way::default();
+        way.add(&work);
+        let turn = methods::Turn { request: &request, way: &way, unfinished: false, proof: vec![said.clone()], seconds: 9, model: "m", trust: Trust::Trusted };
         ways.push(("how similar work went", methods::block(&methods::keep(&dir.path().join("methods"), &turn).unwrap())));
 
         let error = "error: libpump.so: cannot open shared object file";

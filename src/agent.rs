@@ -1807,6 +1807,13 @@ impl Agent {
         self.may_tidy().remember
     }
 
+    /// Keep how this turn's work is done, as far as its checks prove it.
+    fn keep_method(&self, request: &str, way: &crate::memory::methods::Way, proof: Vec<String>, started: std::time::Instant, unfinished: bool) -> Option<String> {
+        use crate::memory::methods;
+        let turn = methods::Turn { request, way, unfinished, proof, seconds: started.elapsed().as_secs(), model: &self.model, trust: self.state.memory.trust() };
+        methods::keep(&methods::root(&self.runtime.config_dir), &turn).map(|m| m.id)
+    }
+
     /// What it may do with the memory by itself: only with a person there.
     fn may_tidy(&self) -> crate::memory::tidy::May {
         let person = self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon();
@@ -4781,6 +4788,9 @@ impl Agent {
             crate::abilities::meet(&self.runtime).await;
         }
         let mut method_used = None;
+        // How it was done so far, and what of it is kept already.
+        let keeps_methods = self.depth == 0 && self.runtime.loaded.settings.memory.limits().keep_methods;
+        let (mut way, mut kept_early) = (crate::memory::methods::Way::default(), None);
         let mut early: Option<Early> = None;
         let mut looking: Option<crate::first_look::Looking> = None;
         // Whose target it is, when the request attacks one, is asked beside
@@ -6032,6 +6042,14 @@ impl Agent {
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+            // What a check has just proved is kept now: work that is broken
+            // off never comes to its end.
+            if keeps_methods && !instructions {
+                way.add(&self.messages[self.messages.len().saturating_sub(2)..]);
+                if let Some(proof) = self.state.memory.proved() {
+                    kept_early = self.keep_method(prompt, &way, proof, started, true).or(kept_early);
+                }
+            }
             // The steward ended a cycle: the next starts as a shift.
             if self.depth == 0 && self.state.org.take_shift() {
                 self.cycle_shift(tx).await;
@@ -6117,17 +6135,17 @@ impl Agent {
         if self.depth == 0 {
             // What this turn's checks say about the memory it had in context.
             let settled = crate::memory::credit::settle(&self.state, &self.runtime, &self.session_id, subtype == "success", &self.system_prompt, &self.messages);
-            if let Some((passed, proof)) = settled.filter(|_| self.runtime.loaded.settings.memory.limits().keep_methods) {
-                use crate::memory::{methods, Trust};
+            if let Some((passed, proof)) = settled.filter(|_| keeps_methods) {
+                use crate::memory::methods;
                 let root = methods::root(&self.runtime.config_dir);
                 if let Some(id) = &method_used {
                     methods::settle(&root, id, passed);
                 }
                 if passed && !instructions {
-                    let trust = if self.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
-                    let messages = self.messages.get(turn_start..).unwrap_or(&[]);
-                    let turn = methods::Turn { request: prompt, messages, proof, seconds: started.elapsed().as_secs(), model: &self.model, trust };
-                    methods::keep(&root, &turn);
+                    self.keep_method(prompt, &way, proof, started, false);
+                } else if let Some(id) = kept_early {
+                    // It ended otherwise than it looked on the way.
+                    let _ = std::fs::remove_file(methods::path(&root, &id));
                 }
             }
             let _ = self.persist_harness_state();

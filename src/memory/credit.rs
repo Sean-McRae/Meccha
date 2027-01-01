@@ -190,6 +190,11 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
     out.into_iter().collect()
 }
 
+/// What settled it, shortened.
+pub(super) fn proof(outcomes: &BTreeMap<String, (bool, String)>) -> Vec<String> {
+    outcomes.keys().take(5).map(|k| crate::tools::truncate_text(k, 120)).collect()
+}
+
 /// End of a root agent's turn: log what its checks settled, if any did. A
 /// turn that was interrupted or failed settles nothing. Returns whether all
 /// passed, and what they were.
@@ -202,7 +207,7 @@ pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, 
         ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         session: session.to_string(),
         passed: outcomes.values().all(|(passed, _)| *passed),
-        checks: outcomes.keys().take(5).map(|k| crate::tools::truncate_text(k, 120)).collect(),
+        checks: proof(&outcomes),
         failed: outcomes.values().filter(|(passed, event)| !passed && !event.is_empty()).map(|(_, event)| event.clone()).take(5).collect(),
         entries: in_context(runtime, system_prompt, messages),
     };
