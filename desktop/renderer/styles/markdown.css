@@ -345,3 +345,7 @@
   content-visibility: auto;
   overflow-clip-margin: 4px; /* room for focus rings */
 }
+
+.md > .sooner {
+  content-visibility: visible;
+}
