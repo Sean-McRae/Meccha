@@ -13,6 +13,7 @@ use crate::runtime::Runtime;
 use crate::tools::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const HEADING: &str = "## Still holds (the person's standing wishes, in their exact words)";
@@ -57,9 +58,10 @@ pub struct Register {
     file: Mutex<Option<PathBuf>>,
     /// Their messages since this session was opened, whole, as they came.
     said: Mutex<Vec<String>>,
-    /// One reading at a time: five helpers started together share it, and
-    /// that a model had no answer for so many messages.
-    reading: tokio::sync::Mutex<usize>,
+    /// One reading at a time: five helpers started together share it.
+    reading: tokio::sync::Mutex<()>,
+    /// For so many messages a model had no answer.
+    in_vain: AtomicUsize,
 }
 
 /// What a model named in a reply.
@@ -245,8 +247,8 @@ impl Register {
         if !enabled(&runtime.app_config) {
             return true;
         }
-        let mut in_vain = self.reading.lock().await;
-        self.read(runtime, state, model, &mut in_vain).await
+        let _one = self.reading.lock().await;
+        self.read(runtime, state, model).await
     }
 
     /// The same before a helper starts: what a model just had no answer to is
@@ -255,13 +257,19 @@ impl Register {
         if self.unread() == 0 || !enabled(&runtime.app_config) {
             return;
         }
-        let mut in_vain = self.reading.lock().await;
-        if self.unread() != *in_vain {
-            self.read(runtime, state, model, &mut in_vain).await;
+        // Thousands that start do not stand in line to learn that there is
+        // nothing to do, nor whoever comes after them.
+        let asked_in_vain = || self.unread() == self.in_vain.load(Ordering::SeqCst);
+        if asked_in_vain() {
+            return;
+        }
+        let _one = self.reading.lock().await;
+        if !asked_in_vain() {
+            self.read(runtime, state, model).await;
         }
     }
 
-    async fn read(&self, runtime: &Runtime, state: &AppState, model: &str, in_vain: &mut usize) -> bool {
+    async fn read(&self, runtime: &Runtime, state: &AppState, model: &str) -> bool {
         let until = tokio::time::Instant::now() + PATIENCE;
         loop {
             let piece = self.next_piece();
@@ -279,7 +287,7 @@ impl Register {
             };
             let options = crate::models::side::separate_options(None);
             let reply = tokio::time::timeout_at(until, runtime.provider.stream_with_options(&request, options, &|_| {}, &|_| {})).await;
-            *in_vain = self.unread();
+            self.in_vain.store(self.unread(), Ordering::SeqCst);
             let Ok(Ok(response)) = reply else { return false };
             state.add_usage(&response.usage);
             let (_, named) = split(&response.text());
@@ -287,7 +295,7 @@ impl Register {
                 return false;
             }
             self.take(&named, piece.len(), &[]);
-            *in_vain = 0;
+            self.in_vain.store(0, Ordering::SeqCst);
         }
     }
 
@@ -383,6 +391,20 @@ mod tests {
         assert!(later.open(dir.path()));
         assert_eq!(texts(&later), ["Und nie mehr als 80 Wörter."]);
         assert!(later.for_helper().unwrap().contains("> Und nie mehr als 80 Wörter."));
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_in_vain_holds_no_helper_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let register = Register::default();
+        register.take_up("Never touch the blue file.");
+        register.in_vain.store(register.unread(), Ordering::SeqCst);
+        // Whoever reads meanwhile is not waited for.
+        let _reads = register.reading.lock().await;
+        let starts = register.before_a_helper(&ctx.runtime, &ctx.state, "m");
+        tokio::time::timeout(std::time::Duration::from_secs(5), starts).await.expect("it starts at once");
+        assert_eq!(register.unread(), 1);
     }
 
     #[test]
