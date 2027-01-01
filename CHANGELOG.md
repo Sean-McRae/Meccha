@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- **Meccha uses its own voice in everything it makes.** A film it built itself, rather than filmed from a window, got a stranger's voice from the web, because nobody had told Meccha that it has one. Now it knows from the start, also whether the voice you chose is on your computer yet.
+- **A spoken file says when each sentence begins.** `meccha voice --say "..." --out film.wav --json` gives the times, so that pictures can follow the words.
+
 ## v0.27.1 (2027-01-01)
 
 - **Your own services are no longer held back.** Meccha checked with every request whether an address belonged to the work, and sometimes kept the work from a harmless program on your own computer. That check is switched off until there is a better one. Permission modes, your rules and the sandbox work as before. In the modes that ask, commands that test a system of yours now ask like any other.

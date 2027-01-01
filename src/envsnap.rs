@@ -14,6 +14,7 @@
 //! the machine (its card, its programs and their versions) is remembered from
 //! the session before and looked at again meanwhile: only a change is told.
 
+use crate::voice::talk::{mouth, natural};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -150,13 +151,14 @@ impl Probes {
         let (tell, says) = channel::<Said>();
         let open = vec![Fact::Git, Fact::Toolchains, Fact::Graphics, Fact::Instruments];
         let path = std::env::var_os("PATH").unwrap_or_default();
+        let voice = voice();
         let place = |fact: Fact| {
             let dir = keep.as_ref()?;
             Some(match fact {
                 Fact::Git => return None,
                 Fact::Toolchains => Kept::new(dir, fact, (&path, cwd, &project.toolchains)),
                 Fact::Graphics => Kept::new(dir, fact, ()),
-                Fact::Instruments => Kept::new(dir, fact, (&path, INSTRUMENTS)),
+                Fact::Instruments => Kept::new(dir, fact, (&path, INSTRUMENTS, &voice)),
             })
         };
         let kept = open.iter().filter_map(|fact| Some((*fact, place(*fact)?.read()?))).collect();
@@ -186,10 +188,11 @@ impl Probes {
             // Unsaid, models leave it idle or ask first.
             graphics(deadline).or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string())).map(|gpu| format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · "))).unwrap_or_default()
         }));
-        let searched = path.clone();
+        let (searched, said) = (path.clone(), voice.clone());
         probe(Fact::Instruments, Box::new(move || {
             let here = on_path(INSTRUMENTS, &searched, deadline);
-            if here.is_empty() { String::new() } else { format!("Programs here for making things: {} (more can be installed)\n", here.join(", ")) }
+            let programs = if here.is_empty() { String::new() } else { format!("Programs here for making things: {} (more can be installed)\n", here.join(", ")) };
+            programs + &said
         }));
         Probes { cwd: cwd.to_path_buf(), began, project, open, kept, says }
     }
@@ -473,6 +476,23 @@ const INSTRUMENTS: &[&str] = &[
     "hf", "docker", "podman", "xvfb-run",
 ];
 
+/// The voice the person chose is there for whatever is made, not only for a
+/// film of a window. A model that is not told takes a stranger's from the web.
+fn voice() -> String {
+    let set = crate::voice::settings::Settings::load().unwrap_or_default();
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").replace('\\', "/")).unwrap_or_else(|_| "meccha".into());
+    spoken(&exe, mouth::speaker(&set).map(|s| s.name), natural::installed(), natural::offer().bytes)
+}
+
+fn spoken(exe: &str, chosen: Option<&str>, there: bool, bytes: u64) -> String {
+    let who = match chosen {
+        Some(name) if there => format!("{name}, whom the person chose, for English, and this computer's voice for other languages"),
+        Some(name) => format!("this computer's voice; {name}, much more like a person, comes with --download-voice ({} MB, ask first)", bytes.div_ceil(1_000_000)),
+        None => "this computer's voice, as the person chose".to_string(),
+    };
+    format!("Your own voice, for anything that is to be heard: \"{exe}\" voice --say \"TEXT\" --out FILE.wav --json writes it and says when each sentence begins. It is {who}.\n")
+}
+
 /// Which of `names` are in the folders of `path`, in order. Under Windows
 /// the path also holds many Windows folders: asking them takes seconds, and
 /// none has a program by its Linux name.
@@ -754,5 +774,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.path().join("started").exists());
         assert_eq!(run(dir.path(), "echo", &["hi"], Instant::now() + Duration::from_secs(60)).as_deref(), Some("hi\n"));
+    }
+
+    /// Somebody who makes a film by themselves has to know that they have a
+    /// voice, whose it is, and what it takes where it is not there yet.
+    #[test]
+    fn the_work_is_told_that_it_has_a_voice() {
+        let told = |chosen, there| spoken("C:/Program Files/m/meccha.exe", chosen, there, 72_400_000);
+        let here = told(Some("Everly"), true);
+        assert!(here.contains("\"C:/Program Files/m/meccha.exe\" voice --say") && here.contains("It is Everly, whom the person chose") && !here.contains("download"), "{here}");
+        let missing = told(Some("Everly"), false);
+        assert!(missing.contains("It is this computer's voice; Everly") && missing.contains("--download-voice (73 MB, ask first)"), "{missing}");
+        let none = told(None, true);
+        assert!(none.contains("It is this computer's voice, as the person chose") && !none.contains("Everly"), "{none}");
+        assert!([here, missing, none].iter().all(|line| line.ends_with(".\n") && line.matches('\n').count() == 1));
     }
 }

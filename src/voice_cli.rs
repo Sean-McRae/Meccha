@@ -285,10 +285,13 @@ fn set_speed(speed: f32, json_mode: bool) -> i32 {
 
 /// Says a text, aloud or into a file.
 fn speak(text: &str, args: &VoiceArgs) -> i32 {
-    let mut voice = mouth::chosen();
+    // What goes into a file is for others, at the voice's own speed.
+    let mut voice = if args.out.is_some() { mouth::unhurried() } else { mouth::chosen() };
+    let mut when: Vec<Value> = Vec::new();
     let mut out: Option<(u32, Box<dyn crate::voice::play::Speaker>)> = None;
     let (mut rate, mut all, mut wrong) = (0, Vec::new(), None);
     for sentence in aloud::sentences(&aloud::markdown::blocks(text), args.language.as_deref(), false) {
+        let before = all.len();
         let said = voice.say(&sentence.say, sentence.language, &mut |of: u32, sound: &[f32]| {
             if args.out.is_some() {
                 // One file has one rate: that of its first sentence.
@@ -310,6 +313,8 @@ fn speak(text: &str, args: &VoiceArgs) -> i32 {
         if let Some(error) = said.err().or(wrong.take()) {
             return failed(&error, args.json);
         }
+        let at = |samples: usize| (samples as f64 / f64::from(rate.max(1)) * 100.0).round() / 100.0;
+        when.push(json!({ "say": sentence.say, "from": at(before), "to": at(all.len()), "who": voice.who() }));
     }
     if let Some(file) = &args.out {
         if let Err(error) = std::fs::write(file, mouth::as_wave(rate, &all)) {
@@ -320,7 +325,12 @@ fn speak(text: &str, args: &VoiceArgs) -> i32 {
         std::thread::sleep(Duration::from_millis(u64::from(crate::voice::play::AHEAD)));
     }
     if args.json {
-        emit(json!({ "ok": true, "who": voice.who() }));
+        let mut told = json!({ "ok": true, "who": voice.who() });
+        if args.out.is_some() {
+            told["seconds"] = when.last().map_or(json!(0.0), |last| last["to"].clone());
+            told["sentences"] = json!(when);
+        }
+        emit(told);
     } else {
         say(&format!("Spoken by {}.", voice.who()));
     }
