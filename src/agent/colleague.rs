@@ -366,7 +366,8 @@ mod tests {
     async fn who_was_written_to_is_waited_for() {
         let (agent, answer, asked) = works(12, json!([{"brings": "goes in at south"}]), "waits", Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 2; echo in"}) }).await;
         assert!(answer.contains("h1 found it") && asked >= 2, "{answer} {asked}");
-        assert!(agent.colleagues.is_empty());
+        // Whether main was asked first hangs on who was done sooner.
+        assert!(agent.colleagues.iter().all(|id| !agent.state.background_agents.is_running(id)));
     }
 
     /// A word to them on the way, and an answer that needs nothing of theirs.

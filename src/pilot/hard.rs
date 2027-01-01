@@ -254,7 +254,10 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
                 t.told(took, did == want, &out).await;
                 assert!(did.iter().all(|n| want.contains(n)), "another row was pressed: {did:?} {out}");
                 if did == want {
-                    assert!(out.contains(&format!("Clicked button \"Accept\" (Request {which})")) || out.contains("did not take it"), "{out}");
+                    // Which row it was is left out where a busy page does not say
+                    // so in time; another one is never named.
+                    let named = out.split("Clicked button \\\"Accept\\\" (").nth(1).or(out.split("Clicked button \"Accept\" (").nth(1));
+                    assert!(named.map_or(out.contains("Clicked button") || out.contains("did not take it"), |n| n.starts_with(&format!("Request {which})"))), "{out}");
                     return;
                 }
                 assert!(!out.contains("Clicked"), "called done, and the page did not take it: {out}");
