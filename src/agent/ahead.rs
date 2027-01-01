@@ -316,6 +316,7 @@ impl Agent {
             finished_results: self.finished_results.clone(),
             begun: self.begun.clone(),
             hands,
+            expects: self.expects,
             room: self.room.clone(),
             shown: self.shown.clone(),
             outputs_go_soon: false,
@@ -435,7 +436,7 @@ impl Agent {
         if !takes_steps(name) || hooks.has("PreToolUse") {
             return false;
         }
-        let Some(act) = as_act(input) else { return false };
+        let Some(act) = as_act(&self.to_run(name, input)) else { return false };
         matches!(self.permissions.check(name, &crate::tools::browser::placed(&self.session_id, name, &act)), Decision::Allow)
     }
 
@@ -448,6 +449,7 @@ impl Agent {
             *block = own.clone();
         }
         self.note_begun(reply);
+        let input = self.to_run(&name, &input);
         if let Some(hands) = &self.hands {
             *hands.written.lock().unwrap() = Some(input.clone());
         }

@@ -417,6 +417,8 @@ pub struct Agent {
     begun: Arc<std::sync::Mutex<Vec<Block>>>,
     /// Set on the copy that runs calls while their reply is being written.
     hands: Option<ahead::Hands>,
+    /// Its calls may say what they should show ([`crate::expect`]).
+    expects: bool,
     /// Characters the results of the running batch may still add.
     room: Arc<std::sync::atomic::AtomicUsize>,
     /// A result of this batch has been shown.
@@ -1129,6 +1131,7 @@ impl Agent {
             finished_results: Default::default(),
             begun: Default::default(),
             hands: None,
+            expects: crate::expect::on(),
             room: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             shown: Default::default(),
             outputs_go_soon: false,
@@ -1232,6 +1235,9 @@ impl Agent {
                     // cached prompt from the tools onward.
                     def.description.push(' ');
                     def.description.push_str(self.agent_tool_note.get_or_init(swarm_concurrency_note));
+                }
+                if self.expects {
+                    crate::expect::offer(&mut def);
                 }
                 def
             })
@@ -2140,8 +2146,12 @@ impl Agent {
         }
     }
 
-    /// Calls of loaded tools that are not in `tools`, as the model made them.
+    /// Calls of loaded tools that are not in `tools`, as the model made them,
+    /// and above each result what was expected of it.
     fn wrap_loaded(&self, messages: &mut [Message], tools: &[ToolDef]) {
+        if self.expects {
+            crate::expect::beside(messages);
+        }
         let loaded = self.state.loaded_tools.lock().unwrap();
         loaded_tools::wrap(messages, &loaded, |name| tools.iter().any(|def| def.name == name));
     }
@@ -2896,6 +2906,11 @@ impl Agent {
         if self.depth == 0 { self.may_use("Agent") } else { crate::tools::tell::joined(&self.session_id) }
     }
 
+    /// What of a call is run, and seen by every rule, hook and person.
+    fn to_run(&self, name: &str, input: &Value) -> Value {
+        if self.expects { crate::expect::without(name, input).into_owned() } else { input.clone() }
+    }
+
     async fn prepare_tool_call(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
@@ -2904,7 +2919,7 @@ impl Agent {
         original_input: &Value,
     ) -> PreparedCall {
         let mode = self.permissions.current_mode().to_string();
-        let mut input = original_input.clone();
+        let mut input = self.to_run(name, original_input);
         // By its own name from here on: rules and hooks go by it.
         if name == "Agent" {
             let kinds = self.runtime.kinds();
@@ -4254,7 +4269,7 @@ impl Agent {
                 }
                 if call.name == "ToolSearch" {
                     let names = |defs: Vec<ToolDef>| defs.into_iter().map(|def| def.name).collect();
-                    ctx.can = Some(Arc::new(crate::tools::find::Can { listed: names(self.definitions(true)), all: names(self.definitions(false)) }));
+                    ctx.can = Some(Arc::new(crate::tools::find::Can { listed: names(self.definitions(true)), all: names(self.definitions(false)), expects: self.expects }));
                 }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
                 async move {
@@ -8612,6 +8627,8 @@ mod polish_tests;
 mod keep_tests;
 #[cfg(test)]
 mod ahead_tests;
+#[cfg(test)]
+mod expect_tests;
 #[cfg(test)]
 mod ask_tests;
 #[cfg(test)]
