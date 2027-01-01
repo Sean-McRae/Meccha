@@ -51,7 +51,8 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   await call('engine.send', 'PLAY: endless');
   await until(`document.querySelector('.fox-busy') && m.currentChat().messages.at(-1).blocks.some((b) => b.type === 'tool')`, 15000);
   await wait(500);
-  const fox = { there: await moves() };
+  // Where the system asks for little motion it stands still all the time.
+  const fox = { calm: await js(`document.documentElement.dataset.motion === 'reduced'`), there: await moves() };
   await js(`window.__left = new WeakRef(document.querySelector('.msg.reply')); 0`);
   await call('startNewChat');
   await wait(2500);
@@ -168,7 +169,7 @@ async function long({ win, js, call, get, until, check, wait, project, numbers }
   console.log('Jumping through one long reply:', JSON.stringify(at.parts));
   check('a long reply is never empty where a jump ends', at.parts.jumps > 5 && !at.parts.empty, at.parts);
   cdp.detach();
-  check('the fox of a chat that is left rests, and moves again when one is back', fox.there > 2 && fox.left === 0 && fox.back > 2 && fox.same, fox);
+  check('the fox of a chat that is left rests, and moves again when one is back', (fox.calm ? !fox.there && !fox.back : fox.there > 2 && fox.back > 2) && fox.left === 0 && fox.same, fox);
   check('and nothing of the chat is held once its reply is over', !fox.held, fox);
   check('two thousand messages open at once', middle(at.open) < 400, at.open);
   // Jumps count for the wheel only: the other two move by more than a screen, so nothing seen before is still there to compare.

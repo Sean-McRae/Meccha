@@ -49,6 +49,9 @@ All notable changes to Meccha, newest first.
 - **Writing to a colleague is always at hand.** With some models the way to do it had to be looked for first, and a second one, meant for long threads, was found in its place. One agent knew what its colleague was waiting for and looked for ten minutes for a way to say it.
 - **Whoever waits for a colleague can call them by name.** Only the long id was known there, so an agent that waited for "h1" was told that nobody of that name was at work.
 
+### Still to be mended
+- **Very long lists in other programs are as slow as before**: what 0.26.0 says about them holds for this version too.
+
 ### Memory
 - **Work that goes on for weeks keeps what it found out.** When a conversation grows too long, Meccha sums it up, and after many such rounds only what the last summary happened to repeat was left. Now what it found, what it decided and why is kept word for word, beside what did not work. What fits the work at hand is in front of it, and one search finds the rest. Shown with one agent over fifty rounds in a row, with a stand-in for the model.
 - **What you correct later counts.** When your messages no longer all fit, your correction could be dropped as well as what it corrected. And a short answer like "Yes, those too" keeps the question it answered.
