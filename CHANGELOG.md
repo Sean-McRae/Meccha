@@ -24,6 +24,9 @@ All notable changes to Meccha, newest first.
 ### What it learns
 - **What worked is kept while the work goes on.** Meccha wrote down the way to a proven result only when the work had come to its end, so a run that was stopped, killed or out of time left nothing for the next one. Now it does so as soon as a check has passed, still without asking a model. Who gets such work next is told how far it had come and that its end is not known. When a long conversation was summed up on the way, the steps before that are kept too.
 
+### Watching along
+- **A remark comes while it still fits**, also where something moves all the time and Meccha waits for something at the same moment. It used to wait for every look that had begun meanwhile, and was often too old by then to be said.
+
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.

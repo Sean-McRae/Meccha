@@ -511,6 +511,8 @@ pub(super) struct Along {
     notes: Mutex<Notes>,
     unsure: AtomicBool,
     out: [AtomicUsize; 2],
+    /// Where the looks for what is waited for begin that are still out.
+    from: Mutex<Vec<f64>>,
     /// What the agent has not read yet.
     told: Arc<Mutex<Vec<String>>>,
     /// Where too much of it goes.
@@ -572,6 +574,18 @@ impl Along {
             held = self.back.1.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
         }
         self.is_on()
+    }
+
+    fn goes_out(&self, job: &Job) {
+        if job.lane == Lane::Events {
+            lock(&self.from).push(job.turn.from);
+        }
+        self.out[job.lane as usize].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether what happened before `to` is still being looked at.
+    fn is_looked_at(&self, to: f64) -> bool {
+        lock(&self.from).iter().any(|from| *from < to)
     }
 
     /// Whether what a look saw still matters: until the person ends it, also
@@ -823,7 +837,7 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             }
             let Some(job) = job(it, lane, turn, firsts[i], &wish) else { continue };
             firsts[i] = false;
-            it.out[i].fetch_add(1, Ordering::SeqCst);
+            it.goes_out(&job);
             if jobs.send(job).is_err() {
                 return;
             }
@@ -858,7 +872,7 @@ fn closes(it: &Along, pace: &Pace, first: bool, version: u64, jobs: &UnboundedSe
     let pace = if now == version { pace } else { &new };
     let turn = pace.last(it.at(Instant::now()), &lock(&it.sees).eye);
     if let Some(job) = turn.and_then(|turn| job(it, Lane::Events, turn, first || now != version, &wish)) {
-        it.out[Lane::Events as usize].fetch_add(1, Ordering::SeqCst);
+        it.goes_out(&job);
         if jobs.send(job).is_err() {
             return;
         }
@@ -877,6 +891,12 @@ async fn looks(it: Arc<Along>, by: By, mut jobs: UnboundedReceiver<Job>) {
                 Lane::Events => looks_for(&it, &by, &job).await,
                 Lane::Company => keeps_company(&it, &by, &job).await,
             };
+            if job.lane == Lane::Events {
+                let mut from = lock(&it.from);
+                if let Some(at) = from.iter().position(|from| *from == job.turn.from) {
+                    from.swap_remove(at);
+                }
+            }
             it.out[lane].fetch_sub(1, Ordering::SeqCst);
             it.is_back();
             let failed = {
@@ -1111,8 +1131,10 @@ async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> 
     if say.is_empty() || say.to_lowercase().starts_with("nothing") {
         return Ok(());
     }
-    // A look at the same moment may still find what is waited for in it.
-    while it.out[Lane::Events as usize].load(Ordering::SeqCst) > 0 && it.at(Instant::now()) < job.turn.to + FRESH.as_secs_f64() {
+    // A look at the same moment may still find what is waited for in it. Those
+    // that began later are about what came later: with them, where something
+    // moves all the time, it would wait until it is stale.
+    while it.is_looked_at(job.turn.to) && it.at(Instant::now()) < job.turn.to + FRESH.as_secs_f64() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     if lock(&it.notes).came.is_none_or(|at| at < job.turn.from) {
@@ -1452,6 +1474,7 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         notes: Mutex::default(),
         unsure: AtomicBool::new(false),
         out: Default::default(),
+        from: Mutex::default(),
         told: Arc::default(),
         dir: ctx.session_dir.clone(),
         spent: Mutex::default(),
