@@ -377,6 +377,11 @@ pub struct Agent {
     pub slot: Option<Arc<swarm::AgentSlot>>,
     /// The next reply answers what the person has just said.
     their_words: bool,
+    /// Who joined this turn by themselves (see [`colleague`]); empty when
+    /// nobody could.
+    colleague: Option<String>,
+    /// Whether anybody does: not where a test counts the requests.
+    takes_colleagues: bool,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
     /// The mission, todos and tasks as they stood when each prompt was sent,
@@ -1105,6 +1110,8 @@ impl Agent {
             agent_label: None,
             slot: None,
             their_words: false,
+            colleague: None,
+            takes_colleagues: !cfg!(test),
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
@@ -4035,6 +4042,7 @@ impl Agent {
         if crate::tools::registry::has_notices(&parent) {
             return true;
         }
+        self.colleague_goes();
         // A monitor waiting for its `until` line keeps the turn open too.
         let monitors = crate::tools::registry::blocking(&parent);
         let helpers = background_state.background_agents.running(&parent);
@@ -4927,6 +4935,7 @@ impl Agent {
         let mut review_after = false;
         let mut citations_checked = false;
         let turn_start = self.messages.len();
+        self.colleague = None;
         // What has to be looked up on the way, and what goes on for it.
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
         let mut on_the_way = crate::first_look::moments::Beside::default();
@@ -5098,6 +5107,7 @@ impl Agent {
                     self.push_harness_message(tx, told);
                 }
             }
+            self.colleague_joins(tx, prompt, turn_start, turns).await;
             // Skills it named after the start.
             if self.depth == 0 && turns > 0 && !self.state.skills_due.lock().unwrap().is_empty() {
                 let window = self.window();
@@ -8564,6 +8574,7 @@ mod live_state;
 mod loaded_tools;
 mod ahead;
 mod broken_off;
+mod colleague;
 mod steer_reading;
 mod warming;
 pub(crate) mod thinks_ahead;

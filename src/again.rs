@@ -35,7 +35,7 @@ struct Ran {
 
 /// Remarks nobody has measured yet with a real model. They stay silent until
 /// a number says that they are worth their place.
-const UNMEASURED: &[&str] = &["reason", "stuck"];
+const UNMEASURED: &[&str] = &["reason", "stuck", "colleague"];
 
 /// Whether a remark is left out, to measure what it is good for
 /// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=asked` takes one away,
