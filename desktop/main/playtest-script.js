@@ -9,6 +9,9 @@ const path = require('node:path');
 const BEAT = 'node beat.js';
 const LONG = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long reply.`).join('\n');
 
+/** What a long reply of a real model looks like: headings, lists, code, a table. */
+const STREAM = Array.from({ length: 60 }, (_, i) => `## Part ${i + 1} of the harbor\n\nThe boats lie **two by two** along the pier, and \`tide.js\` says when the water turns; see [the plan](plan.md) for what comes after it.\n\n- one rope for each boat\n- a light at the end of the pier\n\n\`\`\`js\nfunction tide(hour) {\n  const turn = ${i} + hour * 6.2; // hours\n  return turn % 24 > 12 ? 'low' : 'high';\n}\n\`\`\`\n\n| boat | place | rope |\n| --- | --- | --- |\n| red | ${i} | long |\n| blue | ${i + 1} | short |\n`).join('\n');
+
 /** A program that asks for a password, which it does not show, and for a name. */
 const SIGN_IN = `const ask = (words, then) => { process.stdout.write(words); let got = ''; const take = (data) => { for (const c of String(data)) { if (c === '\\r' || c === '\\n') { process.stdin.off('data', take); process.stdout.write('\\n'); return then(got); } got += c; if (words !== 'Password: ') process.stdout.write(c); } }; process.stdin.on('data', take); };
 process.stdin.setRawMode(true);
@@ -115,6 +118,7 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
   if (said('look it up')) return results.length ? [{ text: `LOOKED-UP: ${(results[0].match(/harbor\.example/g) || []).length} places` }] : [{ tool: 'WebSearch', input: { query: 'gate of the harbor on public holidays' } }];
   if (said('pictures')) return results.length < 2 ? [{ tool: 'Read', input: { file_path: path.join(dir, ['sea.png', 'shore.png'][results.length]) } }] : [{ text: 'PICTURES-SEEN' }];
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
+  if (said('stream')) return [{ text: STREAM, pace: 12 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
   if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
   if (said('hangs')) return [{ text: 'HANGS-START' }, { wait: 9000 }, { text: 'HANGS-END' }];

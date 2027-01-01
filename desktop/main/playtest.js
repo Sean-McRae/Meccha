@@ -20,6 +20,7 @@ const { scriptFor, SIGN_IN } = require('./playtest-script.js');
 const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
+const { feel } = require('./playtest-feel.js');
 const { first } = require('./playtest-first.js');
 const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
@@ -269,6 +270,7 @@ async function run(win) {
     if (!realModel && part('walk')) await walk({ ...t, standIn });
     if (!realModel && !standIn && part('walk')) await clearing(t);
     if (!realModel && part('measure')) await measure(t);
+    if (!realModel && part('feel')) await feel(t);
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });

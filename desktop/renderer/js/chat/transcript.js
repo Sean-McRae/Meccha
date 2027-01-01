@@ -329,10 +329,10 @@ function replyView(msg, chat) {
     fill() {
       this.filled = true;
       el.style.removeProperty('height');
-      this.update(0, !msg.done);
+      this.update(0);
     },
     /** Returns true when it wants the next frame too. */
-    update(dt = 0) {
+    update(dt = 0, { whole = false } = {}) {
       const live = !msg.done;
       nameWords(chat, msg);
       const list = segments(msg.blocks, thoughts());
@@ -351,7 +351,7 @@ function replyView(msg, chat) {
           parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : part.type === 'thought' ? thoughtPart(part) : workPart(part.blocks[0], chat, fox);
           body.append(parts[i].el);
         }
-        if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
+        if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last || whole, dt }) || more;
         else if (part.type === 'thought') parts[i].update(part, { live: live && last && !!part.block.live });
         else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents, crew: live && !chat.helper ? atWork(chat.live).helpers : 0 });
       });
@@ -839,10 +839,33 @@ function tidy() {
   }
 }
 
+// A reply that is still being written keeps what is drawn of it while the
+// person is at another chat: back there, only what came meanwhile is drawn.
+const left = new Map(); // message → its view, of the last few chats
+const LEFT = 4;
+
+function leave() {
+  for (const view of views) if (view.filled && view.msg.role === 'assistant' && view.msg.done === false) left.set(view.msg, view);
+  while (left.size > LEFT) left.delete(left.keys().next().value);
+}
+
+/** The view of a message that was left, caught up with it; null when there is none. */
+function comeBack(msg) {
+  const view = left.get(msg);
+  if (!view) return null;
+  left.delete(msg);
+  view.el.classList.remove('new', 'far');
+  view.update(0, { whole: true });
+  return view;
+}
+
 const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg, chat) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
 
 function show(chat) {
-  if (shown) rememberPlace();
+  if (shown) {
+    rememberPlace();
+    leave();
+  }
   clearTimeout(tidyTimer);
   built.clear();
   dirty.clear();
@@ -856,7 +879,7 @@ function show(chat) {
   if (!chat) return;
   if (!chat.helper) engine.readHelpers(chat);
 
-  views = chat.messages.map((msg) => makeView(msg, chat));
+  views = chat.messages.map((msg) => comeBack(msg) || makeView(msg, chat));
   const place = placeOf(chat);
   const at = place && views[place.index] ? place.index : views.length - 1;
   following = !place;
@@ -872,7 +895,8 @@ function show(chat) {
     used += guess(chat.messages[i]);
   }
   views.forEach((view, i) => {
-    if (near.has(i)) fill(view);
+    if (view.filled) built.add(view);
+    else if (near.has(i)) fill(view);
     else {
       // The same room before and after it is built: nothing moves until it is
       // close enough to be laid out, and then the browser keeps the place.
@@ -880,6 +904,7 @@ function show(chat) {
     }
   });
   column.append(...views.map((v) => v.el));
+  for (const view of built) if (view.msg.done === false) touch(view);
   if (following) toEnd();
   else {
     scroller.scrollTop = 0;
