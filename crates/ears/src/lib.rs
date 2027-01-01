@@ -126,6 +126,22 @@ pub fn open(target: &Target) -> Result<Box<dyn Played>> {
     steps::step("open the sound", || here(target))
 }
 
+/// What the computer plays, all of it, for a film (`meccha_watch::record`).
+pub fn for_a_film() -> meccha_watch::record::heard::OpensSound {
+    use meccha_watch::record::heard::{Hears, HEARD};
+    const _: () = assert!(HEARD == RATE && CHANNELS == 2);
+    struct All(Box<dyn Played>);
+    impl Hears for All {
+        fn next(&mut self) -> Result<Vec<f32>> {
+            self.0.read()
+        }
+        fn doubt(&mut self) -> Option<String> {
+            self.0.doubt().map(|doubt| doubt.why.to_string())
+        }
+    }
+    Box::new(|| Ok(Box::new(All(open(&Target::Everything)?)) as Box<dyn Hears>))
+}
+
 /// By the system this runs on.
 pub(crate) fn here(target: &Target) -> Result<Box<dyn Played>> {
     #[cfg(target_os = "linux")]

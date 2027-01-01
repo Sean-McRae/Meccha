@@ -11,12 +11,16 @@
 //! What it shows can change at any moment ([`Recording::shows`]): the new source
 //! is opened beside the film, and takes over with its first picture. Several
 //! can be seen at once, side by side ([`beside`]).
+//! What the computer plays can be in it as well ([`heard`]).
 //! An installed ffmpeg writes it, called directly, first
 //! into a file that can be played also when it breaks off in the middle.
+
+pub mod heard;
 
 use crate::stream::{ffmpeg, last_words, not_started, Look, Views};
 use crate::source::Source;
 use image::{imageops, Rgb, RgbImage};
+use heard::{Hearing, OpensSound, Sound, HEARD};
 pub use meccha_pixels::mark::{Mark, Place};
 use meccha_pixels::ink::Ink;
 use meccha_pixels::mark::{strip, Plan};
@@ -160,6 +164,8 @@ pub struct Done {
     pub pace: f64,
     /// Whether browsers play it: some ffmpegs cannot write such a film.
     pub in_browsers: bool,
+    /// What the computer played, where that was asked for.
+    pub sound: Option<Sound>,
 }
 
 enum Order {
@@ -389,6 +395,7 @@ pub struct Recording {
     thread: Option<JoinHandle<Result<Done, String>>>,
     size: (u32, u32),
     picture: (u32, u32),
+    unheard: Option<String>,
 }
 
 impl Recording {
@@ -398,12 +405,13 @@ impl Recording {
     /// the title. Returns with the first picture.
     /// As large as the first picture.
     pub fn begin(path: &Path, opens: Opens, still: Option<f64>, captions: bool) -> Result<Recording, String> {
-        Recording::begin_in((0, 0), path, opens, still, captions)
+        Recording::begin_in((0, 0), path, opens, None, still, captions)
     }
 
     /// The same, and at least as large as `room`: what comes after the first
-    /// picture may be larger than that.
-    pub fn begin_in(room: (u32, u32), path: &Path, opens: Opens, still: Option<f64>, captions: bool) -> Result<Recording, String> {
+    /// picture may be larger than that. `hears`: what the computer plays is in
+    /// it, too, under what is spoken.
+    pub fn begin_in(room: (u32, u32), path: &Path, opens: Opens, hears: Option<OpensSound>, still: Option<f64>, captions: bool) -> Result<Recording, String> {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
             return Err(format!("{} must end in .mp4: that is what is written.", path.display()));
         }
@@ -415,6 +423,9 @@ impl Recording {
             std::fs::create_dir_all(folder).map_err(|e| format!("The folder {} cannot be made: {e}.", folder.display()))?;
         }
         let how = Encoder::find()?;
+        // Before the first picture, so that nothing of it is missing.
+        let hearing = hears.map(|hears| Hearing::begin(part(path, "heard"), hears));
+        let unheard = hearing.as_ref().and_then(Hearing::silent);
         let (orders, given) = channel();
         let (ready, begun) = channel();
         let given_up = Arc::new(AtomicBool::new(false));
@@ -432,6 +443,7 @@ impl Recording {
                 let mut threads = Vec::new();
                 let done = match Making::new(&to, how, &looking.image, room, still, captions) {
                     Ok(making) => {
+                        let making = Making { hearing, ..making };
                         if ready.send(Ok((making.whole(), making.size))).is_err() || gone.load(Ordering::SeqCst) {
                             making.throw_away();
                             Err(String::new())
@@ -452,7 +464,7 @@ impl Recording {
             })
             .map_err(|e| format!("The recording could not begin: {e}."))?;
         match begun.recv_timeout(FIRST) {
-            Ok(Ok((size, picture))) => Ok(Recording { orders, thread: Some(thread), size, picture }),
+            Ok(Ok((size, picture))) => Ok(Recording { orders, thread: Some(thread), size, picture, unheard }),
             Ok(Err(why)) => Err(why),
             Err(_) => {
                 given_up.store(true, Ordering::SeqCst);
@@ -468,6 +480,11 @@ impl Recording {
     /// The same without the strip under the picture.
     pub fn picture(&self) -> (u32, u32) {
         self.picture
+    }
+
+    /// Why what the computer plays was not to be heard when it began.
+    pub fn unheard(&self) -> Option<&str> {
+        self.unheard.as_deref()
     }
 
     /// A new chapter begins, after the sentence of the one before. Where a
@@ -563,7 +580,7 @@ fn makes(looking: Looking, mut film: Making, orders: &Receiver<(Instant, Order)>
         let mut since = None;
         if let Some(Seen { until, look }) = now {
             let passed = until.saturating_duration_since(clock).as_secs_f64();
-            clock = until;
+            (clock, film.until) = (until, until);
             // What was there until now belongs to the time until now.
             let mut went = match &look {
                 Look::Unseen(_, why) => {
@@ -670,6 +687,11 @@ struct Making {
     chapters: Vec<Chapter>,
     /// The sentences, each with the sample it begins at.
     spoken: Vec<(u64, Vec<i16>)>,
+    hearing: Option<Hearing>,
+    /// Up to when what was there is dealt with.
+    until: Instant,
+    /// A standstill is being left out.
+    rests: bool,
     /// When the last chapter has had its time.
     speaks_until: f64,
     /// Before this nothing is done in it.
@@ -696,7 +718,7 @@ impl Making {
         let now = Now::of(first.clone(), size);
         Ok(Making {
             path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::rests(now.came, size), marks: None, ready: None, pointer: None, before: None, lit: None,
-            mark: now.image.clone(), now, still_for: 0.0, stood: 0.0, new_since: None, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
+            mark: now.image.clone(), now, still_for: 0.0, stood: 0.0, new_since: None, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(), hearing: None, until: Instant::now(), rests: false,
             speaks_until: 0.0, acts_from: 0.0, seen_until: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
         })
     }
@@ -816,10 +838,19 @@ impl Making {
         self.seen_for += passed;
         self.still_for += passed;
         self.stood += passed;
+        // What is heard happens, too.
+        if self.hearing.as_ref().is_some_and(|hearing| hearing.sounds(self.until, passed)) {
+            self.still_for = 0.0;
+        }
         // Somebody speaks: then it is no standstill.
         if self.still.is_some_and(|most| self.still_for > most) && self.at() >= self.speaks_until {
             self.left_out += passed;
+            self.rests = true;
             return Ok(());
+        }
+        let (at, rested) = (self.at() + self.credit, std::mem::take(&mut self.rests));
+        if let Some((hearing, from)) = self.hearing.as_mut().zip(self.until.checked_sub(Duration::from_secs_f64(passed))) {
+            hearing.goes_on(at, from, passed, rested);
         }
         self.credit += passed;
         let whole = (self.credit * f64::from(self.rate)) as u64;
@@ -869,6 +900,7 @@ impl Making {
     }
 
     fn unseen(&mut self, passed: f64, why: &str) {
+        self.rests = false;
         let at = self.at();
         match self.unseen.last_mut() {
             Some(last) if last.why == why && last.at == at => last.seconds += passed,
@@ -1029,15 +1061,20 @@ impl Making {
             return Err(self.broke(why));
         }
         let seconds = self.at();
-        if let Err(why) = put_together(&self.path, seconds, &self.chapters, &self.spoken) {
+        let spoken: Vec<(f64, f64)> = self.spoken.iter().map(|(from, samples)| (*from as f64, samples.len() as f64)).map(|(from, long)| (from / f64::from(SOUND), (from + long) / f64::from(SOUND))).collect();
+        let played = part(&self.path, "played.wav");
+        let sound = self.hearing.take().map(|mut hearing| hearing.writes(&played, seconds, &spoken).unwrap_or_else(|e| Sound { seconds: 0.0, why: Some(format!("it could not be kept: {e}")) }));
+        let heard = sound.as_ref().filter(|sound| sound.seconds > 0.0).map(|_| played.as_path());
+        if let Err(why) = put_together(&self.path, seconds, &self.chapters, &self.spoken, heard) {
+            let _ = std::fs::remove_file(&played);
             return Err(self.broke(why));
         }
-        for kind in ["mkv", "wav", "txt"] {
+        for kind in ["mkv", "wav", "txt", "played.wav"] {
             let _ = std::fs::remove_file(part(&self.path, kind));
         }
         Ok(Done {
             pace: if self.seen_for > 0.0 { self.pictures as f64 / self.seen_for } else { 0.0 },
-            size: self.whole(), path: self.path, seconds, chapters: self.chapters, left_out: self.left_out, held: self.held, unseen: self.unseen, outside: self.outside, over, in_browsers: self.how != Encoder::Plain,
+            size: self.whole(), path: self.path, seconds, chapters: self.chapters, left_out: self.left_out, held: self.held, unseen: self.unseen, outside: self.outside, over, in_browsers: self.how != Encoder::Plain, sound,
         })
     }
 }
@@ -1646,8 +1683,9 @@ impl Drop for Writer {
     }
 }
 
-/// The pictures with the sentences and the chapters, as one file.
-fn put_together(path: &Path, seconds: f64, chapters: &[Chapter], spoken: &[(u64, Vec<i16>)]) -> Result<(), String> {
+/// The pictures with the sentences and the chapters, as one file. `heard`:
+/// what the computer played, as long as the film.
+fn put_together(path: &Path, seconds: f64, chapters: &[Chapter], spoken: &[(u64, Vec<i16>)], heard: Option<&Path>) -> Result<(), String> {
     let file = |kind: &str| part(path, kind);
     let failed = |e: std::io::Error| format!("The film could not be put together: {e}.");
     let mut command = ffmpeg();
@@ -1657,8 +1695,17 @@ fn put_together(path: &Path, seconds: f64, chapters: &[Chapter], spoken: &[(u64,
     if !spoken.is_empty() {
         write_sound(&file("wav"), (seconds * f64::from(SOUND)).round() as u64, spoken).map_err(failed)?;
         command.arg("-i").arg(file("wav"));
-        maps.extend(["-map".into(), format!("{inputs}:a")]);
         inputs += 1;
+    }
+    if let Some(heard) = heard {
+        command.arg("-i").arg(heard);
+        inputs += 1;
+    }
+    match (spoken.is_empty(), heard.is_some()) {
+        (true, false) => {}
+        // Each as loud as it is: mixing them elsewhere would halve both.
+        (false, true) => maps.extend(["-filter_complex".into(), format!("[1:a]aresample={HEARD},pan=stereo|c0=c0|c1=c0[says];[says][2:a]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3[all]"), "-map".into(), "[all]".into()]),
+        _ => maps.extend(["-map".into(), "1:a".into()]),
     }
     if !chapters.is_empty() {
         std::fs::write(file("txt"), contents(chapters, seconds)).map_err(failed)?;
@@ -1666,7 +1713,7 @@ fn put_together(path: &Path, seconds: f64, chapters: &[Chapter], spoken: &[(u64,
         maps.extend(["-map_metadata".into(), inputs.to_string(), "-map_chapters".into(), inputs.to_string()]);
     }
     let whole = file("mp4");
-    let out = command.args(maps).args(["-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4"]).arg(&whole).stdin(Stdio::null()).output().map_err(failed)?;
+    let out = command.args(maps).args(["-c:v", "copy", "-c:a", "aac", "-b:a", if heard.is_some() { "160k" } else { "96k" }, "-movflags", "+faststart", "-f", "mp4"]).arg(&whole).stdin(Stdio::null()).output().map_err(failed)?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&whole);
         let said = String::from_utf8_lossy(&out.stderr);
@@ -1894,6 +1941,127 @@ mod tests {
         // Nothing is left beside it, and it is not written over.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(Recording::begin(&path, drawn(|_| Look::Same(Instant::now())), None, false).is_err_and(|why| why.contains("already")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A computer that plays a pitch while `plays` says so, by the clock.
+    struct Plays<F: Fn(f64) -> bool> {
+        from: Instant,
+        given: u64,
+        plays: F,
+    }
+
+    impl<F: Fn(f64) -> bool> heard::Hears for Plays<F> {
+        fn next(&mut self) -> Result<Vec<f32>, String> {
+            std::thread::sleep(Duration::from_millis(20));
+            // A tenth of a second is still on its way, as from a real one.
+            let due = ((self.from.elapsed().as_secs_f64() - 0.1).max(0.0) * f64::from(HEARD)) as u64;
+            let sound = (self.given..due).flat_map(|n| {
+                let at = n as f64 / f64::from(HEARD);
+                [if (self.plays)(at) { (at * 1000.0 * std::f64::consts::TAU).sin() as f32 * 0.3 } else { 0.0 }; 2]
+            }).collect();
+            self.given = due.max(self.given);
+            Ok(sound)
+        }
+    }
+
+    fn plays(from: Instant, plays: impl Fn(f64) -> bool + Send + 'static) -> Option<OpensSound> {
+        Some(Box::new(move || Ok(Box::new(Plays { from, given: 0, plays }) as Box<dyn heard::Hears>)))
+    }
+
+    /// How strong a pitch is in each hundredth of a second of a film.
+    fn pitch(path: &Path, hz: f64) -> Vec<f64> {
+        let out = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"]).output().unwrap();
+        let samples: Vec<f64> = out.stdout.chunks_exact(2).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect();
+        samples.chunks_exact(480).map(|part| {
+            let (re, im) = part.iter().enumerate().fold((0.0, 0.0), |(re, im), (n, s)| { let turn = n as f64 * hz * std::f64::consts::TAU / 48_000.0; (re + s * turn.cos(), im + s * turn.sin()) });
+            2.0 * (re * re + im * im).sqrt() / part.len() as f64
+        }).collect()
+    }
+
+    /// From when to when it is to be heard, in seconds.
+    fn heard_at(strong: &[f64]) -> Vec<(f64, f64)> {
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        for at in strong.iter().enumerate().filter(|(_, s)| **s > 0.03).map(|(n, _)| n as f64 / 100.0) {
+            match out.last_mut() {
+                Some((_, until)) if at - *until < 0.05 => *until = at + 0.01,
+                _ => out.push((at, at + 0.01)),
+            }
+        }
+        out
+    }
+
+    /// The square turns green in the moment the sound begins: so it is in the
+    /// film, too, wherever that waited, and under a voice it is quieter.
+    #[test]
+    fn what_the_computer_plays_is_heard_where_it_was_played() {
+        let Some(dir) = folder("played") else { return };
+        let path = dir.join("played.mp4");
+        let from = Instant::now();
+        let now = move || from.elapsed().as_secs_f64();
+        let on = |at: f64| (4.0..7.0).contains(&at);
+        let source = drawn(move |_| { let at = now(); Look::New(Instant::now(), page(640, 360, 100, if on(at) { GREEN } else { RED })) });
+        let film = Recording::begin_in((0, 0), &path, source, plays(from, on), Some(STILL), false).unwrap();
+        assert_eq!(film.unheard(), None);
+        let began = now();
+        let says = |seconds: usize| Some((16_000, (0..16_000 * seconds).map(|n| (n as f32 * 300.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.4).collect::<Vec<f32>>()));
+        // Its sentence takes longer than it takes until something is done.
+        film.chapter(Step { sound: says(4), ..step("First") }).unwrap();
+        std::thread::sleep(Duration::from_secs_f64(3.5 - now()));
+        film.acts();
+        std::thread::sleep(Duration::from_secs_f64(5.5 - now()));
+        let second = film.chapter(Step { sound: says(1), ..step("Second") }).unwrap().at;
+        std::thread::sleep(Duration::from_secs_f64(7.6 - now()));
+        let done = film.end().unwrap();
+        let (tone, voice) = (pitch(&path, 1000.0), pitch(&path, 300.0));
+        let (all, sound) = (heard_at(&tone), done.sound.clone().unwrap());
+        println!("began at {began:.2}, second at {second:.2}, heard {all:?}, spoken {:?}, {done:?}", heard_at(&voice));
+        let begins = all[0].0;
+        assert!(begins > 4.3 && begins < 4.9, "after the sentence, as what was done: {begins}");
+        assert!(near(color(&path, begins - 0.15, 140, 80), RED) && near(color(&path, begins + 0.15, 140, 80), GREEN), "picture and sound begin together");
+        // All three seconds of it, and how loud: under a voice a quarter.
+        let long: f64 = all.iter().map(|(from, until)| until - from).sum();
+        assert!((long - 3.0).abs() < 0.15 && (sound.seconds - 3.0).abs() < 0.15 && sound.why.is_none(), "{long} {sound:?}");
+        let level = |at: f64| tone[(at * 100.0) as usize];
+        let (free, under) = (level(begins + 0.8), level(second + 0.5));
+        assert!((free - 0.3).abs() < 0.05 && (under / free - 0.25).abs() < 0.06, "{free} {under}");
+        assert!(voice[((second + 0.5) * 100.0) as usize] > 0.3, "the voice is as loud as ever");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nothing moves: what is heard is then what happens. It is whole, from
+    /// its first moment on, and the silence around it is left out.
+    #[test]
+    fn what_is_heard_while_nothing_moves_is_no_standstill() {
+        let Some(dir) = folder("hears") else { return };
+        let (path, from) = (dir.join("still.mp4"), Instant::now());
+        let film = Recording::begin_in((0, 0), &path, still(640, 360, RED), plays(from, |at| (6.0..7.5).contains(&at)), Some(STILL), false).unwrap();
+        std::thread::sleep(Duration::from_secs_f64(11.0 - from.elapsed().as_secs_f64()));
+        let done = film.end().unwrap();
+        let all = heard_at(&pitch(&path, 1000.0));
+        println!("heard {all:?}, {done:?}");
+        assert!(all.len() == 1 && (all[0].1 - all[0].0 - 1.5).abs() < 0.06, "{all:?}");
+        assert!(done.left_out > 3.5 && done.seconds < 7.5, "{done:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Where nothing is asked for, nothing is heard; where nothing can be
+    /// heard, there is a film all the same, and it says why.
+    #[test]
+    fn a_film_without_the_computers_sound_has_none_and_says_why() {
+        let Some(dir) = folder("silent") else { return };
+        let none: Option<OpensSound> = Some(Box::new(|| Err("no sound server is running".into())));
+        for (name, hears, why) in [("a.mp4", None, None), ("b.mp4", none, Some("no sound server is running")), ("c.mp4", plays(Instant::now(), |_| false), None)] {
+            let asked = hears.is_some();
+            let film = Recording::begin_in((0, 0), &dir.join(name), still(640, 360, RED), hears, None, false).unwrap();
+            assert_eq!(film.unheard(), why);
+            std::thread::sleep(Duration::from_millis(300));
+            let done = film.end().unwrap();
+            assert_eq!(done.sound, asked.then(|| Sound { seconds: 0.0, why: why.map(str::to_string) }));
+            assert_eq!(told(&done.path)["streams"].as_array().unwrap().len(), 1, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2359,7 +2527,7 @@ mod tests {
         let path = dir.join("room.mp4");
         // It grows while it is filmed, and is whole then too.
         let grows = drawn(|t| Look::New(Instant::now(), if t < 1.0 { page(320, 200, 100, RED) } else { page(960, 600, 800, RED) }));
-        let film = Recording::begin_in(size, &path, grows, None, false).unwrap();
+        let film = Recording::begin_in(size, &path, grows, None, None, false).unwrap();
         assert_eq!(film.picture(), size);
         std::thread::sleep(Duration::from_millis(2_000));
         let desktop = film.shows(step(""), at(still(1280, 800, GREEN)), false).unwrap().at;

@@ -14,6 +14,7 @@ All notable changes to Meccha, newest first.
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
+- **What the computer plays can be in the film**, under the spoken words: a game, a player, the tone of an alert. Only when it is asked for, and you are asked first, for it is everything the computer plays, your music and your calls too. Never the microphone. It is heard where it happened; while the film waits for a sentence it is silent.
 
 ### Thousands of helpers
 - **They begin sooner.** Five thousand started in one reply kept Meccha busy for twenty seconds with the reply alone.

@@ -134,6 +134,12 @@ An installed ffmpeg is given one picture after the other.
   larger ones, 5 at least: a slow computer must not fall behind what happens.
 - **The pointer** is drawn into the pictures where the hands say it is, with a
   ring where it presses, since the pictures of a window have none.
+- **The computer's sound** (`record/heard.rs`) is kept beside the film as it
+  comes, in `NAME.part.heard`, 690 MB for an hour, and only when the film ends is
+  each piece put where its pictures are. Two clocks meet there: the soonest a
+  sample ever came says when the first was played. That something sounds is
+  known a moment late, so after a standstill the sound begins up to half a
+  second earlier than the pictures go on, over what was silent.
 - **Covering.** `cover` writes a second film with solid boxes at the places and
   times it is told. The first stays, and shows them still. A box that would
   cover nothing is refused: somebody would rely on it.
