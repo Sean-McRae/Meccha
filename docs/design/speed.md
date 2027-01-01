@@ -74,14 +74,17 @@ tool result tells the model exactly how to get more.
   `Environment` note; rewind, titles and compaction use only the typed
   prompt (`Message::prompt_text`).
 - **Observation masking.** When a request would pass 80% of the window,
-  reproducible tool results (Read, Grep, Glob, Bash, BashOutput, edits,
-  web and MCP calls; never subagent reports, answers, skills or a running
-  task's report) older than both the verbatim tail (a fifth of the window)
+  tool results that stand somewhere else too (Read, Grep, Glob, edits, and
+  any command, web or MCP output that was saved to a file; never subagent
+  reports, answers, skills or a running task's report) older than both the verbatim tail (a fifth of the window)
   and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
   characters long, become `[Meccha: output cleared to save context:
-  Bash(command="cargo test") returned 12,345 chars over 310 lines. …
-  History(action="show", id="call:toolu_…") shows exactly what it
-  returned; run it again only for the current state]`. Every note Meccha puts
+  Read(file_path="/w/src/main.rs") returned 12,345 chars over 310 lines.
+  …]`. What only a command, a page or a service said stays until a summary has
+  read it, and the results cleared since the last summary go to the next one
+  from the session log, in the room beside the history
+  (`compaction::cleared_section`), so nothing is cleared that no summary
+  has read. Every note Meccha puts
   into a result opens with `[Meccha:`. Nothing in the prompt vouches for
   that opening: a page, a file or a command can print it too, and it stays
   part of that result. The note says that what was

@@ -2274,10 +2274,10 @@ impl Agent {
             self.outputs_go_soon = crate::compaction::mask_old_observations(&mut self.messages.clone(), keep_from).0 > 0;
         }
         if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
-            // Cheapest first: clear old tool outputs the model can re-run or
-            // re-read. Only when that leaves too little headroom is the
-            // history summarized (from the unmasked messages, so the summary
-            // still sees them). A pass must free enough to pay for the cache
+            // Cheapest first: clear old tool outputs that stand somewhere else
+            // too. Only when that leaves too little headroom is the history
+            // summarized, and then from all of it: what was cleared since the
+            // last summary is put back for the one that writes the next. A pass must free enough to pay for the cache
             // it invalidates.
             let limits = self.runtime.loaded.settings.memory.limits();
             let keep_from = self.mask_keep_from(context_window);
@@ -2292,7 +2292,7 @@ impl Agent {
                     self.emit_tx(
                         tx,
                         AgentEvent::Notice(format!(
-                            "Context trimmed · cleared {cleared} old tool output{} (re-run or re-read to see them)",
+                            "Context trimmed · cleared {cleared} old tool output{} (read again to see them)",
                             if cleared == 1 { "" } else { "s" }
                         )),
                     );
@@ -2485,7 +2485,10 @@ impl Agent {
         // As much as one request takes beside its instruction and the answer.
         let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / ratio;
         let max_chars = (room as usize).clamp(6_000, 600_000);
-        let transcript = cmp::transcript(&self.messages, split, max_chars);
+        // What was cleared since the last summary is put back for this one.
+        let cleared = log.as_ref().map(|log| cmp::cleared_in(&prefix, |id| crate::memory::history::result_of(log, id))).unwrap_or_default();
+        let whole = cmp::uncleared(&self.messages, &cleared);
+        let transcript = cmp::transcript(&whole, split, max_chars);
         // Keep what is about to be summarized in the episode log first: a
         // pointer and a digest when the log holds the bytes, else the text.
         match &coverage {
@@ -2524,7 +2527,7 @@ impl Agent {
         let mut named = crate::rules::Named::default();
         let summary = match provided {
             Some(text) => Ok(text),
-            None => self.summarize_prefix(split, &transcript, &state_block, budget, matches!(trigger, "overflow" | "refused"), (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
+            None => self.summarize_prefix(split, &transcript, (&whole, &cleared), &state_block, budget, matches!(trigger, "overflow" | "refused"), (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
         };
         if named.answered {
             register.take(&named, unread, &theirs);
@@ -2556,9 +2559,9 @@ impl Agent {
         // What was found out and decided goes the same way, as notes.
         let whole = summary;
         let (summary, settled) = cmp::settled_notes(&whole);
-        let (summary, named) = crate::tried::split(&summary);
-        let (summary, learned) = crate::tried::split_under(&summary, cmp::LEARNED_UNDER);
-        tried.take(&named);
+        let told = crate::told::read(&summary);
+        let summary = told.rest;
+        tried.take(&told.failed);
         tried.merge_alike();
 
         let mut files: Vec<String> = self
@@ -2599,7 +2602,12 @@ impl Agent {
         for note in &written {
             cmp::add_note(&mut notes, last, note);
         }
-        cmp::add_learned(&mut notes, last, &learned);
+        cmp::add_learned(&mut notes, last, &told.learned, "");
+        // What the last one told under a heading nobody asked for, or under
+        // none, and this one no longer does.
+        let (still, gone): (Vec<String>, Vec<String>) = std::mem::take(&mut kept.loose).into_iter().filter(|_| prefix.iter().any(cmp::is_summary)).partition(|line| fell_back || crate::told::says(&whole, line));
+        cmp::add_learned(&mut notes, last, &gone, crate::told::LOOSE);
+        kept.loose = if fell_back { still } else { still.into_iter().filter(|line| !told.loose.contains(line)).chain(told.loose.iter().cloned()).collect() };
         // All of what failed, of the notes and of the facts is kept in the
         // session's files. In view is what bears on the work now, and the
         // newest, in the room that what always stays leaves.
@@ -2611,7 +2619,8 @@ impl Agent {
         let failed_shown = tried.in_view(&work, left / 2);
         let failed = tried.section(&failed_shown);
         left = left.saturating_sub(failed.as_ref().map_or(0, |block| block.chars().count()));
-        let shown = crate::in_view::choose(&notes.iter().map(|(_, note)| note.as_str()).collect::<Vec<_>>(), &work, left / 2);
+        // Those come after what is known to be a finding.
+        let shown = crate::in_view::choose_first(&notes.iter().map(|(_, note)| note.as_str()).collect::<Vec<_>>(), &work, left / 2, |note| !note.starts_with(crate::told::LOOSE));
         let (seen, unseen): (Vec<_>, Vec<_>) = notes.iter().zip(shown).partition(|(_, shown)| *shown);
         let seen: Vec<&(usize, String)> = seen.into_iter().map(|(note, _)| note).collect();
         let more = crate::in_view::more("note", "notes", &unseen.iter().map(|(note, _)| note.1.as_str()).collect::<Vec<_>>());
@@ -2710,10 +2719,12 @@ impl Agent {
     /// it is cut deterministically, and says so.
     /// After an overflow the oversized history is not sent again. `Err`
     /// only when no model text came back at all.
+    /// `whole` is the history with its `cleared` results put back: they go
+    /// with the instruction, as far as the window has room beside the history.
     /// With `rules` (the question of `crate::rules`) the model also names what
     /// the person wants kept to; that lands in `named`.
     #[allow(clippy::too_many_arguments)]
-    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize, overflow: bool, rules: Option<&str>, named: &mut crate::rules::Named) -> std::result::Result<String, String> {
+    async fn summarize_prefix(&self, split: usize, transcript: &str, (whole, cleared): (&[Message], &std::collections::HashMap<String, String>), state_block: &str, budget: usize, overflow: bool, rules: Option<&str>, named: &mut crate::rules::Named) -> std::result::Result<String, String> {
         use crate::compaction as cmp;
         // The summary may use the reply budget the profile allows, but
         // never more than the window has room for beside the prompt.
@@ -2729,9 +2740,16 @@ impl Agent {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|t| t.len() / 4).unwrap_or(0);
         let provider = &self.runtime.provider;
         let size = provider.estimate_sent(&self.model, &self.effective_system_prompt(), prefix) + tools + (state_block.len() + 3_000) / 4;
-        let size = (size as f64 * provider.models.token_ratio(&self.model)) as usize;
+        let ratio = provider.models.token_ratio(&self.model);
+        let mut size = (size as f64 * ratio) as usize;
         let reserve = (budget / 4 + 256).min(max_tokens as usize);
         let mut shared = small.is_none() && !overflow && size + size / 10 + reserve <= window;
+        let room = (window.saturating_sub(reserve) * 10 / 11).saturating_sub(size) as f64 * 4.0 / ratio.max(0.5);
+        // Where they do not fit beside it, the transcript has them, cut alike.
+        let section = if shared { cmp::cleared_section(whole, prefix.len(), cleared, room as usize) } else { None };
+        shared = section.is_some();
+        let cleared = section.unwrap_or_default();
+        size += (cleared.len() as f64 / 4.0 * ratio) as usize;
         let mut reason = String::from("no summary");
         let mut too_long: Option<String> = None;
         for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
@@ -2740,7 +2758,7 @@ impl Agent {
                     let tools = self.tool_definitions();
                     let mut messages = self.live.replay(&self.messages[..split.min(self.messages.len())]);
                     self.wrap_loaded(&mut messages, &tools);
-                    let instruction = cmp::compaction_instruction(state_block, tier, budget, rules);
+                    let instruction = cmp::compaction_instruction(state_block, tier, budget, rules, &cleared);
                     match messages.last_mut() {
                         Some(last) if last.role == "user" => last.content.push(Block::Text { text: instruction }),
                         _ => messages.push(Message::user_text(instruction)),
@@ -2754,7 +2772,7 @@ impl Agent {
                         temperature: None,
                     }
                 } else {
-                    let mut system = cmp::SUMMARIZER_SYSTEM.to_string();
+                    let mut system = cmp::summarizer_system();
                     system.push_str("\n\n");
                     system.push_str(crate::shift::HANDOFF_RULES);
                     if !state_block.trim().is_empty() {

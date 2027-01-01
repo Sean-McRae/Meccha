@@ -237,9 +237,13 @@ measures both on the real program.
 
 Through any number of compactions: a summary retold by a model fifty times
 holds only what the last telling repeats. So what matters does not depend on
-the telling. The lines a summary has under "Key findings and evidence" and
-under "Decisions" join the agent's own notes (`compaction::add_learned`), as
-what did not work already did: word for word, numbered, on disk beside the
+the telling. The lines a summary has under what it found and what it decided
+join the agent's own notes (`compaction::add_learned`), as what did not work
+already did. The sections are asked for with a number each and known by that
+or by their name (`told.rs`), so other words, another order or another language
+do no harm. What stands under no such heading stays in the summary and is
+remembered apart; once a later summary no longer says it, it is a note too,
+shown after the others. All of them are kept word for word, numbered, on disk beside the
 session (`in_view::Kept`), settled by their number, and shown by what bears on
 the work at hand; a call that touches a hidden one brings it along and
 `MemorySearch` finds all of them. A line with another number, name or "not"

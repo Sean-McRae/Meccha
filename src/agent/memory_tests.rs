@@ -220,7 +220,7 @@ async fn summaries_and_cleared_outputs_cite_exact_history() {
 
 #[test]
 fn cleared_outputs_point_at_their_exact_bytes() {
-    let call = Message::assistant_blocks(vec![Block::ToolUse { id: "toolu_9".into(), name: "Bash".into(), input: json!({"command": "date"}) }]);
+    let call = Message::assistant_blocks(vec![Block::ToolUse { id: "toolu_9".into(), name: "Grep".into(), input: json!({"pattern": "date"}) }]);
     let result = Message::user_blocks(vec![Block::ToolResult { tool_use_id: "toolu_9".into(), content: "x\n".repeat(800), is_error: false }]);
     let mut messages = vec![Message::user_text("go"), call, result, Message::assistant_text("ok")];
     let (cleared, _) = crate::compaction::mask_old_observations_with(&mut messages, 3, true);

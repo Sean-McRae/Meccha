@@ -98,6 +98,7 @@ pub mod swarm;
 pub mod talk;
 pub mod theme;
 pub mod term_status;
+pub mod told;
 pub mod tools;
 pub mod trail;
 pub mod tried;

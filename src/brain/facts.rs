@@ -394,7 +394,8 @@ pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept, asked: &str) {
     let session = &ctx.session_id;
     let untrusted = ctx.state.memory.tainted();
     let _ = super::change(&path, "main", |draft| {
-        let all = kept.notes.iter().map(|(n, text)| ('N', *n, text, "note", "")).chain(kept.failed.iter().map(|(n, text)| ('W', *n, text, "did not work", "refuted")));
+        // What a summary told in passing is no finding for others.
+        let all = kept.notes.iter().filter(|(_, text)| !text.starts_with(crate::told::LOOSE)).map(|(n, text)| ('N', *n, text, "note", "")).chain(kept.failed.iter().map(|(n, text)| ('W', *n, text, "did not work", "refuted")));
         let mut there = Vec::new();
         for (letter, n, text, kind, state) in all {
             let name = format!("{session}:{letter}{n}");

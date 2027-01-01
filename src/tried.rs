@@ -12,8 +12,6 @@ use crate::provider::{Block, Message};
 use std::collections::{HashMap, HashSet};
 
 pub const HEADING: &str = "## Did not work (kept word for word through every compaction; try none of it again unless what stopped it has changed)";
-/// The section of a summary a model names them in.
-const NAMED_UNDER: &str = "tried and failed";
 const AFTER_ALL: &str = "works after all";
 const LINE: usize = 600;
 const MORE_ALIKE: &str = " · failed alike, differing only in a number: ";
@@ -43,50 +41,6 @@ fn one_line(text: &str) -> String {
 
 fn words(text: &str) -> HashSet<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
-}
-
-/// The words of a heading, without its marks: `### **Tried and failed:**`.
-fn heading(line: &str) -> Option<String> {
-    let line = line.trim();
-    let marked = line.starts_with('#') || line.starts_with("**") && line.trim_end_matches(':').ends_with("**");
-    marked.then(|| line.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase())
-}
-
-/// A summary without its section on what failed, and the lines of that.
-pub fn split(summary: &str) -> (String, Vec<String>) {
-    split_under(summary, &[NAMED_UNDER])
-}
-
-/// A summary without its sections whose headings begin like one of `under`,
-/// and the lines of those.
-pub fn split_under(summary: &str, under: &[&str]) -> (String, Vec<String>) {
-    let (mut rest, mut named, mut inside, mut found) = (Vec::new(), Vec::<String>::new(), false, false);
-    for line in summary.lines() {
-        if let Some(words) = heading(line) {
-            inside = under.iter().any(|name| words.starts_with(name));
-            found |= inside;
-            if inside {
-                continue;
-            }
-        }
-        if !inside {
-            rest.push(line);
-            continue;
-        }
-        let text = line.trim();
-        let item = text.strip_prefix(['-', '*', '•']).or_else(|| text.split_once(['.', ')']).filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map(|(_, rest)| rest));
-        match (item, named.last_mut()) {
-            (Some(item), _) => named.push(item.trim().to_string()),
-            (None, Some(last)) if !text.is_empty() => last.push_str(&format!(" {text}")),
-            (None, None) if !text.is_empty() => named.push(text.to_string()),
-            _ => {}
-        }
-    }
-    let rest = rest.join("\n").trim().to_string();
-    if !found || rest.is_empty() {
-        return (summary.trim().to_string(), named);
-    }
-    (rest, named)
 }
 
 /// A line without its count of others like it, and that count.
@@ -257,11 +211,11 @@ mod tests {
     fn compact(kept: &mut Vec<(usize, String)>, before: Option<&Message>, done: Vec<Message>, summary: &str, room: usize) -> Message {
         let prefix: Vec<Message> = before.cloned().into_iter().chain(done).collect();
         let mut tried = Tried::gather(&prefix, kept);
-        let (body, named) = split(summary);
-        tried.take(&named);
+        let told = crate::told::read(summary);
+        tried.take(&told.failed);
         tried.merge_alike();
         *kept = tried.lines.clone();
-        let mut message = crate::compaction::summary_message(1, &["Do it".into()], &[], &body);
+        let mut message = crate::compaction::summary_message(1, &["Do it".into()], &[], &told.rest);
         if let Some(Block::Text { text }) = message.content.first_mut() {
             text.push_str(&format!("\n\n{}\n\n<rehydrated_context>\n- not one of them\n</rehydrated_context>", tried.section(&tried.in_view("", room)).unwrap_or_default()));
         }
@@ -335,6 +289,5 @@ mod tests {
         done.push(Message::assistant_blocks(vec![Block::ToolUse { id: "e".into(), name: "Edit".into(), input: json!({"file_path": "a"}) }]));
         done.push(Message::user_blocks(vec![Block::ToolResult { tool_use_id: "e".into(), content: "old_string was not found".into(), is_error: true }]));
         assert!(Tried::gather(&done, &[]).lines.is_empty());
-        assert_eq!(split("Only text, no such section.\n# Goal\nx"), ("Only text, no such section.\n# Goal\nx".to_string(), Vec::new()));
     }
 }
