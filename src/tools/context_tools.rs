@@ -165,12 +165,24 @@ pub fn take_title(session: &str) -> Option<String> {
     REQUESTS.lock().unwrap().as_mut()?.get_mut(session)?.title.take()
 }
 
+fn note_of(input: &Value) -> Option<String> {
+    let note = input.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|n| !n.is_empty())?;
+    Some(super::truncate_text(&note.split_whitespace().collect::<Vec<_>>().join(" "), 600))
+}
+
+/// The notes that `messages` show being written: after a kill they are all
+/// there is of those not summed up yet.
+pub fn noted_in(messages: &[Message]) -> Vec<String> {
+    messages.iter().flat_map(|m| &m.content).filter_map(|block| match block {
+        Block::ToolUse { name, input, .. } if name == "ContextStatus" => note_of(input),
+        _ => None,
+    }).collect()
+}
+
 /// Keep the note in `input` for the next compactions of `session`, and give
 /// it as it is kept.
 pub fn keep_note(session: &str, input: &Value) -> Option<String> {
-    let note = input.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|n| !n.is_empty())?;
-    let one_line = note.split_whitespace().collect::<Vec<_>>().join(" ");
-    let note = super::truncate_text(&one_line, 600);
+    let note = note_of(input)?;
     let mut guard = REQUESTS.lock().unwrap();
     let entry = guard.get_or_insert_with(HashMap::new).entry(session.to_string()).or_default();
     if !entry.notes.iter().any(|n| n == &note) {

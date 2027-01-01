@@ -16,13 +16,16 @@ use std::sync::Mutex;
 /// Beside the ledger (`state.json`) in the session's folder.
 pub const FILE: &str = "kept.json";
 
-/// Notes to self and what failed, each with its number, in view or not.
+/// The notes (to self, and what was found and decided) and what failed, each
+/// with its number, in view or not, and the files that were changed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
     #[serde(default)]
     pub notes: Vec<(usize, String)>,
     #[serde(default)]
     pub failed: Vec<(usize, String)>,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 impl Kept {
@@ -345,7 +348,7 @@ mod tests {
     fn what_is_kept_is_read_back_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Kept::load(dir.path()), Kept::default());
-        let kept = Kept { notes: vec![(3, "a".into())], failed: vec![(1, "`x` failed".into())] };
+        let kept = Kept { notes: vec![(3, "a".into())], failed: vec![(1, "`x` failed".into())], files: vec!["a.txt".into()] };
         kept.save(dir.path());
         assert_eq!(Kept::load(dir.path()), kept);
         let mut page = fact(9, "The kiln cools for two days");

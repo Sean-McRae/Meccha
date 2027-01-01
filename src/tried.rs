@@ -54,10 +54,16 @@ fn heading(line: &str) -> Option<String> {
 
 /// A summary without its section on what failed, and the lines of that.
 pub fn split(summary: &str) -> (String, Vec<String>) {
+    split_under(summary, &[NAMED_UNDER])
+}
+
+/// A summary without its sections whose headings begin like one of `under`,
+/// and the lines of those.
+pub fn split_under(summary: &str, under: &[&str]) -> (String, Vec<String>) {
     let (mut rest, mut named, mut inside, mut found) = (Vec::new(), Vec::<String>::new(), false, false);
     for line in summary.lines() {
         if let Some(words) = heading(line) {
-            inside = words.starts_with(NAMED_UNDER);
+            inside = under.iter().any(|name| words.starts_with(name));
             found |= inside;
             if inside {
                 continue;
@@ -168,8 +174,9 @@ impl Tried {
                 continue;
             }
             let new = words(line);
+            let numbers = |words: &HashSet<String>| words.iter().filter(|w| w.contains(|c: char| c.is_ascii_digit())).cloned().collect::<HashSet<_>>();
             // "None", and what is kept already in nearly the same words.
-            if new.len() < 3 || self.lines.iter().any(|(_, kept)| { let kept = words(kept); new.intersection(&kept).count() * 5 >= new.len() * 4 }) {
+            if new.len() < 3 || self.lines.iter().any(|(_, kept)| { let kept = words(kept); new.intersection(&kept).count() * 5 >= new.len() * 4 && numbers(&new).is_subset(&kept) }) {
                 continue;
             }
             // A backtick in front is the mark of a call Meccha saw.

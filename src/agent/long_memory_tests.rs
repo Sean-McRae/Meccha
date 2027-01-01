@@ -180,7 +180,7 @@ async fn after_fifty_compactions_the_agent_knows_what_matters() {
     let task = agent.state.background.lock().unwrap().keys().next().cloned().unwrap_or_default();
     let ctx = agent.tool_context();
     crate::tools::execute_tool(&ctx, "TaskStop", &json!({"task_id": task})).await;
-    if next_request(&agent).contains("sleep 300 # the long fetch · runs") {
+    if next_request(&agent).contains("Still running in the background") {
         lost.insert("that a command has ended", 50);
     }
     // One search brings back what is not in view.
