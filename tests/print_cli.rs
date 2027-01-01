@@ -194,13 +194,13 @@ fn a_helper_hears_of_its_command_while_the_main_agent_works_on() {
 // ── What the person agreed to ───────────────────────────────────────────
 
 /// Runs in the same folders one after the other, each with its own model.
-#[cfg(unix)]
 struct Again {
     config: tempfile::TempDir,
     work: tempfile::TempDir,
 }
 
-#[cfg(unix)]
+// Most that use it ask for programs Windows does not have.
+#[cfg_attr(windows, allow(dead_code))]
 impl Again {
     fn new() -> Again {
         Again { config: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() }
