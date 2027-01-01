@@ -222,13 +222,16 @@ jobs:
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
-      # Homebrew wants to own its folders, and on Intel has only what is older.
+      # Homebrew has no built ffmpeg for Intel any more, and builds it for an hour.
       - name: A film with what the computer plays
         if: ${{ !cancelled() }}
         run: |
-          sudo mkdir -p /usr/local/libexec
-          sudo chown -R "$USER" /usr/local/libexec
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg >/dev/null
+          python3 -m venv "$RUNNER_TEMP/film"
+          echo "imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5" > "$RUNNER_TEMP/film.txt"
+          "$RUNNER_TEMP/film/bin/pip" install --quiet --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/film.txt"
+          ln -s "$("$RUNNER_TEMP/film/bin/python" -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" "$RUNNER_TEMP/film/bin/ffmpeg"
+          export PATH="$RUNNER_TEMP/film/bin:$PATH"
+          ffmpeg -version | head -1
           cargo test --locked -p meccha-ears --test film -- --nocapture --test-threads=1
       - name: Faults on purpose
         if: ${{ !cancelled() }}
