@@ -88,12 +88,15 @@ const DONE = {
 };
 const PLACES = { computer: 'on your computer', browser: 'in the browser' };
 const SEEN = { computer: 'Your screen', browser: 'A page in the browser' };
+// It works on a screen of its own, which nobody else sees.
+const OWN = 'on its own screen';
 
 /** What was done and where, as somebody would tell it: "Clicked Save in the browser". */
 export function viewWords(view) {
   const what = String(view.what || '').replace(/["“”]/g, '').replace(/ ?\[\d+\](?=,|$)/g, '').trim();
-  const place = view.app ? `in ${view.app}` : PLACES[view.source] || '';
-  if (!what) return view.app || SEEN[view.source] || 'A picture';
+  const own = view.screen === 'own';
+  const place = [view.app ? `in ${view.app}` : own ? '' : PLACES[view.source], own && OWN].filter(Boolean).join(' ');
+  if (!what) return own ? [view.app, view.app ? OWN : 'Its own screen'].filter(Boolean).join(' ') : view.app || SEEN[view.source] || 'A picture';
   let known = true;
   const said = what.replace(/(^|, )([a-z-]+)/gi, (all, before, verb) => {
     const done = DONE[verb.toLowerCase()];

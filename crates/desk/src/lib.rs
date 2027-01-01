@@ -36,6 +36,7 @@ pub mod moves;
 #[cfg(unix)]
 mod nix;
 pub mod order;
+pub mod own;
 #[cfg(any(target_os = "macos", test))]
 mod patience;
 pub mod picture;
@@ -274,6 +275,12 @@ pub struct Person {
     pub theirs: Option<u64>,
 }
 
+impl Person {
+    /// On a screen where nobody is but the agent.
+    #[allow(dead_code)]
+    pub(crate) const NOBODY: Person = Person { window: 0, idle: Some(u64::MAX), pressed: None, stop: false, key: Some(false), theirs: None };
+}
+
 /// What is new on the desktop since this was asked last.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stirred {
@@ -480,6 +487,13 @@ pub trait Desk {
     fn beside(&self) -> bool {
         true
     }
+    /// Whether nobody is on this desktop but the agent: a screen of its own.
+    /// `Some(true)`: its mouse and keyboard are the agent's. `Some(false)`: it
+    /// has none, and only what a window takes by itself gets there. None: it
+    /// is the person's.
+    fn sole(&self) -> Option<bool> {
+        None
+    }
     /// Let go of what a Meccha that is gone was holding in a window: these
     /// are the steps that do it, a button at `at`.
     fn mend(&mut self, window: u64, at: (i32, i32), steps: &[Step]) -> Result<()> {
@@ -537,6 +551,8 @@ pub enum Backend {
     MacOs,
     X11(String),
     Wayland,
+    /// A screen of an agent's own, by its name ([`own`]).
+    Own(String),
 }
 
 impl Backend {
@@ -553,6 +569,7 @@ pub fn open(backend: &Backend) -> Result<Box<dyn Desk>> {
         #[cfg(windows)]
         Backend::Windows if std::env::var_os("MECCHA_DESK_HELPER").is_none() => Ok(Box::new(win::Windows::open()?)),
         Backend::Windows => Ok(Box::new(remote::Remote::open()?)),
+        Backend::Own(id) => own::desk(id),
         #[cfg(target_os = "macos")]
         Backend::MacOs => Ok(Box::new(mac::Mac::open()?)),
         #[cfg(unix)]

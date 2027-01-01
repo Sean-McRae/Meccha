@@ -35,6 +35,8 @@ pub struct Look<'a> {
     /// It waits for the person: "pause", until they pause, or "window",
     /// until they have left this window.
     pub wait: Option<&'a str>,
+    /// It is a screen of the agent's own, which the person does not see.
+    pub own: bool,
 }
 
 /// The same as an event: the `view` of docs/LIVE.md.
@@ -57,6 +59,8 @@ pub struct View {
     pub app: Option<String>,
     pub window: Option<u64>,
     pub wait: Option<String>,
+    /// `own`: a screen of the agent's own.
+    pub screen: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -131,6 +135,7 @@ impl ToolContext {
             app: (!look.app.is_empty()).then(|| look.app.to_string()),
             window: (look.window != 0).then_some(look.window),
             wait: look.wait.map(str::to_string),
+            screen: look.own.then_some("own"),
         })));
     }
 }
@@ -244,9 +249,11 @@ mod tests {
             app: Some("Mail".into()),
             window: Some(77),
             wait: Some("pause".into()),
+            screen: Some("own"),
         };
         let line = serde_json::to_value(view).unwrap();
         assert_eq!((&line["pointer"], &line["click"]), (&serde_json::json!([3, 4]), &serde_json::json!({"x": 3, "y": 4})), "{line}");
         assert_eq!((&line["app"], &line["window"], &line["wait"], &line["path"]), (&"Mail".into(), &77.into(), &"pause".into(), &Value::Null), "{line}");
+        assert_eq!(line["screen"], "own", "{line}");
     }
 }

@@ -141,6 +141,52 @@ jobs:
         shell: bash
         run: $TESTS
 
+  # Two agents at once, each on a screen of its own, and a person who has the
+  # same program open and notices nothing.
+  own-screen:
+    name: own screen (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      MECCHA_DESK_TEST: "1"
+      MECCHA_DESK_PICTURES: ${{ github.workspace }}/pictures
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: own-screen-${{ matrix.os }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq --no-install-recommends xvfb openbox xterm xclip dbus-x11 at-spi2-core python3-gi python3-gi-cairo gir1.2-gtk-3.0 fonts-dejavu-core >/dev/null
+      - shell: bash
+        run: |
+          mkdir -p pictures
+          cargo build --locked -p meccha-desk --examples
+          test="cargo test --locked -p meccha-desk --no-fail-fast --lib --test own -- --nocapture --test-threads=1"
+          case "$RUNNER_OS" in
+          Linux)
+            export MECCHA_DESK_APP="python3|$PWD/crates/desk/tests/window.py"
+            xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash -c "openbox & sleep 1; $test" ;;
+          Windows) MECCHA_DESK_OWN_HELPER="$(cygpath -w "$PWD/target/debug/examples/own.exe")" $test ;;
+          *) $test ;;
+          esac
+      - if: always() && runner.os != 'macOS'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: own-screen-${{ matrix.os }}
+          path: pictures
+
   # The way from a system's camera to the pictures. These machines have none:
   # on Linux a made-up one, on Windows a film in its place, on macOS a picture
   # handed over as the system does it.

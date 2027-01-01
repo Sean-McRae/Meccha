@@ -49,7 +49,7 @@ fn kind(w: HWND) -> Sent {
     let class = class(w).to_lowercase();
     if PLAIN.iter().any(|p| class.starts_with(p)) {
         Sent::Yes
-    } else if REAL.iter().any(|r| class.starts_with(r)) {
+    } else if !alone::is() && REAL.iter().any(|r| class.starts_with(r)) {
         Sent::No
     } else {
         Sent::Perhaps
@@ -64,6 +64,10 @@ fn ask(w: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
 
 fn post(w: HWND, msg: u32, wp: usize, lp: isize) -> Result<()> {
     unsafe { PostMessageW(Some(w), msg, WPARAM(wp), LPARAM(lp)) }.map_err(bad("the window does not let the input through (it may run as administrator)"))
+}
+
+fn letters(w: HWND, text: &str) -> Result<()> {
+    text.encode_utf16().try_for_each(|unit| post(w, WM_CHAR, if unit == 10 { 13 } else { unit as usize }, 1))
 }
 
 fn pair(x: i32, y: i32) -> isize {
@@ -95,6 +99,9 @@ fn aim(top: HWND, x: i32, y: i32) -> HWND {
 
 /// The window the person is in. The system at times names a control of it.
 pub(super) fn front() -> HWND {
+    if alone::is() {
+        return alone::front();
+    }
     unsafe {
         let w = GetForegroundWindow();
         let root = GetAncestor(w, GA_ROOT);
@@ -259,6 +266,9 @@ impl Windows {
             Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. } => {
                 let (x, y) = if let Step::Move { x, y } = step { (*x, *y) } else { self.handed.at };
                 let w = self.handed.grip.unwrap_or_else(|| aim(top, x, y));
+                if alone::is_menu(top) {
+                    return Ok(Sent::Yes);
+                }
                 // On a frame or a title bar the system itself takes the mouse.
                 match ask(w, WM_NCHITTEST, 0, pair(x, y)) {
                     Some(1 | -1) if kind(top) != Sent::No => kind(w),
@@ -283,7 +293,18 @@ impl Windows {
             // ES_PASSWORD
             return if unsafe { GetWindowLongW(w, GWL_STYLE) } & 0x20 != 0 { Err("the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on".into()) } else { Ok(false) };
         }
-        Ok(kind(w) != Sent::Yes && self.has_secrets(top))
+        if kind(w) == Sent::Yes || !self.has_secrets(top) {
+            return Ok(false);
+        }
+        if alone::is() {
+            // Nobody else may have taken the keyboard elsewhere meanwhile.
+            return match self.has_keyboard().node {
+                Some(n) if n.secret => Err(crate::hands::SECRET.into()),
+                Some(_) => Ok(false),
+                None => Err("there is a password field in this window, and it does not say whether the keyboard is in it: name the field that is meant".into()),
+            };
+        }
+        Ok(true)
     }
 
     fn mask(&self) -> usize {
@@ -294,6 +315,12 @@ impl Windows {
 
     pub(super) fn hand(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
         let top = hwnd(window);
+        if alone::is() {
+            alone::acts();
+            if self.handed.keys.is_empty() && self.handed.buttons.is_empty() && steps.iter().any(|s| matches!(s, Step::Down { .. } | Step::Press { .. } | Step::Text { .. })) {
+                self.enters(top);
+            }
+        }
         for step in steps {
             if let Some((w, msg, wp, lp)) = self.handed.late.take() {
                 post(w, msg, wp, lp)?;
@@ -311,6 +338,11 @@ impl Windows {
                     post(w, WM_MOUSEMOVE, self.mask(), inner(w, *x, *y))?;
                 }
                 Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
+                Step::Down { .. } if alone::is_menu(top) => {
+                    alone::chooses_at(top, x, y)?;
+                }
+                // It chose, and is gone with that.
+                Step::Up { .. } if alone::is() && self.handed.buttons.is_empty() => {}
                 Step::Down { button, count } => {
                     let w = aim(top, x, y);
                     self.handed.grip = Some(w);
@@ -356,9 +388,7 @@ impl Windows {
                 }
                 Step::Text { text } => {
                     let (w, _) = self.keys_go(top, node)?;
-                    for unit in text.encode_utf16() {
-                        post(w, WM_CHAR, if unit == 10 { 13 } else { unit as usize }, 1)?;
-                    }
+                    letters(w, text)?;
                 }
                 Step::Press { key } => {
                     let (w, _) = self.keys_go(top, node)?;
@@ -366,6 +396,15 @@ impl Windows {
                     if key == "a" && held(0x11) && !held(0x10) && !held(0x12) && class(w).to_lowercase().contains("edit") {
                         // Some of them know "select all" only as this.
                         post(w, EM_SETSEL, 0, -1)?;
+                        continue;
+                    }
+                    if alone::is() && key == "v" && held(0x11) && !held(0x12) {
+                        // It would take what the person copied. With Ctrl
+                        // down the words would be commands.
+                        for vk in self.handed.keys.iter().filter(|k| general(k.1).is_some()).map(|k| k.1).collect::<Vec<_>>() {
+                            self.key_up(vk)?;
+                        }
+                        letters(w, &alone::copied())?;
                         continue;
                     }
                     self.key_down(w, key)?;

@@ -34,7 +34,7 @@ pub(super) struct Joined {
     over: Arc<AtomicBool>,
 }
 
-fn active(thread: u32) -> HWND {
+pub(super) fn active(thread: u32) -> HWND {
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
     if known { info.hwndActive } else { HWND::default() }
@@ -120,6 +120,27 @@ impl Joined {
             done.store(true, Ordering::Relaxed);
         });
         joined.recv_timeout(Duration::from_millis(400)).unwrap_or(false).then_some(Joined { say, over }).ok_or(ONLY.into())
+    }
+
+    /// Make this the window its program works in, among its own.
+    pub(super) fn activates(w: HWND, thread: u32) {
+        let ((done, heard), (says, who)) = (channel(), channel());
+        let to = w.0 as usize;
+        std::thread::spawn(move || unsafe {
+            let me = GetCurrentThreadId();
+            let _ = says.send(me);
+            if AttachThreadInput(me, thread, true).as_bool() {
+                let _ = SetActiveWindow(HWND(to as *mut c_void));
+                let _ = AttachThreadInput(me, thread, false);
+            }
+            let _ = done.send(());
+        });
+        if heard.recv_timeout(Duration::from_millis(400)).is_err() {
+            // It may wait as long as it likes, but not in that queue.
+            if let Ok(it) = who.try_recv() {
+                let _ = unsafe { AttachThreadInput(it, thread, false) };
+            }
+        }
     }
 
     /// Whether it is so.

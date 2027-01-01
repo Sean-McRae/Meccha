@@ -94,14 +94,30 @@ fn split(exec: &str) -> Vec<String> {
 
 /// Whether a program is made of Chromium: its resources lie beside it, or
 /// beside the folder its start script is in.
-fn chromes(program: &Path) -> bool {
-    let at = std::fs::canonicalize(program).unwrap_or_else(|_| program.into());
-    at.ancestors().skip(1).take(2).any(|d| d.join("chrome_100_percent.pak").is_file())
+pub(crate) fn chromes(program: &Path) -> bool {
+    lies_by(program, "chrome_100_percent.pak")
 }
 
-fn start(program: &Path, args: &[String]) -> Result<()> {
+/// The same for what is made of Firefox.
+#[cfg(target_os = "linux")]
+pub(crate) fn geckos(program: &Path) -> bool {
+    lies_by(program, "omni.ja")
+}
+
+fn lies_by(program: &Path, file: &str) -> bool {
+    let at = std::fs::canonicalize(program).unwrap_or_else(|_| program.into());
+    at.ancestors().skip(1).take(2).any(|d| d.join(file).is_file())
+}
+
+/// What a screen of its own adds to a program that is started there.
+pub(crate) type Fit<'a> = Option<&'a dyn Fn(&Path, &mut Command)>;
+
+fn start(program: &Path, args: &[String], fit: Fit) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new(program);
+    if let Some(fit) = fit {
+        fit(program, &mut c);
+    }
     // Chrome, Electron and all that is made of them name what a page holds
     // only when they are told so.
     if chromes(program) {
@@ -122,6 +138,19 @@ fn start(program: &Path, args: &[String]) -> Result<()> {
 }
 
 pub fn open(name: &str, args: &[String]) -> Result<()> {
+    open_on(name, args, None)
+}
+
+/// The menu entry of the program that opens this file or address, as the
+/// person chose it. To hand it to the desktop, as `xdg-open` does, would
+/// open it on the person's screen.
+fn opener(what: &str, address: bool) -> Option<String> {
+    let ask = |args: &[&str]| crate::run_out(Command::new(which("xdg-mime")?).args(args)).ok().map(|o| String::from_utf8_lossy(&o).trim().to_string()).filter(|o| !o.is_empty());
+    let kind = if address { format!("x-scheme-handler/{}", what.split(':').next().unwrap_or_default().to_lowercase()) } else { ask(&["query", "filetype", what])? };
+    ask(&["query", "default", &kind]).map(|f| f.trim_end_matches(".desktop").to_string())
+}
+
+pub(crate) fn open_on(name: &str, args: &[String], fit: Fit) -> Result<()> {
     let path = match name.strip_prefix("~/") {
         Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
         None => PathBuf::from(name),
@@ -130,32 +159,40 @@ pub fn open(name: &str, args: &[String]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
-    if name.contains("://") || name.starts_with("mailto:") || (path.is_absolute() || name.contains('/')) && path.exists() && !runs(&path) {
+    let enter = |exec: &str, args: &[String]| {
+        let mut parts = split(exec);
+        if parts.is_empty() {
+            return Err(format!("the menu entry of \"{name}\" is empty"));
+        }
+        let first = parts.remove(0);
+        parts.extend(args.iter().cloned());
+        let program = if first.contains('/') { PathBuf::from(&first) } else { which(&first).unwrap_or_else(|| first.clone().into()) };
+        start(&program, &parts, fit)
+    };
+    let address = name.contains("://") || name.starts_with("mailto:");
+    if address || (path.is_absolute() || name.contains('/')) && path.exists() && !runs(&path) {
+        let what = if name.contains(':') { name.into() } else { path.to_string_lossy().into_owned() };
+        if fit.is_some() {
+            let with = opener(&what, address).ok_or("nothing is known here that opens this: open a program, and give it this in args")?;
+            let exec = installed().into_iter().find(|(_, file, _)| *file == with).ok_or_else(|| format!("{with}, which opens this here, is not in the menus"))?.2;
+            return enter(&exec, &[what]);
+        }
         let with = which("xdg-open").or_else(|| which("gio")).ok_or("nothing here opens files and addresses: install xdg-utils")?;
         let mut all = if with.ends_with("gio") { vec!["open".to_string()] } else { Vec::new() };
-        all.push(if name.contains(':') { name.into() } else { path.to_string_lossy().into_owned() });
-        return start(&with, &all);
+        all.push(what);
+        return start(&with, &all, None);
     }
     if path.is_absolute() && runs(&path) {
-        return start(&path, args);
+        return start(&path, args, fit);
     }
     if let Some(p) = which(name) {
-        return start(&p, args);
+        return start(&p, args, fit);
     }
     let low = view::squash(name).to_lowercase();
     let all = installed();
     let hit = all.iter().find(|(n, f, _)| n.to_lowercase() == low || f.to_lowercase() == low).or_else(|| all.iter().find(|(n, f, _)| guard::same_program(name, n) || guard::same_program(name, f)));
     match hit {
-        Some((_, _, exec)) => {
-            let mut parts = split(exec);
-            if parts.is_empty() {
-                return Err(format!("the menu entry of \"{name}\" is empty"));
-            }
-            let first = parts.remove(0);
-            parts.extend(args.iter().cloned());
-            let program = if first.contains('/') { PathBuf::from(&first) } else { which(&first).unwrap_or_else(|| first.clone().into()) };
-            start(&program, &parts)
-        }
+        Some((_, _, exec)) => enter(exec, args),
         None => Err(format!("\"{name}\" is no program, file or address here")),
     }
 }

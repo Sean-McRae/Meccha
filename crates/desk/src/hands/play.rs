@@ -692,7 +692,7 @@ impl Hands {
         if p.looked.elapsed() > p.away {
             return Ok(Some(format!("you had not looked for {} s", p.away.as_secs_f64())));
         }
-        if p.shared {
+        if p.shared && self.desk.sole().is_none() {
             let now = self.desk.pointer()?;
             if now.esc {
                 return Ok(Some(taken("pressed Esc")));

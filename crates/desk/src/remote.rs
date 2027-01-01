@@ -7,8 +7,8 @@ use crate::{Act, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Scre
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -118,18 +118,67 @@ pub fn helper() -> ! {
     std::process::exit(0)
 }
 
-pub struct Remote {
-    child: Child,
-    to: ChildStdin,
+/// The two ends of the pipe, and what ends the helper.
+pub(crate) struct Link {
+    to: Box<dyn Write + Send>,
     from: Receiver<String>,
+    end: Box<dyn FnMut() + Send>,
+}
+
+impl Link {
+    /// Once the helper says that it is ready.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn over(to: impl Write + Send + 'static, out: impl Read + Send + 'static, end: Box<dyn FnMut() + Send>) -> Result<Link> {
+        Link::new(to, out, end).ready("the helper")
+    }
+
+    fn new(to: impl Write + Send + 'static, out: impl Read + Send + 'static, end: Box<dyn FnMut() + Send>) -> Link {
+        let (tx, from) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Link { to: Box::new(to), from, end }
+    }
+
+    fn ready(self, name: &str) -> Result<Link> {
+        // Whatever else a program prints before it is ready.
+        loop {
+            match self.from.recv_timeout(START) {
+                Ok(line) if line.trim_start_matches('\u{feff}').trim() == r#"{"ok":"desk"}"# => return Ok(self),
+                Ok(line) if line.contains("\"error\"") => return Err(line),
+                Ok(_) => {}
+                Err(_) => return Err(format!("{name} does not serve as the helper")),
+            }
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        (self.end)();
+    }
+}
+
+type Starts = Box<dyn FnMut() -> Result<Link> + Send>;
+
+pub struct Remote {
+    link: Link,
     own: Option<Vec<u32>>,
+    /// It works on a screen of the agent's own, and another helper can take
+    /// over from one that is gone: the programs there go on.
+    again: Option<Starts>,
+    gone: bool,
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.ask::<Value>(&Ask::Release);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.gone {
+            let _ = self.ask::<Value>(&Ask::Release);
+        }
     }
 }
 
@@ -149,42 +198,42 @@ impl Remote {
         let name = cmd.get_program().to_string_lossy().into_owned();
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("{name}: {e}"))?;
         let (Some(to), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err(format!("{name} has no pipes")) };
-        let (tx, from) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut remote = Remote { child, to, from, own: None };
+        let end = move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let mut link = Link::new(to, out, Box::new(end));
         if name.to_lowercase().contains("powershell") {
             // The whole script goes in first; nothing is put on the disk.
             let packed = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, HELPER);
-            writeln!(remote.to, "{packed}").map_err(|e| e.to_string())?;
+            writeln!(link.to, "{packed}").map_err(|e| e.to_string())?;
         }
-        // Whatever else a program prints before it is ready.
-        loop {
-            match remote.from.recv_timeout(START) {
-                Ok(line) if line.trim_start_matches('\u{feff}').trim() == r#"{"ok":"desk"}"# => return Ok(remote),
-                Ok(line) if line.contains("\"error\"") => return Err(line),
-                Ok(_) => {}
-                Err(_) => return Err(format!("{name} does not serve as the helper")),
-            }
-        }
+        Ok(Remote { link: link.ready(&name)?, own: None, again: None, gone: false })
+    }
+
+    /// The one on a screen of the agent's own, and how another is started.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn own(mut starts: Starts) -> Result<Remote> {
+        Ok(Remote { link: starts()?, own: None, again: Some(starts), gone: false })
     }
 
     fn ask<T: DeserializeOwned>(&mut self, ask: &Ask) -> Result<T> {
         let line = serde_json::to_string(ask).map_err(|e| e.to_string())?;
-        writeln!(self.to, "{line}").and_then(|()| self.to.flush()).map_err(|_| self.gone())?;
-        let line = match self.from.recv_timeout(ANSWER) {
+        if let Some(starts) = self.again.as_mut().filter(|_| self.gone) {
+            (self.link, self.own, self.gone) = (starts()?, None, false);
+        }
+        if writeln!(self.link.to, "{line}").and_then(|()| self.link.to.flush()).is_err() {
+            return Err(self.ended());
+        }
+        let line = match self.link.from.recv_timeout(ANSWER) {
             Ok(l) => l,
             Err(RecvTimeoutError::Timeout) => {
                 // A late answer would be taken for that of the next question.
-                let _ = self.child.kill();
+                (self.link.end)();
+                self.gone = true;
                 return Err("Windows did not answer in time. Try again".into());
             }
-            Err(RecvTimeoutError::Disconnected) => return Err(self.gone()),
+            Err(RecvTimeoutError::Disconnected) => return Err(self.ended()),
         };
         let mut v: Value = serde_json::from_str(&line).map_err(|e| format!("the helper on Windows said something else: {e}"))?;
         if let Some(e) = v.get("error").and_then(Value::as_str) {
@@ -193,7 +242,8 @@ impl Remote {
         serde_json::from_value(v["ok"].take()).map_err(|e| format!("the helper on Windows: {e}"))
     }
 
-    fn gone(&self) -> String {
+    fn ended(&mut self) -> String {
+        self.gone = true;
         "the helper on Windows has ended. Try again".into()
     }
 }
@@ -225,6 +275,9 @@ fn helpers() -> Vec<Command> {
 impl Desk for Remote {
     fn kind(&self) -> &'static str {
         "Windows"
+    }
+    fn sole(&self) -> Option<bool> {
+        self.again.is_some().then_some(false)
     }
     fn screens(&mut self) -> Result<Vec<Screen>> {
         self.ask(&Ask::Screens)

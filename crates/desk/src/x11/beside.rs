@@ -454,6 +454,10 @@ impl X11 {
     /// Tell the one who outlives Meccha what has to be put right if it is
     /// killed now: said before it is done, so that nothing is ever missing.
     pub(super) fn owe(&mut self) {
+        // Nobody else would be left with it: that screen goes with Meccha.
+        if self.is_sole() {
+            return;
+        }
         let mut out: Vec<u8> = Vec::new();
         let (held, down) = match &self.second {
             Some(s) if self.turned => (&s.held, &s.down),

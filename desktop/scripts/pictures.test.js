@@ -59,6 +59,10 @@ test('an act as somebody would tell it', () => {
   assert.equal(say('Zwei Schritte', { source: 'browser' }), 'Zwei Schritte, in the browser', 'words it does not know stay as they are');
   assert.equal(say(''), 'Your screen');
   assert.equal(say('', { app: 'Mail' }), 'Mail');
+  // Nobody looks for it on theirs.
+  assert.equal(say('Click “Save”', { app: 'Mail', screen: 'own' }), 'Clicked Save in Mail on its own screen');
+  assert.equal(say('Press Enter', { screen: 'own' }), 'Pressed Enter on its own screen');
+  assert.equal(say('', { screen: 'own' }), 'Its own screen');
 });
 
 test('the small copy shows the place that was clicked', () => {

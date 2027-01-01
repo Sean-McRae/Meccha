@@ -186,7 +186,11 @@ fn labelled_by(v: &V) -> Option<Ref> {
 
 impl Atspi {
     pub fn open() -> Result<Atspi> {
-        let mut session = Bus::session()?;
+        Self::on(Bus::session()?)
+    }
+
+    /// On this bus of a session.
+    pub(crate) fn on(mut session: Bus) -> Result<Atspi> {
         // Programs of some toolkits speak only when somebody listens.
         let _ = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", PROPERTIES, "Set").with("ssv", vec![V::Str("org.a11y.Status".into()), V::Str("IsEnabled".into()), V::Any("b".into(), Box::new(V::Bool(true)))]));
         let mut address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));

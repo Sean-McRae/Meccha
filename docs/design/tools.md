@@ -304,6 +304,23 @@ and can be undone. Every result says what was not rehearsed.
   press, fill in); points, keys and scrolling need the shared mouse, and
   there are no covered windows, no own pointer and no places of windows.
   No test proves that system yet, and `state` says so.
+- A screen of its own (`crates/desk/src/own.rs`, `src/tools/screens.rs`): the
+  action `screen` opens a desktop nobody sees, and from then on every call of
+  that session goes to `Backend::Own` with a worker of its own. `Desk::sole`
+  says that nobody else is there, so nobody is waited for or asked. On Linux
+  it is Xvfb with a key, a bus and a small window manager of its own
+  (`x11/manager.rs`); programs carry a mark in their environment, by which
+  they are ended. On Windows it is a second desktop in the person's window
+  station: windows hear only from their own desktop, so a second Meccha
+  (`--desk-helper own`) runs on it, all in one job that ends with Meccha, and
+  puts the pictures of the windows together (`win/alone.rs`). A window station
+  of its own would have its own clipboard, but programs draw nothing there,
+  and the limits a job can set on the clipboard break browsers; so what a
+  program copies there is taken into the agent's clipboard within a few
+  milliseconds and the person's is put back. Nothing falls back to the
+  person's screen: what cannot open there is refused with the reason, and
+  after a screen is gone the calls of that reply are refused too.
+  `tests/own.rs` has two agents work at once beside a person.
 - Looking only reads. Acting asks, per program: `placed` names the programs
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as

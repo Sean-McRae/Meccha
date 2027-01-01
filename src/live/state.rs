@@ -145,6 +145,9 @@ fn ended_at(task: &crate::tools::BackgroundTask, status: &str) -> Option<String>
 /// done: until then its `agent` lines count them, and each would be a change.
 pub(crate) fn about(a: &SubagentRecord) -> Value {
     let mut facts = json!({"id": a.id, "parent_id": a.parent_id, "agent_type": a.agent_type, "description": a.description, "model": a.model, "status": a.status, "started_at": a.started_at, "tool_calls": a.tool_calls});
+    if crate::tools::screens::has(&a.id) {
+        facts["screen"] = json!("own");
+    }
     if a.status != "running" {
         facts["duration_ms"] = json!(a.duration_ms);
         facts["tokens"] = json!(super::events::tokens(&a.id));

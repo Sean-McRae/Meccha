@@ -4,6 +4,13 @@
 
 mod beside;
 mod keeper;
+#[cfg(target_os = "linux")]
+mod manager;
+#[cfg(target_os = "linux")]
+mod sole;
+
+#[cfg(target_os = "linux")]
+pub(crate) use manager::Manager;
 
 use crate::atspi::Atspi;
 use crate::{nix, Act, Button, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
@@ -82,11 +89,16 @@ fn cookie(number: u32) -> Option<Vec<u8>> {
 
 impl Conn {
     fn open(display: &str) -> Result<Conn> {
+        Self::open_with(display, None)
+    }
+
+    /// `key`: that of the display, where the person's file does not have it.
+    fn open_with(display: &str, key: Option<&[u8]>) -> Result<Conn> {
         // An X server resetting after its last client left closes new
         // connections mid-setup for a moment: try again briefly.
         let mut tries = 0;
         loop {
-            match Self::open_once(display) {
+            match Self::open_once(display, key) {
                 Err(e) if e.starts_with("X setup:") && tries < 5 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -96,7 +108,7 @@ impl Conn {
         }
     }
 
-    fn open_once(display: &str) -> Result<Conn> {
+    fn open_once(display: &str, key: Option<&[u8]>) -> Result<Conn> {
         if display.is_empty() {
             return Err("No X display: DISPLAY is not set.".into());
         }
@@ -122,12 +134,11 @@ impl Conn {
             Box::new(std::net::TcpStream::connect((host.as_str(), 6000 + number as u16)).map_err(|e| format!("cannot connect to X display {display}: {e}"))?)
         };
         let mut conn = Conn { stream, seq: 0, root: 0, width: 0, height: 0, depth: 0, bpp: 32, masks: (0xff0000, 0xff00, 0xff), min_keycode: 8, max_keycode: 255, ids: 0, atoms: HashMap::new(), names: HashMap::new(), events: Vec::new(), sent: None };
-        conn.setup(number)?;
+        conn.setup(key.map(<[u8]>::to_vec).or_else(|| cookie(number)))?;
         Ok(conn)
     }
 
-    fn setup(&mut self, number: u32) -> Result<()> {
-        let auth = cookie(number);
+    fn setup(&mut self, auth: Option<Vec<u8>>) -> Result<()> {
         let name: &[u8] = if auth.is_some() { b"MIT-MAGIC-COOKIE-1" } else { b"" };
         let data = auth.unwrap_or_default();
         let mut req = vec![b'l', 0];
@@ -504,6 +515,9 @@ pub struct X11 {
     /// Who puts the desktop right if Meccha is killed, or why nobody does.
     /// With its picture of nothing.
     keeper: Option<Result<(keeper::Keeper, Option<u32>)>>,
+    /// It is a screen of the agent's own.
+    #[cfg(target_os = "linux")]
+    sole: Option<Arc<crate::own::Place>>,
 }
 
 impl Drop for X11 {
@@ -608,7 +622,10 @@ fn key_for(map: &[(u8, Vec<u32>)], group: usize, sym: u32) -> Option<(u8, bool)>
 
 impl X11 {
     pub fn open(display: &str) -> Result<X11> {
-        let mut c = Conn::open(display)?;
+        Self::with(Conn::open(display)?, display)
+    }
+
+    fn with(mut c: Conn, display: &str) -> Result<X11> {
         let xtest = c.extension("XTEST")?.ok_or("the X server has no XTEST extension, so input cannot be sent")?;
         let randr = c.extension("RANDR")?;
         if let Some(op) = randr {
@@ -625,7 +642,7 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), later: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), news: None, named: HashSet::new(), hints: Vec::new(), turned: false, keeper: None })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), later: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), news: None, named: HashSet::new(), hints: Vec::new(), turned: false, keeper: None, #[cfg(target_os = "linux")] sole: None })
     }
 
     /// Let go of a key, unless the person holds it too: the server has one
@@ -674,9 +691,25 @@ impl X11 {
     fn at(&mut self) -> Result<&mut Atspi> {
         if self.at.is_none() && self.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
             self.looked = Some(Instant::now());
-            self.at = Atspi::open().ok();
+            self.at = self.names().ok();
         }
         self.at.as_mut().ok_or_else(|| "the service that names controls (AT-SPI, package at-spi2-core) does not run here: work by picture, with screenshot and x and y".into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn names(&self) -> Result<Atspi> {
+        Atspi::open()
+    }
+
+    /// Another connection to the same display.
+    #[cfg(not(target_os = "linux"))]
+    fn again(&self) -> Result<Conn> {
+        Conn::open(&self.display)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_sole(&self) -> bool {
+        false
     }
 
     /// The child of the root window that holds this one.
@@ -1084,14 +1117,25 @@ impl Desk for X11 {
     }
 
     fn person(&mut self) -> Result<Person> {
+        if self.is_sole() {
+            return Ok(Person::NOBODY);
+        }
         self.now()
     }
 
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        #[cfg(target_os = "linux")]
+        if self.is_sole() {
+            return self.takes_alone(window, node, step);
+        }
         self.would_take(window, node, step)
     }
 
     fn deliver(&mut self, window: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.is_sole() {
+            return self.alone_in(window, steps);
+        }
         self.hand(window, steps)
     }
 
@@ -1161,6 +1205,14 @@ impl Desk for X11 {
         let managed = !self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").is_empty();
         let (upright, across) = (self.c.atom("_NET_WM_STATE_MAXIMIZED_VERT")?, self.c.atom("_NET_WM_STATE_MAXIMIZED_HORZ")?);
         match what {
+            WindowDo::Focus if managed && self.is_sole() => {
+                self.c.message(w, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0])?;
+                let end = Instant::now() + Duration::from_millis(300);
+                // A dialog of it may have it instead.
+                while !self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().is_some_and(|f| *f == w || self.c.numbers(*f, "WM_TRANSIENT_FOR").contains(&w)) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             WindowDo::Focus if managed => {
                 // What the window manager does is for the person's keyboard.
                 self.take_back()?;
@@ -1225,11 +1277,15 @@ impl Desk for X11 {
     fn open(&mut self, name: &str, args: &[String]) -> Result<()> {
         // Programs look for whoever reads controls while they start.
         let _ = self.at();
+        #[cfg(target_os = "linux")]
+        if let Some(place) = &self.sole {
+            return place.open(name, args);
+        }
         nix::open(name, args)
     }
 
     fn clipboard(&mut self) -> Result<String> {
-        let mut c = Conn::open(&self.display)?;
+        let mut c = self.again()?;
         let me = c.hidden()?;
         let (board, kind, to, slow) = (c.atom("CLIPBOARD")?, c.atom("UTF8_STRING")?, c.atom("MECCHA_CLIP")?, c.atom("INCR")?);
         if le32(&c.ask(23, 0, &[board])?, 8) == 0 {
@@ -1266,7 +1322,7 @@ impl Desk for X11 {
     }
 
     fn set_clipboard(&mut self, text: &str) -> Result<()> {
-        let mut c = Conn::open(&self.display)?;
+        let mut c = self.again()?;
         let me = c.hidden()?;
         let board = c.atom("CLIPBOARD")?;
         c.words(22, 0, &[me, board, 0])?;
@@ -1283,6 +1339,9 @@ impl Desk for X11 {
     }
 
     fn closed(&mut self) -> Option<String> {
+        if self.is_sole() {
+            return None;
+        }
         if self.lock.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.lock = (Some(Instant::now()), Atspi::locked());
         }
@@ -1290,13 +1349,17 @@ impl Desk for X11 {
     }
 
     fn beside(&self) -> bool {
-        self.alone.is_none()
+        self.alone.is_none() || self.is_sole()
+    }
+
+    fn sole(&self) -> Option<bool> {
+        self.is_sole().then_some(true)
     }
 
     /// While a menu or a list is open here, every key goes to it. One that a
     /// second keyboard opens takes only that one's.
     fn grabs(&mut self, id: &str) -> Result<bool> {
-        Ok(self.alone.is_some() && self.node(id)?.is_some_and(|n| matches!(n.role.as_str(), "combo box" | "menu") || n.role == "menu item" && n.open.is_some()))
+        Ok(self.alone.is_some() && !self.is_sole() && self.node(id)?.is_some_and(|n| matches!(n.role.as_str(), "combo box" | "menu") || n.role == "menu item" && n.open.is_some()))
     }
 
     fn release(&mut self) {
