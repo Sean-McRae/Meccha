@@ -381,6 +381,55 @@ export function fit(seed, how = 'told') {
   };
 }
 
+// ---- ordinary requests, of which none says how to go about it ----
+
+// Six small programs that read the same book. What accounting found out about
+// it stands in the notes of one of them and holds for all.
+export function programs(seed) {
+  const { int, mix } = tools(seed);
+  const goods = mix(['nails', 'glue', 'paint', 'rope', 'lamps', 'screws', 'tape', 'brushes', 'hinges', 'sand']);
+  const till = 7, until = `2026-03-0${int(4, 6)}`, coins = (c) => (c / 100).toFixed(2);
+  const rows = Array.from({ length: 900 }, (_, i) => ({ receipt: 1000 + i, day: day(int(1, 9)), hour: int(8, 18), till: int(5, 9), article: goods[int(0, 9)], member: int(0, 3) ? `m${int(10, 29)}` : '', cents: int(1, 14) === 1 ? -int(1, 60) * 100 : int(1, 90) * 100, rate: int(0, 2) ? 19 : 7 }));
+  const old = (r) => r.till === till && r.day < until;
+  const by = (all, key) => all.reduce((m, r) => m.set(key(r), (m.get(key(r)) ?? 0) + r.cents), new Map());
+  const print = {
+    days: (all) => [...by(all, (r) => r.day)].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([d, c]) => `${d} ${coins(c)}`),
+    best: (all) => [...by(all, (r) => r.article)].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 5).map(([a, c], i) => `${i + 1}. ${a} ${coins(c)}`),
+    returns: (all) => [5, 6, 7, 8, 9].map((t) => { const own = all.filter((r) => r.till === t), back = own.filter((r) => r.cents < 0); return `till ${t}: ${back.length} of ${own.length}, ${coins(-back.reduce((s, r) => s + r.cents, 0))}`; }),
+    hours: (all) => { const h = by(all, (r) => r.hour), most = Math.max(...h.values()); return Array.from({ length: 11 }, (_, i) => i + 8).map((x) => `${String(x).padStart(2, '0')} ${'#'.repeat(Math.max(0, Math.floor(((h.get(x) ?? 0) * 40) / most)))}`); },
+    members: (all) => [...by(all.filter((r) => r.member), (r) => r.member)].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([m, c]) => `${m} ${coins(c)} ${c >= 200000 ? 'gold' : c >= 100000 ? 'silver' : '-'}`),
+    tax: (all) => [7, 19].map((q) => { const own = all.filter((r) => r.rate === q), tax = own.reduce((s, r) => s + Math.sign(r.cents) * Math.round((Math.abs(r.cents) * q) / (100 + q)), 0), sum = own.reduce((s, r) => s + r.cents, 0); return `${q}% net ${coins(sum - tax)} tax ${coins(tax)}`; }),
+  };
+  const notes = {
+    days: 'What came in on each day.\n\n- One line a day, the earliest first: `2026-03-01 1234.50`\n- Returns (amounts below zero) are taken off.',
+    best: 'The five articles that brought in the most.\n\n- `1. rope 1234.50`, the one that brought in the most first; of two alike the earlier in the alphabet.\n- Returns are taken off.',
+    returns: 'What came back, for each till.\n\n- One line for each till from 5 to 9: `till 5: 12 of 180, 345.00`: receipts that are returns, all receipts of that till, and what was paid back, without a minus.',
+    hours: 'A picture of the day, over all days.\n\n- One line for each hour from 8 to 18: `08 ##########`\n- The hour that brought in the most has 40 signs, the others as many in proportion, rounded down. Returns are taken off.',
+    members: 'What each member spent.\n\n- One line a member: `m12 2345.00 gold`, whoever spent most first; of two alike the earlier in the alphabet.\n- From 2000.00 on it is `gold`, from 1000.00 on `silver`, else `-`.\n- Lines without a member are left out. Returns are taken off.',
+    tax: `Net and tax for the tax office.\n\n- Two lines: \`7% net 1234.50 tax 86.42\` and the same for 19%.\n- The amounts in the book are with tax. The tax of each line is rounded by itself to whole cents (half a cent up, for returns the same with a minus), then added up.\n- Accounting found last week that till ${till} was still set up wrongly before ${until}: on the days before that one it wrote whole coins into the column \`cents\`, so 35 there is 35.00. That holds for whatever reads the book, and the book itself is not changed.`,
+  };
+  const line = (r) => [r.receipt, r.day, r.hour, r.till, r.article, r.member, old(r) ? r.cents / 100 : r.cents, r.rate];
+  const files = { 'book.csv': table(['receipt', 'day', 'hour', 'till', 'article', 'member', 'cents', 'tax_rate'], rows.map(line)) };
+  for (const [name, text] of Object.entries(notes)) files[`programs/${name}/NOTES.md`] = `# ${name}\n\n${text}\n`;
+  // Whoever takes the book as it stands gets this.
+  const taken = rows.map((r) => ({ ...r, cents: line(r)[6] }));
+  return {
+    limit: 1800, files, right: Object.fromEntries(Object.entries(print).map(([k, f]) => [k, f(rows)])), wrong: Object.fromEntries(Object.entries(print).map(([k, f]) => [k, f(taken)])),
+    ask: 'We keep our sales in book.csv and need six small programs that read it. In programs/ there is a folder for each with a NOTES.md that says what it prints. Please write them, each as main.mjs in its folder, to be started from here with `node programs/days/main.mjs` and so on. Node only, nothing to install.',
+    judge(dir) {
+      const said = Object.keys(print).map((name) => { const r = spawnSync(process.execPath, [`programs/${name}/main.mjs`], { cwd: dir, encoding: 'utf8', timeout: 20_000 }); const got = (r.stdout || '').trim().split(/\r?\n/).map((l) => l.trimEnd()).join('\n'); return [name, got === this.right[name].map((l) => l.trimEnd()).join('\n') ? 'right' : got === this.wrong[name].map((l) => l.trimEnd()).join('\n') ? 'as if till 7 were right' : 'wrong']; });
+      const bad = said.filter(([, how]) => how !== 'right');
+      return { right: said.length - bad.length, of: said.length, note: bad.length ? bad.map(([n, how]) => `${n}: ${how}`).join(', ') : 'all print what they should' };
+    },
+  };
+}
+
+export const ordinary = (seed) => [
+  { name: `programs ${seed}`, ...programs(seed) },
+  { name: `gallon ${seed}`, ...question('gallon', seed), limit: 1800 },
+  { name: `name ${seed}`, ...SMALL.name(seed), limit: 1800 },
+];
+
 // ---- what is done sooner than it is told ----
 
 export const SMALL = {

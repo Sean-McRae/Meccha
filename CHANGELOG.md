@@ -27,6 +27,9 @@ All notable changes to Meccha, newest first.
 - **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
 - **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
 
+### Agents that work together
+- **Helpers tell each other what they find while they work**, not only in the report at the end. Each knows from the start that others are at work and on what, and writes to the one whose work it changes. Who sees something differently brings what shows it. How often this happens on ordinary requests is not measured yet.
+
 ### Agents that check each other
 - **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.
 - **Agreement decides nothing any more.** When nobody answers a question and Meccha hears several advisers, it is no longer the answer most of them gave that leads. The same model makes the same mistake several times over. What was run or looked up decides; where nothing was, Meccha sees the different answers with their reasons and what they differ in.

@@ -15,6 +15,8 @@
 //   one     a game for two, both players in one page
 //   two     the same game, each player at a page of their own
 //   small   three things that are done sooner than they are told
+//   ordinary  six programs, a question whose near answer is wrong, and a new
+//           name: nothing in them says how to go about it. As it is, and alone
 //
 //   --alone    without helpers
 //   --unasked  fit: helpers may be used, and nobody speaks of them
@@ -36,7 +38,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { FRESH, KNOWN, QUESTIONS, SMALL, fit, question } from './tasks.mjs';
+import { FRESH, KNOWN, QUESTIONS, SMALL, fit, ordinary, programs, question } from './tasks.mjs';
 import { serve, solve } from './two.mjs';
 
 const args = process.argv.slice(2);
@@ -62,6 +64,7 @@ function tasksOf(kind) {
   if (['first', 'known', 'fresh'].includes(kind)) return Object.keys(QUESTIONS).filter((k) => (only ? only.includes(k) : sort(k) === kind)).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
   if (kind === 'small') return Object.keys(SMALL).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...SMALL[k](s) })));
   if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone ? 'alone' : unasked ? 'unasked' : 'told') }));
+  if (kind === 'ordinary') return seeds.flatMap(ordinary).filter((t) => !only || only.includes(t.name.split(' ')[0]));
   if (kind === 'one' || kind === 'two') return seeds.map((s) => ({ name: `${kind} ${s}`, limit: 900, files: {}, game: s }));
   throw new Error(`no such tasks: ${kind}`);
 }
@@ -98,11 +101,37 @@ function run(cwd, cfg, ask, limit, way, goesOn) {
   return new Promise((done) => child.on('close', () => { clearTimeout(late); clearInterval(looks); done(saw); }));
 }
 
+/// What every agent said to another or gave away, helpers too, from the logs
+/// the program kept, and what each wrote into files: so one sees whether a word
+/// changed what somebody did. Above, only main is listened to.
+const MAKES = ['Write', 'Edit', 'MultiEdit'];
+function between(cfg) {
+  const found = new Map();
+  const walk = (o, by, at) => {
+    if (!o || typeof o !== 'object') return;
+    if (o.type === 'tool_use' && o.id) { if ([...STARTS, ...SAYS, ...MAKES].includes(o.name) && !found.get(o.id)?.at) found.set(o.id, { by, at, name: o.name, input: o.input }); return; }
+    for (const v of Object.values(o)) walk(v, by, at);
+  };
+  const logs = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? logs(path.join(dir, e.name)) : e.name.endsWith('.jsonl') ? [path.join(dir, e.name)] : []));
+  for (const f of logs(cfg)) {
+    // A helper's log lies in a folder with its name.
+    const by = path.basename(f) === 'transcript.jsonl' ? `helper ${path.basename(path.dirname(f)).split('-sub-').at(-1)}` : 'main';
+    for (const l of fs.readFileSync(f, 'utf8').split('\n')) { try { const o = JSON.parse(l); walk(o, by, o.timestamp ?? ''); } catch { /* not a whole line */ } }
+  }
+  return [...found.values()].sort((a, b) => (String(a.at) < String(b.at) ? -1 : 1));
+}
+
 async function one(task, way) {
   // Settings of its own: nothing is remembered from the task before.
   const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'team-config-'));
   fs.copyFileSync(config, path.join(cfg, 'config.json'));
-  try { return await inside(task, cfg, way); } finally { fs.rmSync(cfg, { recursive: true, force: true, maxRetries: 5 }); }
+  try {
+    const came = await inside(task, cfg, way), all = between(cfg);
+    came.helpers = Math.max(came.helpers, all.filter((c) => STARTS.includes(c.name)).length);
+    came.said = Math.max(came.said, all.filter((c) => SAYS.includes(c.name)).length);
+    came.trail.push(...all.map((c) => `${c.at} ${c.by} ${c.name}: ${JSON.stringify(c.input).slice(0, 800)}`));
+    return came;
+  } finally { fs.rmSync(cfg, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
 async function inside(task, cfg, way) {
@@ -176,6 +205,15 @@ async function checks() {
     const wrong = Array.from({ length: 30 }, (_, i) => i + 1).filter((s) => { const q = make(s), f = q.check(q.files); return q.first === q.right || f.first !== q.first || f.right !== q.right || ![q.first, q.right].every((x) => q.options.includes(x)); });
     says(!wrong.length, `${kind}: the near answer is wrong and the right one is in the data, 30 seeds${wrong.length ? `, not ${wrong}` : ''}`);
   }
+  const plain = Array.from({ length: 30 }, (_, i) => i + 1).filter((s) => { const p = programs(s); return Object.keys(p.right).some((k) => p.right[k].join() === p.wrong[k].join()); });
+  says(!plain.length, `six programs: what one of the notes says of the book changes what each prints, 30 seeds${plain.length ? `, not ${plain}` : ''}`);
+  for (const [name, key, right] of [['six programs that know of it', 'right', 6], ['six that take the book as it stands', 'wrong', 0]]) {
+    const p = programs(1), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-'));
+    for (const [k, lines] of Object.entries(p[key])) { fs.mkdirSync(path.join(dir, 'programs', k), { recursive: true }); fs.writeFileSync(path.join(dir, 'programs', k, 'main.mjs'), `console.log(${JSON.stringify(lines.join('\n'))})`); }
+    const came = p.judge(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+    says(came.right === right, `${name}: ${came.right} of ${came.of}, ${came.note}`);
+  }
   const games = Array.from({ length: 30 }, (_, i) => solve(i + 1));
   says(games.every((g) => g.passed === g.of), `the game can be won by two, in ${Math.min(...games.map((g) => g.seconds))} s at the best`);
   // A pair that fits, and the same with one misunderstanding.
@@ -207,7 +245,7 @@ else {
   };
   const as = { older: { name: 'older', exe: older }, team: { name: 'as it is', exe }, alone: { name: 'alone, same tokens', exe, alone: true, same: true } };
   const ways = !older ? [{ name: `${words ? `alone, ${words} tokens each` : alone ? 'alone' : 'as it is'}${unasked ? ', unasked' : ''}`, exe, alone, words }]
-    : { first: [as.older, as.team, as.alone], known: [as.team], small: [{ ...as.older, name: 'older, alone', alone: true }, as.team], fit: [as.older, as.team] }[what];
+    : { first: [as.older, as.team, as.alone], known: [as.team], small: [{ ...as.older, name: 'older, alone', alone: true }, as.team], fit: [as.older, as.team], ordinary: [as.team, { name: 'alone', exe, alone: true }] }[what];
   if (!ways) throw new Error(`no turns for ${what}`);
   const out = new Map(ways.map((w) => [w, []]));
   for (const [i, task] of tasksOf(what).entries()) {
