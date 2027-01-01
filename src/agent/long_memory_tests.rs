@@ -250,7 +250,11 @@ async fn nothing_is_cleared_that_no_summary_has_read() {
                 break;
             }
         }
+        // The newest of the cleared ones are short now and may stay behind the
+        // first summary; then the next one gets them whole.
         agent.compact_internal("auto", &None, true).await.unwrap();
+        agent.run_turn("That was the last one.", &None).await;
+        agent.compact_internal("cycle", &None, true).await.unwrap();
         let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect();
         let asked: Vec<&String> = bodies.iter().filter(|b| b.contains(crate::compaction::COMPACTION_OPEN)).collect();
         let unread: Vec<usize> = (0..read).filter(|n| { let said = format!("Crate {n} bears the number {}.", 4_711 + n * 13); !asked.iter().any(|b| b.contains(&said)) && !agent.messages.iter().any(|m| serde_json::to_string(m).unwrap().contains(&said)) }).collect();
