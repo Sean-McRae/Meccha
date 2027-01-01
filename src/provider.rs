@@ -1655,7 +1655,7 @@ impl ProviderClient {
         if short && told && matches!(opts.lane, Lane::Main | Lane::Agent) {
             let reading = known.map_or(0.0, |known| read as f64 / known);
             let server = &self.config.base_url;
-            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0));
+            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0), wait.as_secs_f64());
             if let Some(rate) = crate::tools::picture::pace(server) {
                 self.models.observe(&req.model, |e| e.record_line(rate));
             }

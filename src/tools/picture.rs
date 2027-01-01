@@ -22,8 +22,9 @@ const SMOOTH: usize = 32 * 1024;
 
 /// Bytes a second to each model server, as large requests went out.
 static LINES: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
-/// How long the first word took for so many bytes, per model server.
-static WAITS: Mutex<Vec<(String, Vec<(f64, f64)>)>> = Mutex::new(Vec::new());
+/// How long the first word took for so many bytes, per model server: what is
+/// left without the reading, and the whole wait.
+static WAITS: Mutex<Vec<(String, Vec<Wait>)>> = Mutex::new(Vec::new());
 /// Bytes a second as those waits, or an earlier session, tell them.
 static SLOW: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
 /// Requests looked at for that, and how far apart in size they must lie.
@@ -34,6 +35,13 @@ const APART: f64 = 256.0 * 1024.0;
 /// the fastest line.
 const LEAST: usize = 96 * 1024;
 const MOST: usize = 1536 * 1024;
+
+#[derive(Clone, Copy)]
+struct Wait {
+    bytes: f64,
+    left: f64,
+    whole: f64,
+}
 
 /// A large request to `server` went out at this pace.
 pub fn line(server: &str, rate: f64) {
@@ -48,32 +56,40 @@ pub fn line(server: &str, rate: f64) {
     }
 }
 
-/// The first word of an answer took `seconds` after `bytes` had been sent.
-/// Behind a relay or a gateway on this machine an upload seems to be gone at
-/// once: how much longer larger requests wait tells the pace of the whole way.
-pub fn waited(server: &str, bytes: usize, seconds: f64) {
+/// The first word of an answer took `whole` seconds after `bytes` had been
+/// sent, `left` of them without what the server read meanwhile. Behind a relay
+/// or a gateway on this machine an upload seems to be gone at once: how much
+/// longer larger requests wait tells the pace of the whole way.
+pub fn waited(server: &str, bytes: usize, left: f64, whole: f64) {
     if cfg!(test) {
         return;
     }
-    let seen = {
-        let mut all = WAITS.lock().unwrap();
-        let at = all.iter().position(|(s, _)| s == server).unwrap_or_else(|| {
-            all.push((server.to_string(), Vec::new()));
-            all.len() - 1
-        });
-        let waits = &mut all[at].1;
-        if waits.len() == LOOKED_AT {
-            waits.remove(0);
-        }
-        waits.push((bytes as f64, seconds));
-        let known = SLOW.lock().unwrap().iter().find(|(s, _)| s == server).map(|(_, rate)| *rate);
-        pace_of(waits, known)
-    };
-    if let Some(pace) = seen {
-        let mut slow = SLOW.lock().unwrap();
-        slow.retain(|(s, _)| s != server);
-        slow.extend(pace.map(|rate| (server.to_string(), rate)));
+    let mut all = WAITS.lock().unwrap();
+    let at = all.iter().position(|(s, _)| s == server).unwrap_or_else(|| {
+        all.push((server.to_string(), Vec::new()));
+        all.len() - 1
+    });
+    let waits = &mut all[at].1;
+    if waits.len() == LOOKED_AT {
+        waits.remove(0);
     }
+    waits.push(Wait { bytes: bytes as f64, left, whole });
+    let mut slow = SLOW.lock().unwrap();
+    let known = slow.iter().find(|(s, _)| s == server).map(|(_, rate)| *rate);
+    slow.retain(|(s, _)| s != server);
+    slow.extend(pace_now(waits, known).map(|rate| (server.to_string(), rate)));
+}
+
+/// What these waits say of the pace, and what was `known` where they say
+/// nothing. All of a request has arrived before its answer begins, so the way
+/// carries at least that much in that time. A pace far below it came from
+/// something else that takes longer in a longer conversation, such as the
+/// server looking at a new picture: then nothing is known of the way.
+fn pace_now(waits: &[Wait], known: Option<f64>) -> Option<f64> {
+    let left: Vec<(f64, f64)> = waits.iter().map(|w| (w.bytes, w.left)).collect();
+    let rate = pace_of(&left, known).unwrap_or(known)?;
+    let carried = waits.iter().filter(|w| w.whole > 0.0).map(|w| w.bytes / w.whole).fold(0.0, f64::max);
+    (rate * 2.0 >= carried).then_some(rate.max(carried))
 }
 
 /// The straight line through (bytes, seconds): its slope, where it starts,
@@ -722,6 +738,26 @@ mod tests {
         assert_eq!(pace_of(&fast, None), Some(None), "waits that differ without a reason");
         assert_eq!(pace_of(&fast, Some(900e3)), Some(Some(900e3)), "nothing speaks against what was known");
         assert_eq!(pace_of(&fast, Some(60e3)), Some(None), "it is faster than it was");
+    }
+
+    #[test]
+    fn a_way_that_carried_more_is_not_slow() {
+        // New pictures: the server looks at each for two seconds. In between
+        // the same history, all pictures in it, is answered at once.
+        let mut waits = Vec::new();
+        for step in 0..12 {
+            let bytes = 400e3 + 90e3 * step as f64;
+            waits.push(Wait { bytes, left: 0.3 + 0.35 * step as f64, whole: 1.2 + 0.35 * step as f64 });
+            waits.push(Wait { bytes: bytes + 2e3, left: 0.1, whole: 0.2 });
+        }
+        let pictures: Vec<Wait> = waits.iter().copied().filter(|w| w.whole > 1.0).collect();
+        assert!(pace_now(&pictures, None).is_some_and(|rate| rate < 600e3), "the pictures alone look like a slow way");
+        assert_eq!(pace_now(&waits, None), None);
+        assert_eq!(pace_now(&waits[..2], Some(267e3)), None, "what an earlier session thought goes with the first proof");
+        // A way that is slow stays so, and no slower than it has shown.
+        let slow: Vec<Wait> = [170e3, 400e3, 800e3, 1200e3, 1600e3, 2000e3].iter().map(|b| Wait { bytes: *b, left: b / 200e3 + 0.2, whole: b / 200e3 + 0.4 }).collect();
+        assert!(pace_now(&slow, None).is_some_and(|rate| (190e3..210e3).contains(&rate)));
+        assert_eq!(pace_now(&slow[..2], Some(150e3)).map(|rate| rate > 160e3), Some(true));
     }
 
     #[test]

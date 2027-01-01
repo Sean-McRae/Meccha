@@ -4,6 +4,9 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Speed
+- **Long conversations with pictures are not read again for nothing.** When a server took its time over each new picture, Meccha took that for a slow connection and made the older pictures smaller again and again, and each time the server had to read the whole conversation anew, up to a minute. It now goes by what the connection has been seen to carry, with any model and server, and pictures keep their sharpness there too.
+
 ### Films
 - **Another take does not cost the first.** A film whose name is taken gets one of its own, and the earlier one is kept until the new one is seen to be better.
 - **What there is to read stands long enough to be read.** A page full of something new stays up to three seconds longer before the rest of its standstill is left out, a short answer hardly longer than before.
