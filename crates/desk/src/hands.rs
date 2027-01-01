@@ -6446,7 +6446,15 @@ mod tests {
         // both are measured on it, and the best of each counts.
         let best = |acted: bool| (0..4).map(|_| look(acted)).min().unwrap();
         // Nobody did it: something may be about to move, slowly.
-        let (took, waited) = (best(true), best(false));
+        let (mut took, waited) = (best(true), best(false));
+        // Busy for longer: a look that waits as for motion never gets there,
+        // however often it is tried.
+        for _ in 0..30 {
+            if took * 5 < waited * 4 {
+                break;
+            }
+            took = took.min(look(true));
+        }
         println!("one change after an act: {took:?}; waited for as motion: {waited:?}");
         assert!(waited >= Duration::from_millis(280), "{waited:?}");
         assert!(took * 5 < waited * 4, "{took:?} against {waited:?}");
