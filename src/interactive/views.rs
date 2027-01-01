@@ -1402,7 +1402,7 @@ pub(crate) fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -
 fn checkpoint_diff(changes: &[crate::tools::Checkpoint], cwd: &Path, only: &str) -> Vec<FileDiff> {
     let within = (!only.is_empty()).then(|| crate::config::resolve_user_path(only, cwd));
     let mut firsts: Vec<&crate::tools::Checkpoint> = Vec::new();
-    for change in changes.iter().filter(|c| within.as_ref().is_none_or(|w| c.path.starts_with(w))) {
+    for change in changes.iter().filter(|c| !c.git && !c.folder).filter(|c| within.as_ref().is_none_or(|w| c.path.starts_with(w))) {
         if !firsts.iter().any(|first| first.path == change.path) {
             firsts.push(change);
         }
@@ -2411,7 +2411,7 @@ mod tests {
         let kept = |name: &str, text: &str| { let p = cwd.join(name); std::fs::write(&p, text).unwrap(); p };
         let change = |name: &str, backup: Option<std::path::PathBuf>| crate::tools::Checkpoint {
             path: cwd.join(name), existed: backup.is_some(), backup, created_at: String::new(), after: None, during_command: false,
-            mode: None, made_dir: None, lost: None, aside: false,
+            mode: None, made_dir: None, lost: None, aside: false, folder: false, git: false,
         };
         kept("calc.py", "a\nnew\nc\n");
         kept("made.txt", "one\n");

@@ -19,6 +19,11 @@ All notable changes to Meccha, newest first.
 - **They finish sooner.** Four thousand at once were done after 77 seconds and are after 23. Before, the lead compared each with each at every report, and all the others stood still meanwhile.
 - **The lead goes on meanwhile.** With some models it stood behind thousands of helpers in a line that had nothing at its end, for twelve seconds at a time.
 
+### Trying first, and taking back
+- **Meccha can try a command on a copy first.** Before something it could not take back, it can run the command on a copy of your folder and see what would be deleted, changed and created, and what would happen to branches and commits. Your folder stays as it is. A copy holds files only: what goes to another folder, over the network, or to a database server or container is not tried, and Meccha is told so. On Linux and macOS a sandbox keeps the try inside the copy; Windows has none, so there Meccha also checks that nothing reached your real folder.
+- **Undoing covers git.** `/undo` and `/rewind` bring back commits, branches, stashes and what was staged after a reset, a rebase or a deleted branch, a merge that was given up, and a deleted `.git` folder. What was pushed stays pushed. If you committed or staged something in the meantime, git is left alone and Meccha says so.
+- **Empty folders and file permissions come back too.**
+
 ### Agents that work together
 - **Whoever waits for a colleague can call them by name.** Only the long id was known there, so an agent that waited for "h1" was told that nobody of that name was at work.
 

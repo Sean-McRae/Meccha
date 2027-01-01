@@ -23,6 +23,7 @@ pub mod readers;
 pub mod ready;
 pub mod record;
 pub mod registry;
+pub mod rehearse;
 pub mod repl;
 pub mod running;
 pub mod sandbox;
@@ -111,6 +112,13 @@ pub struct Checkpoint {
     /// Not a change to undo, only something to know when undoing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aside: bool,
+    /// An empty folder that was deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
+    /// Git's branches, index and settings as a whole: the backup is what
+    /// `security::rewind::git` made of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git: bool,
 }
 
 /// How many of the newest entries hold the last `count` changes, with what
@@ -1172,6 +1180,16 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
     if let Some(why) = &checkpoint.lost {
         return Ok(Reverted::Lost(path.clone(), why.clone()));
     }
+    if checkpoint.git {
+        return crate::security::rewind::git::restore(checkpoint, &session_dir.join("checkpoints").join("replaced"), force, copies);
+    }
+    if checkpoint.folder {
+        if path.exists() {
+            return Ok(Reverted::Gone(path.clone()));
+        }
+        fs::create_dir_all(path)?;
+        return Ok(Reverted::Restored(path.clone()));
+    }
     // A folder a command made and left empty: it goes if it still is.
     if checkpoint.during_command && !checkpoint.existed && path.is_dir() {
         if fs::remove_dir(path).is_err() {
@@ -1203,7 +1221,10 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
     }
     match backup {
         Some(backup) => {
-            crate::security::rewind::put_back(backup, path)?;
+            // Only who may use it changed: it may not be writable now.
+            if now != target || path.is_symlink() {
+                crate::security::rewind::put_back(backup, path)?;
+            }
             #[cfg(unix)]
             if let Some(mode) = checkpoint.mode {
                 use std::os::unix::fs::PermissionsExt as _;

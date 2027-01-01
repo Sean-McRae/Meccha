@@ -20,6 +20,11 @@
 //! where all the person owns lies and every program writes, only what the
 //! command names is kept. Of keys, passwords and browser profiles there is
 //! never a copy.
+//!
+//! What git keeps beside the files (branches, what is staged, a merge under
+//! way) is one checkpoint more: see [`git`].
+
+pub(crate) mod git;
 
 use crate::tools::{Checkpoint, ToolContext};
 use serde_json::Value;
@@ -77,6 +82,11 @@ impl Seen {
     fn is(&self, meta: &Metadata) -> bool {
         self.len == meta.len() && self.modified == meta.modified().ok()
     }
+
+    /// The same content, and a copy that can give back who may use it.
+    fn only_mode_changed(&self, meta: &Metadata) -> bool {
+        self.is(meta) && self.mode != mode_of(meta) && self.blob.is_ok()
+    }
 }
 
 /// A folder git ignores, as it was before a command.
@@ -98,6 +108,8 @@ struct Snapshot {
     /// Only these were looked at, not the whole folder.
     only: Option<Vec<PathBuf>>,
     at: SystemTime,
+    git: Option<git::Before>,
+    had_git: bool,
 }
 
 /// The longest a look takes now.
@@ -328,7 +340,7 @@ fn second_name(path: &Path, meta: &Metadata, dir: &Path) -> Option<PathBuf> {
 
 /// A copy that shares its blocks until one of the two changes.
 #[cfg(target_os = "linux")]
-fn clone_file(from: &Path, to: &Path) -> bool {
+pub(crate) fn clone_file(from: &Path, to: &Path) -> bool {
     use std::os::unix::{fs::OpenOptionsExt as _, io::AsRawFd as _};
     use std::sync::atomic::{AtomicBool, Ordering};
     static CANNOT: AtomicBool = AtomicBool::new(false);
@@ -441,7 +453,7 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
     if home && (!all || walk.home) {
         rest.push("what else a command changes here: this is the home folder, where every program writes, so only the files and folders a command names are kept".to_string());
     }
-    let Walk { mut files, dirs, ignored, cut, late, .. } = walk;
+    let Walk { mut files, mut dirs, ignored, cut, late, .. } = walk;
     // What the command names, then small ones first: they are what a rewind
     // is mostly about.
     let places_named: HashSet<&PathBuf> = places.iter().collect();
@@ -494,9 +506,20 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
         now.insert(path, Seen::new(&meta, blob));
     }
     let (mut left, until) = (MAX_IGNORED, Instant::now() + IGNORED_TIME);
-    let ignored = ignored.into_iter().map(|folder| ignored_folder(folder, &links, &mut left, until)).collect();
+    let mut ignored: Vec<Ignored> = ignored.into_iter().map(|folder| ignored_folder(folder, &links, &mut left, until)).collect();
+    let git = git::before(&ctx.cwd, &links);
+    let had_git = git.is_some() || git::Repo::of(&ctx.cwd).is_some();
+    if had_git && git.is_none() {
+        rest.push("branches, commits and what is staged in git: this repository keeps them in a way that is not read here".to_string());
+    }
+    // Its own folder is what this command is about: the history is in it.
+    if let Some(dir) = git.as_ref().filter(|git| git.repo.dir.ends_with(".git") && git.is_deleted_by(command, &ctx.cwd)).map(|git| git.repo.dir.clone()) {
+        // Git knows a repository by folders that may be empty.
+        dirs.extend(walkdir::WalkDir::new(&dir).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
+        ignored.push(ignored_folder(dir, &links, &mut usize::MAX, Instant::now() + time()));
+    }
     cache().lock().unwrap_or_else(|p| p.into_inner()).insert(ctx.cwd.clone(), now.clone());
-    pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key(ctx), Snapshot { files: now, dirs, ignored, cut: cut || late, rest, only, at });
+    pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key(ctx), Snapshot { files: now, dirs, ignored, cut: cut || late, rest, only, at, git, had_git });
 }
 
 fn ignored_folder(folder: PathBuf, links: &Path, left: &mut usize, until: Instant) -> Ignored {
@@ -542,6 +565,10 @@ fn add(ctx: &ToolContext, checkpoints: Vec<Checkpoint>) {
     crate::tools::save_checkpoints(&ctx.state);
 }
 
+fn file_or_dir_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// What was kept of a file that is no longer what it was, or why nothing.
 fn kept(ctx: &ToolContext, old: &Seen, gone: bool) -> Result<PathBuf, String> {
     let blob = old.blob.clone()?;
@@ -563,7 +590,11 @@ fn some_of(names: &[&Path], dir: &Path) -> String {
 /// becomes a checkpoint, and so does what cannot be brought back. Returns
 /// how many changes undoing covers.
 pub fn after_bash(ctx: &ToolContext) -> usize {
-    let Some(before) = pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&key(ctx)) else { return 0 };
+    let Some(mut before) = pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&key(ctx)) else { return 0 };
+    let (repo, git) = match before.git.take() {
+        Some(git) => (Some(git.repo.clone()), git.after()),
+        None => Default::default(),
+    };
     let at = chrono::Utc::now().to_rfc3339();
     let mut changes: Vec<Checkpoint> = Vec::new();
     let mut asides: Vec<Checkpoint> = Vec::new();
@@ -574,10 +605,11 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
     paths.sort();
     for path in paths {
         let (old, new) = (&before.files[path], file_at(path));
-        if !new.as_ref().is_some_and(|meta| old.is(meta)) {
+        if !new.as_ref().is_some_and(|meta| old.is(meta) && !old.only_mode_changed(meta)) {
             changes.push(change(path, old, kept(ctx, old, new.is_none())));
         }
     }
+    let repo_dir = repo.as_ref().map(|repo| repo.dir.as_path());
     for Ignored { folder, files, crowded } in &before.ignored {
         let mut stays: Vec<&Path> = Vec::new();
         for (path, old) in files {
@@ -590,6 +622,13 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
                 },
             }
         }
+        // What git wrote in its own folder has a checkpoint of its own.
+        if repo_dir == Some(folder.as_path()) {
+            if crowded.is_some() && !folder.exists() {
+                changes.push(Checkpoint { aside: false, ..aside(folder, "the history of this repository: it had too many files to keep".into()) });
+            }
+            continue;
+        }
         if !stays.is_empty() {
             asides.push(aside(folder, format!("git ignores this folder, and the command wrote in it: {} changed", some_of(&stays, folder))));
         }
@@ -598,6 +637,26 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
             Some(level) if *level != first_level(folder) => asides.push(aside(folder, "git ignores this folder, and it has too many files to keep".into())),
             _ => {}
         }
+    }
+    if let Some(repo) = &repo {
+        let dot_git = repo.top.join(".git");
+        if git.gone && !before.ignored.iter().any(|i| i.folder == repo.dir) {
+            changes.push(Checkpoint { aside: false, ..aside(&dot_git, "the history of this repository: the command did not say that it deletes it, so its files were not kept".into()) });
+        }
+        if let Some(record) = &git.record {
+            let blob = ctx.session_dir.join("rewind").join("blobs").join(crate::evidence::sha256_hex(record));
+            if std::fs::write(&blob, record).is_ok() {
+                super::paths::make_private(&blob);
+                if repo.top != ctx.cwd && git::other_commit(record) {
+                    asides.push(aside(&repo.top, "the files of this repository outside the folder Meccha works in".into()));
+                }
+                // Before the files: undone one by one, they come first.
+                changes.insert(0, Checkpoint { path: dot_git.clone(), backup: Some(blob), existed: true, created_at: at.clone(), during_command: true, git: true, ..Default::default() });
+            }
+        }
+        asides.extend(git.rest.into_iter().map(|why| aside(&dot_git, why)));
+    } else if !before.had_git && git::Repo::of(&ctx.cwd).is_some_and(|new| new.top == ctx.cwd) {
+        asides.push(aside(&ctx.cwd.join(".git"), "the repository made here: it stays, with what was committed in it".into()));
     }
     let (own, until) = (own(ctx), Instant::now() + time());
     let mut after = Walk::default();
@@ -625,6 +684,18 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
     for dir in empty {
         changes.push(Checkpoint { path: dir.clone(), created_at: at.clone(), after: Some(crate::tools::fingerprint(dir)), during_command: true, made_dir: came_with(dir), ..Default::default() });
     }
+    // A folder that was deleted with nothing in it: no file brings it back.
+    let mut gone: Vec<&PathBuf> = before.dirs.iter().filter(|d| d.starts_with(&ctx.cwd) && !after.dirs.contains(*d) && file_or_dir_gone(d)).collect();
+    gone.sort();
+    let comes_back: HashSet<&Path> = changes.iter().filter(|c| c.existed && c.lost.is_none()).flat_map(|c| c.path.ancestors().skip(1)).collect();
+    // What was in a folder follows right after it.
+    let bare: Vec<Checkpoint> = gone
+        .iter()
+        .enumerate()
+        .filter(|(n, d)| !comes_back.contains(d.as_path()) && !gone.get(n + 1).is_some_and(|next| next.starts_with(d)))
+        .map(|(_, d)| Checkpoint { path: (*d).clone(), existed: true, created_at: at.clone(), during_command: true, folder: true, ..Default::default() })
+        .collect();
+    changes.extend(bare);
     asides.extend(rest.into_iter().map(|why| aside(&ctx.cwd, why)));
     // Changed files are read again next time.
     if let Some(cached) = cache().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&ctx.cwd) {
@@ -722,6 +793,26 @@ mod tests {
         let out = crate::tools::execute_tool(&ctx, "Bash", &json!({"command": "cat keep.txt"})).await;
         assert!(!out.is_error);
         assert!(ctx.state.checkpoints.lock().unwrap().is_empty());
+    }
+
+    // Undoing brings back folders with nothing in them, and who may use a file.
+    #[tokio::test]
+    async fn empty_folders_and_permissions_come_back_too() {
+        let (dir, ctx) = workspace();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("in/box")).unwrap();
+        std::fs::create_dir_all(ws.join("in/tray")).unwrap();
+        write(&ws.join("in/tray/letter.txt"), b"dear\n");
+        write(&ws.join("run.sh"), b"#!/bin/sh\n");
+        #[cfg(unix)]
+        std::fs::set_permissions(ws.join("run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        bash(&ctx, "rm -r in && chmod 444 run.sh").await;
+        assert!(!ws.join("in").exists());
+        let undone = crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert!(undone.lost().is_empty() && undone.kept().is_empty(), "{undone}");
+        assert!(ws.join("in/box").is_dir() && ws.join("in/tray/letter.txt").exists(), "{undone}");
+        #[cfg(unix)]
+        assert_eq!(super::mode_of(&std::fs::metadata(ws.join("run.sh")).unwrap()), 0o755);
     }
 
     fn write(path: &std::path::Path, bytes: &[u8]) {

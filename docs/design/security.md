@@ -265,7 +265,14 @@ ignored or not looked at before never counts as new, so undoing never deletes
 it. What cannot be brought back
 (a file of over 64 MB written over in place, a link, a crowded ignored folder,
 what a background command did) is an entry with `lost` set, and undoing names
-it with the reason, to the person and to the model. Entries marked `aside` are
+it with the reason, to the person and to the model. What git keeps beside the
+files (`rewind::git`: HEAD, branches, tags, stashes, the index, a merge or
+rebase under way, settings and hooks) is one checkpoint more, put back as a
+whole with `git update-ref --stdin` from exactly where the command left it: if
+anybody committed or staged something since, it is left alone. Commits stay in
+git's store anyway; only a command that is out to delete `.git` has all of its
+files linked first. Remote branches and settings with a login in them are left
+out, and named. Entries marked `aside` are
 only such news: `/undo` does not count them. A session keeps at most 1 GB of
 big files and at most a tenth of the free disk, so deleting them still frees the disk.
 `meccha daemon freeze` (the same as

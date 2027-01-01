@@ -130,6 +130,31 @@ fn a_prompt_runs_a_command_writes_a_file_and_answers() {
     }
 }
 
+/// A rehearsal in the program itself: what reaches back for the real folder
+/// is stopped where the system has a sandbox, and told where it has none.
+#[test]
+fn a_rehearsed_command_leaves_the_folder_as_it_is() {
+    let (url, bodies) = model(vec![
+        tool("Bash", json!({"command": "echo mine > notes.txt; echo \"echo leaked > '$(pwd)/notes.txt'; rm gone.txt\" > back.sh; echo x > gone.txt"})),
+        tool("ToolSearch", json!({"query": "select:Rehearse"})),
+        tool("Rehearse", json!({"command": "sh back.sh; echo made > made.txt"})),
+        text("All done."),
+    ]);
+    let (out, work) = meccha(&url, &["-p", "try it first", "--dangerously-skip-permissions"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let told = bodies.try_iter().find(|asked| asked.contains("Rehearsed on a copy of")).expect("a rehearsal");
+    assert!(told.contains("Deleted (1)") && told.contains("gone.txt") && told.contains("made.txt"), "{told}");
+    assert!(work.path().join("gone.txt").exists() && !work.path().join("made.txt").exists());
+    let notes = std::fs::read_to_string(work.path().join("notes.txt")).unwrap();
+    let sandbox = cfg!(target_os = "macos") || meccha::tools::sandbox::landlock_abi() >= 1;
+    if sandbox {
+        assert!(told.contains("a sandbox kept it from writing anywhere else"), "{told}");
+        assert_eq!(notes.trim(), "mine");
+    } else {
+        assert!(told.contains("changed in the real folder too"), "{told}");
+    }
+}
+
 /// Where the system has no sandbox, asking for that mode frees no command.
 #[cfg(windows)]
 #[test]

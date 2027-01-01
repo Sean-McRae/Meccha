@@ -11,7 +11,7 @@
 - Auto-compaction runs before a model call when the estimated request (system prompt, history, and tool schemas) exceeds 80% of `context_window`. If the summary request fails, it falls back to dropping older messages without a model summary; long tool outputs are trimmed as a last resort. Subagents compact the same way.
 - Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed. Files that changed after Meccha's edit (by you or another program) are left alone and named.
 
-`/undo` and `/rewind` cover file changes made since version 0.10.1. What a shell command deleted or changed comes back too; what cannot (for example a file of over 64 MB written over in place) is named with the reason.
+`/undo` and `/rewind` cover file changes made since version 0.10.1. What a shell command deleted or changed comes back too; what cannot (for example a file of over 64 MB written over in place) is named with the reason. So does what it did in git: commits, branches, stashes, what was staged, a merge that was given up, also a deleted `.git`. What was pushed stays pushed, and if you committed or staged something since, git is left as it is.
 Keys, passwords and browser profiles are never copied, and in your home folder only what a command names is.
 
 Copies that no change needs any more stay until you say otherwise: Meccha mentions them once when they take up much room, and `/tidy` deletes them after asking. Sessions that are open are left out.

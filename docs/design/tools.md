@@ -184,6 +184,25 @@ command to run; never ask for secrets in chat.
   refused; `region={x,y,width,height}` crops and `zoom` scales, and the
   result says how shown pixels map to the original.
 
+## Rehearsing (`src/tools/rehearse.rs`)
+
+`Rehearse(command)` runs a command on a copy of the work folder (of the whole
+repository, when it is in one) and reports what was deleted, changed and
+created there, and what changed in git. The system's own copy is used, which
+shares blocks where the disk can; git's objects are lent through `alternates`,
+and worktree links are turned to the copy or dropped, so nothing git does in it
+reaches the real repository. Paths to the real folder in the command are turned
+to the copy. Copying has 30 seconds unless `copy_seconds` says more; then the
+tool says how large the folder is and runs nothing.
+
+It is decided by the permission engine as the same command in Bash. A command
+that says it acts elsewhere (`external_effect`, programs that act on the
+machine or through a server, a place outside the folder) is not run. The
+sandbox, where there is one, allows writing in the copy only and closes the
+network, whatever the session's own sandbox is. Where there is none (Windows)
+the real folder is watched like during any command: what reached it is named
+and can be undone. Every result says what was not rehearsed.
+
 ## Worktree isolation and BestOf (`src/tools/worktree.rs`)
 
 - `Agent(isolation="worktree")` snapshots the workspace (uncommitted and
