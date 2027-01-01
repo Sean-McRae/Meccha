@@ -506,6 +506,22 @@ its own.
   the screen (`src/tools/watch/shown.rs`), or the page the agent works in
   (`src/tools/record/page.rs`), which goes along to another tab and needs no
   window. The camera is refused: its pictures are never kept.
+- What the film shows is the agent's choice at any moment (`of`): with a
+  chapter, or with `show` in the middle of one, where the sentence goes on. The
+  new source is opened beside the running film and takes over with its first
+  picture, so nothing is black and nothing stands; one that cannot be seen
+  changes nothing, and the answer says what can. Windows are found by title,
+  program or both, those of the same name by a number behind it ("#2"); a tab
+  that is not in front by its title or address.
+- The film keeps the size of what it began with. What has another shape is in it
+  whole, on a quiet ground, never stretched; what is larger is smaller there, and
+  has all its points again where it is shown close. A list in `of` puts several
+  into one picture (`beside`), side by side or one under the other, whichever
+  leaves them larger. Places are then said by words, not by numbers.
+- The agent is told when what the film shows cannot be seen for a second or is
+  gone: the last picture stands until it shows something else. It is told once,
+  too, when it works in a window or a page that the film does not show. Nothing
+  is changed for it: it may mean to.
 - The film has its own clock. A standstill is two seconds long in it, a chapter
   at least as long as its sentence, as reading its caption takes, or as the
   agent asks (`seconds`). The answer to `end` says what was left out,

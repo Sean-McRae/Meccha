@@ -18,6 +18,7 @@ const WAIT: Duration = Duration::from_millis(100);
 const BEGINS: Duration = Duration::from_secs(5);
 
 /// `tab` says each time which tab is meant: the film goes along to another.
+/// None: it was closed.
 pub(crate) fn opens(inst: Arc<BrowserInstance>, tab: impl Fn() -> Option<String> + Send + 'static) -> Opens {
     let rt = Handle::current();
     Box::new(move || Ok(Box::new(Shown { rt, inst, tab: Box::new(tab), on: None, next: Instant::now() }) as Box<dyn Views>))
@@ -94,7 +95,7 @@ impl Views for Shown {
             std::thread::sleep(WAIT);
             Look::Unseen(Instant::now(), why)
         };
-        let Some(tab) = (self.tab)() else { return unseen("no page is open".into()) };
+        let Some(tab) = (self.tab)() else { return Look::Gone("its tab was closed".into()) };
         let mut on = match self.on.take() {
             Some(on) if on.tab == tab => on,
             before => {

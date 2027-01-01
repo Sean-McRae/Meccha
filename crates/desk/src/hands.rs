@@ -149,7 +149,7 @@ pub trait Watch {
     /// What was just done, and where.
     fn shown(&mut self, shown: &Shown);
     /// The pointer is at this place of the desktop now, and presses or not.
-    fn at(&mut self, _x: i32, _y: i32, _pressed: bool) {}
+    fn at(&mut self, _window: u64, _x: i32, _y: i32, _pressed: bool) {}
 }
 
 /// What a person who follows along is shown.
@@ -1059,7 +1059,7 @@ impl Hands {
     fn send(&mut self, run: &mut Run, steps: &[Step]) -> Result<()> {
         self.acted |= steps.iter().any(|s| !matches!(s, Step::Move { .. }));
         if let Some((x, y)) = run.pointer.filter(|_| steps.iter().any(|s| matches!(s, Step::Down { .. }))) {
-            run.watch.at(x, y, true);
+            run.watch.at(run.window, x, y, true);
         }
         if run.shared {
             self.unmixed(steps)?;
@@ -1413,7 +1413,7 @@ impl Hands {
     fn point(&mut self, run: &mut Run, x: i32, y: i32) {
         self.own = (x, y);
         run.pointer = Some((x, y));
-        run.watch.at(x, y, run.dragging);
+        run.watch.at(run.window, x, y, run.dragging);
         if !run.shared && run.ask.pointer {
             self.drawn = Some(Instant::now());
             self.desk.cursor(Some((x, y)), run.window);
@@ -1592,7 +1592,7 @@ impl Hands {
         let from = if run.shared { self.desk.pointer().map(|p| (p.x, p.y))? } else { self.own };
         let steps = if from == (x, y) || !run.shared && !run.dragging { 1 } else { steps.max(1) };
         if run.shared && !run.dragging {
-            run.watch.at(x, y, false);
+            run.watch.at(run.window, x, y, false);
         }
         for i in 1..=steps {
             // Slow at both ends.
@@ -1603,7 +1603,7 @@ impl Hands {
             if run.shared {
                 run.at = Some(to);
                 if run.dragging {
-                    run.watch.at(to.0, to.1, true);
+                    run.watch.at(run.window, to.0, to.1, true);
                 }
             } else {
                 self.point(run, to.0, to.1);
@@ -2353,7 +2353,7 @@ impl Hands {
                 if !n.rect.empty() {
                     // Before it happens: a film shows first where.
                     let (x, y) = n.rect.center();
-                    run.watch.at(x, y, false);
+                    run.watch.at(run.window, x, y, false);
                 }
                 let looked = Instant::now();
                 let done = self.tell(&line.node, &act)?;
@@ -2364,7 +2364,7 @@ impl Hands {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
-                        run.watch.at(x, y, true);
+                        run.watch.at(run.window, x, y, true);
                     }
                     let done = match &was {
                         Some(was) => self.selected(run, &line.node, &place.window, was)?,
