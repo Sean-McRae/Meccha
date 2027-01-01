@@ -26,6 +26,7 @@ All notable changes to Meccha, newest first.
 - **No crash when two pages share the answer.** If one page had the name and another the matter, the look beside the work ended without a word. Now both are read.
 
 ### What it learns
+- **Simple things stay simple.** Asked to read a few pages, it looked up how reports are written, wrote programs to check its own reading and sent for helpers. Now a plain request is done straight away, and what rests on more than is there is still looked up, learned and shared out.
 - **What worked is kept while the work goes on.** Meccha wrote down the way to a proven result only when the work had come to its end, so a run that was stopped, killed or out of time left nothing for the next one. Now it does so as soon as a check has passed, still without asking a model. Who gets such work next is told how far it had come and that its end is not known. When a long conversation was summed up on the way, the steps before that are kept too.
 
 ### Watching along

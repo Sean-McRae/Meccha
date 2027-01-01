@@ -1978,8 +1978,10 @@ pub const TOOL: &str = "LookUp";
 /// on, as the last thing it reads: a model that feels sure does not learn, unless it has just been asked
 /// whether it could do it as well as the best. It says that there is more than
 /// text to learn from and that there are others to work with, and names no
-/// place, no number and no order of steps.
-pub const DECIDE: &str = "<before_you_start>\nCould you do this now as well as the best people would? What you remember is a guess that feels like knowledge. If not, what is missing: knowledge, other minds, more hands? Get it, before you start and whenever it shows. Learn from several who are good at it, held against each other: read, watch and listen (papers, films and recordings open like pages; the tool may wait behind ToolSearch), and try it small until it holds. Where a first answer could be wrong without showing it, let others go at it from another side; where parts can be done at once, give them away and do one yourself. Tell each other what you find, and where you see it differently, bring what shows it. Then do it in your own way, within what the person and the sites allow. If all it needs is here, go straight on.\n</before_you_start>";
+/// place, no number and no order of steps. That a plain thing is just done
+/// stands before all that: as the last sentence it came too late, and reading
+/// eight pages got searches, checking programs and helpers of its own.
+pub const DECIDE: &str = "<before_you_start>\nCould you do this now as well as the best people would? Where a plain thing is asked and all it needs is here, yes: do it straight away. Otherwise what you remember is a guess that feels like knowledge. What is missing: knowledge, other minds, more hands? Get it, before you start and whenever it shows. Learn from several who are good at it, held against each other: read, watch and listen (papers, films and recordings open like pages; the tool may wait behind ToolSearch), and try it small until it holds. Where a first answer could be wrong without showing it, let others go at it from another side; where parts can be done at once, give them away and do one yourself. Tell each other what you find, and where you see it differently, bring what shows it. Then do it in your own way, within what the person and the sites allow.\n</before_you_start>";
 
 pub fn tool_def() -> ToolDef {
     let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
