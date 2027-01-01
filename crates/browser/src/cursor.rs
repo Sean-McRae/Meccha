@@ -203,7 +203,7 @@ impl State {
                 // fast, so that typing does not wait for pictures.
                 Cue::Typing => {
                     let down = if t < 0.3 { 3.0 } else { 0.0 };
-                    mark(kx, ky + down, 22.0, 20.0 - down, (NIGHT, seen * 9 / 10), (self.colour, seen))
+                    mark(kx, ky + down, 22.0, 20.0 - down, (self.colour, seen), (NIGHT, seen))
                 }
                 // A bar that runs the way the page does.
                 Cue::Scroll(dir) => {
@@ -1077,6 +1077,16 @@ addEventListener('mousemove', () => { moves++; open = true; ch.port2.postMessage
         assert!(c.head_for("s", (30.0, 20.0), lead) > Duration::ZERO);
         let _covered = c.cover().await;
         assert_eq!(c.head_for("s", (900.0, 20.0), lead), Duration::ZERO, "the agent is looking");
+    }
+
+    /// Filled, so that it is a key on a dark page as well, not an empty box.
+    #[test]
+    fn the_sign_for_typing_is_as_solid_as_the_one_for_scrolling() {
+        let now = Instant::now();
+        let sign = |cue| State { colour: LIGHT, placed: true, cue: Some((cue, now)), ..State::default() }.look(now).mark.unwrap();
+        let (typing, scroll) = (sign(Cue::Typing), sign(Cue::Scroll(1.0)));
+        assert_eq!((typing.fill, typing.line), ((LIGHT, 100), (NIGHT, 100)));
+        assert_eq!((scroll.fill, scroll.line), ((AMBER, 100), (NIGHT, 100)));
     }
 
     #[test]
