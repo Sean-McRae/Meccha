@@ -48,6 +48,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `SymbolEdit`, `AstGrep`, `ApplyPatch` (deferred) | Edit a function or class by name, rewrite by syntax pattern, or apply a multi-file patch |
 | `TestImpact` (deferred) | Which tests a change most likely affects and the command to run them; `run` reports pass, fail and regressions |
 | `Debug` (deferred) | A real debugger (debugpy, lldb, gdb, dlv): breakpoints, stepping, locals |
+| `Rehearse` (deferred) | Run a command on a copy of the work folder and see what it would change there, in git too; the real folder stays as it is. What a command does outside the folder is not rehearsed |
 | `Checkpoint`, `DepSource` (deferred) | Named restore points; read the source of the exact dependency version in use |
 | `Terminal` (deferred) | Persistent PTY sessions; hand the keyboard to the user and back (Ctrl+]) |
 | `Monitor` (deferred) | Watch a command, file, glob, socket or background task, optionally until a line appears |

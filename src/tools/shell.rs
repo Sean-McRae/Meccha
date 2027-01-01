@@ -70,7 +70,7 @@ pub(crate) fn register_group(pid: Option<u32>) -> Option<i32> {
 }
 
 /// A group nothing is left of: its number may be another program's soon.
-fn forget_group(pgid: i32) {
+pub(super) fn forget_group(pgid: i32) {
     if !proc::group_alive(pgid) {
         COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).retain(|g| *g != pgid);
         super::running::watch(false, pgid, &[]);
@@ -248,7 +248,7 @@ pub(crate) struct KeptStream {
     pub bytes: u64,
 }
 
-fn format_process_output(
+pub(super) fn format_process_output(
     ctx: &ToolContext,
     command: &str,
     stdout: &str,
@@ -376,7 +376,7 @@ async fn run_bash_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 
 /// A timeout as milliseconds. No command is given less than a second, so a
 /// smaller number was meant as seconds, the unit of the other tools.
-fn timeout_in_ms(asked: u64) -> u64 {
+pub(super) fn timeout_in_ms(asked: u64) -> u64 {
     if asked < 1_000 {
         asked * 1_000
     } else {
@@ -874,7 +874,7 @@ const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The file's text, whole up to [`MAX_CAPTURE_BYTES`], beyond that its
 /// head and tail with a marker; `true` when it was cut.
-fn read_bounded(path: &std::path::Path) -> (String, bool) {
+pub(super) fn read_bounded(path: &std::path::Path) -> (String, bool) {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else { return (String::new(), false) };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);

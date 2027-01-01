@@ -86,6 +86,30 @@ jobs:
           node scripts/remember.mjs target/release/meccha --doubles || bad=1
           exit $bad
 
+  # Undoing and rehearsing rest on how each system copies, links and deletes.
+  undo:
+    name: undo (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: undo-${{ matrix.os }}
+      - run: cargo test --locked -p meccha --lib --no-fail-fast -- --nocapture --test-threads=2 rewind rehearse code::checkpoint snapshot::tests
+      - run: cargo test --locked -p meccha --test print_cli a_rehearsed_command
+        if: ${{ !cancelled() }}
+
   # A browser with a window, and a person typing in another beside it.
   beside:
     name: beside (${{ matrix.os }})

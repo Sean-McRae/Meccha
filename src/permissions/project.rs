@@ -19,6 +19,11 @@ const MACHINE: &[&str] = &[
     "icacls", "takeown", "wmic", "dism", "vssadmin", "cmdkey", "rundll32", "regsvr32", "mshta", "wscript", "cscript", "certutil", "bitsadmin", "explorer",
 ];
 
+/// Whether `program` acts on the machine or the user's account.
+pub(crate) fn acts_on_the_machine(program: &str) -> bool {
+    MACHINE.contains(&program)
+}
+
 /// Programs that write the files they name.
 const WRITERS: &[&str] = &["cp", "install", "ln", "mv", "tee", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "sed", "perl", "patch", "unlink"];
 

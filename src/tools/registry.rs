@@ -329,6 +329,15 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         label: |i| ("Checkpoint".into(), joined(&[field(i, "action"), ["name", "file_path"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
+        name: super::rehearse::TOOL,
+        summary: "run a command on a copy of the work folder first and see what it would change, before one that cannot be taken back",
+        def: super::rehearse::tool_def,
+        run: super::rehearse::run,
+        access: super::rehearse::access,
+        parallel: false,
+        label: |i| ("Rehearse".into(), described(i, "command")),
+    },
+    ExtTool {
         name: "DepSource",
         summary: "the on-disk source of the exact locked version of a dependency, or a definition in it",
         def: crate::code::dep_source::tool_def,

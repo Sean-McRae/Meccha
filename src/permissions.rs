@@ -22,6 +22,7 @@ mod files;
 mod free;
 pub(crate) mod parts;
 mod project;
+pub(crate) use project::acts_on_the_machine;
 mod reached;
 mod sent;
 use files::files_of;

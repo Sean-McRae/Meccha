@@ -20,7 +20,7 @@ const PREFIX: &str = "save-";
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Checkpoint",
-        "Your own undo for this session. list: the files you changed (each write is checkpointed) and saved snapshots. diff: how a file (or every changed file) differs from before this session. restore: put back one file (file_path) as it was before this session, undo the last `count` writes, or return to a saved snapshot (name). save: snapshot the whole workspace now, shell changes included, under a name, before trying something risky. Restores are themselves undoable.",
+        "Your own undo for this session. list: the files you changed (each write is checkpointed, and what each command changed, in git too) and saved snapshots. diff: how a file (or every changed file) differs from before this session. restore: put back one file (file_path) as it was before this session, undo the last `count` changes, or return to a saved snapshot (name). save: snapshot the whole workspace now, shell changes included, under a name, before trying something risky. Restores are themselves undoable.",
         json!({
             "type": "object",
             "properties": {
@@ -34,12 +34,17 @@ pub fn tool_def() -> ToolDef {
     )
 }
 
+/// A change to a file, which it can name and compare.
+fn is_file(change: &crate::tools::Checkpoint) -> bool {
+    change.lost.is_none() && !change.git && !change.folder
+}
+
 /// Each changed file's state before this session's first write to it:
 /// `Some(text)`, or `None` when the session created it.
 fn originals(ctx: &ToolContext) -> BTreeMap<PathBuf, Option<String>> {
     let checkpoints = ctx.state.checkpoints.lock().unwrap();
     let mut out = BTreeMap::new();
-    for c in checkpoints.iter().filter(|c| c.lost.is_none()) {
+    for c in checkpoints.iter().filter(|c| is_file(c)) {
         out.entry(c.path.clone()).or_insert_with(|| if c.existed { c.backup.as_ref().and_then(|b| crate::code::read_to_string(b).ok()) } else { None });
     }
     out
@@ -91,7 +96,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let undone: Vec<PathBuf> = {
                 let list = ctx.state.checkpoints.lock().unwrap();
                 let newest = crate::tools::newest_changes(&list, count);
-                list.iter().rev().take(newest).filter(|c| c.lost.is_none()).map(|c| c.path.clone()).collect()
+                list.iter().rev().take(newest).filter(|c| is_file(c)).map(|c| c.path.clone()).collect()
             };
             if let Err(err) = super::guard_protected(ctx, "Checkpoint", input, &undone.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
                 return ToolOutcome::err(err);
@@ -106,7 +111,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 fn list(ctx: &ToolContext) -> ToolOutcome {
-    let writes: Vec<(PathBuf, bool)> = ctx.state.checkpoints.lock().unwrap().iter().filter(|c| c.lost.is_none()).map(|c| (c.path.clone(), c.existed)).collect();
+    let writes: Vec<(PathBuf, bool)> = ctx.state.checkpoints.lock().unwrap().iter().filter(|c| is_file(c)).map(|c| (c.path.clone(), c.existed)).collect();
     let mut out = String::new();
     if writes.is_empty() {
         out.push_str("No file writes this session.");
@@ -132,6 +137,10 @@ fn list(ctx: &ToolContext) -> ToolOutcome {
         }
         let recent: Vec<String> = writes.iter().rev().take(5).map(|(p, _)| rel(ctx, p)).collect();
         out.push_str(&format!("\nMost recent writes: {}. restore with count=N undoes the last N.", recent.join(", ")));
+    }
+    let in_git = ctx.state.checkpoints.lock().unwrap().iter().filter(|c| c.git).count();
+    if in_git > 0 {
+        out.push_str(&format!("\n{in_git} command{} changed branches, commits or what is staged; restore with count takes that back in its turn.", if in_git == 1 { "" } else { "s" }));
     }
     match crate::snapshot::list(&ctx.session_dir, &ctx.cwd, PREFIX) {
         Ok(saved) if !saved.is_empty() => {
