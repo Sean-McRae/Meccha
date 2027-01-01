@@ -15,7 +15,7 @@ use std::io::IsTerminal;
 /// The subcommands by what people come for. A test keeps every visible
 /// command in exactly one group.
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("Sessions", &["sessions", "live", "init", "evolve"]),
+    ("Sessions", &["sessions", "memory", "live", "init", "evolve"]),
     ("Missions", &["mission", "inbox", "answer", "approve", "deny", "daemon", "talk"]),
     ("Setup", &["config", "doctor", "trust", "mcp", "plugin", "agents", "skills", "update", "voice"]),
     ("Inspect", &["audit", "bench", "version"]),

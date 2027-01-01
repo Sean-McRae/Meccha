@@ -87,7 +87,11 @@ impl Home {
 
     /// The files that have a word, in what they say or are called.
     fn with(&self, root: &Path, word: &str) -> Vec<PathBuf> {
-        files(root).into_iter().filter(|path| path.to_string_lossy().contains(word) || std::fs::read_to_string(path).is_ok_and(|text| text.contains(word))).collect()
+        // A lock beside a file says nothing and comes whenever it is read.
+        let says = |path: &PathBuf| path.extension().is_none_or(|end| end != "lock") && (path.to_string_lossy().contains(word) || std::fs::read_to_string(path).is_ok_and(|text| text.contains(word)));
+        let mut found: Vec<_> = files(root).into_iter().filter(says).collect();
+        found.sort();
+        found
     }
 
     fn all(&self, word: &str) -> Vec<PathBuf> {
