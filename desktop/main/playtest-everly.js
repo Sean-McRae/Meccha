@@ -17,7 +17,8 @@ async function everly({ js, call, get, until, shot, check, wait, project, number
     return false;
   };
   const button = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim().startsWith('${label}'))`;
-  const press = (what) => js(`(() => { const el = ${what}; if (el) el.click(); return !!el; })()`);
+  // What is to be pressed may be drawn a moment after the text that is waited for.
+  const press = async (what) => (await until(`!!(${what}) && !(${what}).disabled`)) && js(`(() => { (${what}).click(); return true; })()`);
   const words = () => js(`(document.querySelector('dialog[open]') || document.body).innerText`);
   const read = `[...document.querySelectorAll('.aloud-btn')].at(-1)`;
   const reading = `!document.querySelector('.aloud-bar').hidden`;
@@ -59,8 +60,8 @@ async function everly({ js, call, get, until, shot, check, wait, project, number
   await press(`${line}.querySelector('.btn.primary')`);
   check('one click fetches it', await holds(() => own('own.downloaded && !own.loading'), 180000), await own('({ ...own, voices: own.voices.length })'));
   numbers.voiceDownloadMs = Date.now() - from;
-  const listen = `document.querySelector('[data-setting="speaker"] .btn')`;
-  check('then it can be heard', await until(`!${listen}.disabled`), await words());
+  const listen = `[...document.querySelectorAll('[data-setting="speaker"] button')].find((b) => b.textContent.trim() === 'Listen')`;
+  check('then it can be heard', await until(`!!${listen} && !${listen}.disabled`), await words());
   await press(listen);
   check('Listen gives its sound', await holds(async () => (await heard()).some((o) => o.end === 'Everly' && o.pieces > 1 && o.loud > 4), 30000), await heard());
   await shot('everly-3-there');
