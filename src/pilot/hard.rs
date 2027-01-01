@@ -271,7 +271,8 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
         let (took, has) = (t.from.elapsed(), noted(&c, 39).await);
         t.told(took, has == "call back", &out).await;
         said.push(out.chars().take(500).collect::<String>());
-        if out.contains("Typed") {
+        // A redraw can take the text out again, and it is said that it did.
+        if out.contains("Typed") && !out.contains("the field is empty now") {
             assert_eq!(has, "call back", "{out}");
             break;
         }
