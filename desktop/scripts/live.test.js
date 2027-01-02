@@ -451,6 +451,8 @@ test('looking through many drafts starts one program, for the last of them', asy
   const all = Array.from({ length: 10 }, (_, i) => ask('live:ahead', { chat: `draft-${i}`, cwd: dir, sessionId: `draft-${i}`, mode: 'plan', first: true }));
   await Promise.all(all);
   assert.ok(live.running() <= now + 1);
+  // It is told through a pipe: on a busy machine that takes a moment.
+  await until(() => typed() > from);
   assert.strictEqual(typed(), from + 1);
   assert.strictEqual(new Set(lines.map(([pid]) => pid).filter((pid) => !before.has(pid))).size, 1);
 });
