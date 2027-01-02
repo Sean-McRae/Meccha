@@ -19,7 +19,8 @@ All notable changes to Meccha, newest first.
   the work took.
 - A thought that comes again word for word by the page is ended at the second
   page, and the work goes on from what it had found. Before, it could go round
-  for minutes, with any kind of work.
+  for minutes, with any kind of work. The thought after it only chooses a step:
+  what does not come to mind is looked up, run or tried.
 - What counts once (a booking, a payment, a message) is done once: the receipt
   is the check, and nothing is booked or sent again to see whether it worked.
 - An agent that gets lost in a means (a program that is to play in its place,

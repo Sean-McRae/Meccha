@@ -5321,7 +5321,10 @@ impl Agent {
                 self.state.scope.begins(&request);
             }
             let tx_for_delta = tx.clone();
-            let circles = Arc::new(std::sync::Mutex::new((crate::circles::Circles::of_a_thought(), crate::circles::Circles::default())));
+            // After a thought in circles the next one chooses a step.
+            let chooses = circled > 0 && !repeats;
+            let fresh = move || (if chooses { crate::circles::Circles::of_a_step() } else { crate::circles::Circles::of_a_thought() }, crate::circles::Circles::default());
+            let circles = Arc::new(std::sync::Mutex::new(fresh()));
             let round = Arc::new(tokio::sync::Notify::new());
             let repeating = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (may_repeat, repeated) = (repeats, repeating.clone());
@@ -5413,7 +5416,7 @@ impl Agent {
                     filter_for_retry.lock().unwrap().reset();
                     streamed_before.lock().unwrap().clear();
                     *unsaid_before.lock().unwrap() = Default::default();
-                    *circles_before.lock().unwrap() = (crate::circles::Circles::of_a_thought(), crate::circles::Circles::default());
+                    *circles_before.lock().unwrap() = fresh();
                     if let Some(kept) = &kept_before {
                         kept.lock().unwrap().restart();
                     }
@@ -5518,7 +5521,7 @@ impl Agent {
                     let unsaid = std::mem::take(&mut *unsaid.lock().unwrap());
                     let why = match (they_wrote, in_circles) {
                         (true, _) => broken_off::Why::TheyWrote,
-                        (_, true) => broken_off::Why::Circles { meant },
+                        (_, true) => broken_off::Why::Circles { meant, again: chooses },
                         _ => broken_off::Why::MadeWay,
                     };
                     let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held, why);

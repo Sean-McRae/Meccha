@@ -24,8 +24,9 @@ pub(super) enum Why {
     /// They said something to the main one, which needed the model.
     MadeWay,
     /// It said the same again and again ([`crate::circles`]); in an answer
-    /// that may be `meant`.
-    Circles { meant: bool },
+    /// that may be `meant`. `again`: it was to choose a step after that, and
+    /// thought on.
+    Circles { meant: bool, again: bool },
 }
 
 /// From here on a value of a call is laid in a file, not said again.
@@ -204,12 +205,18 @@ impl Agent {
         if said.is_empty() && !ran {
             return (false, false);
         }
-        if let Why::Circles { meant } = why {
-            let meant = if meant { " If the same many times is what was asked for, write all of it: it is not ended again." } else { "" };
-            self.push_harness_message(
-                tx,
-                format!("{BROKEN_OFF_OPEN}\nYour reply had begun to say the same again and again, so it ends here.\n{said}Leave that line of thought. What is settled by now is settled; take the next step: do something and let its result decide, or say in a few words what you have and what is open.{meant}\n</reply_broken_off>"),
-            );
+        if let Why::Circles { meant, again } = why {
+            let what = match (meant, again) {
+                (true, _) => "Your reply had begun to say the same again and again, so it ends here.",
+                (_, false) => "Your thought had begun to say the same again and again, so it ends here.",
+                (_, true) => "That was thought once more and no step, so it ends here too.",
+            };
+            let on = if meant {
+                "Leave that line of thought. What is settled by now is settled; take the next step: do something and let its result decide, or say in a few words what you have and what is open. If the same many times is what was asked for, write all of it: it is not ended again."
+            } else {
+                "Leave that line of thought. What is settled by now is settled, and what would not come to mind there does not come by more thought. Your next reply is a step, after a few lines of thought at most: look it up, run it, try it, or write down what you have. Its result decides."
+            };
+            self.push_harness_message(tx, format!("{BROKEN_OFF_OPEN}\n{what}\n{said}{on}\n</reply_broken_off>"));
             return (true, ran);
         }
         if !theirs {

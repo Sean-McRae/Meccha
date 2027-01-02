@@ -28,6 +28,8 @@ const LONG_BARE: usize = 12_000;
 /// circle, and how far back that is looked for.
 const PAGE: usize = 1_600;
 const KEEP_THOUGHT: usize = 256 * 1024;
+/// What a model thinks in some 20 seconds: more than a step needs to be chosen.
+const A_STEP: usize = 8_000;
 
 #[derive(Default)]
 pub struct Circles {
@@ -35,6 +37,9 @@ pub struct Circles {
     /// Bytes since it was last looked at.
     fresh: usize,
     thought: bool,
+    /// How much there was of it, and how much there may be.
+    heard: usize,
+    most: Option<usize>,
 }
 
 impl Circles {
@@ -43,10 +48,21 @@ impl Circles {
         Circles { thought: true, ..Circles::default() }
     }
 
+    /// Hears the thought after one that went in circles. It only has to
+    /// choose a step: where it gets long it broods over the same once more, in
+    /// other words.
+    pub fn of_a_step() -> Circles {
+        Circles { most: Some(A_STEP), ..Circles::of_a_thought() }
+    }
+
     /// More of it. True as soon as it goes in a circle.
     pub fn hears(&mut self, more: &str) -> bool {
         self.text.extend_from_slice(more.as_bytes());
         self.fresh += more.len();
+        self.heard += more.len();
+        if self.most.is_some_and(|most| self.heard > most) {
+            return true;
+        }
         if self.fresh < STEP {
             return false;
         }
@@ -173,6 +189,14 @@ mod tests {
         // A paragraph that is weighed again is none.
         let some: String = round.chars().take(1_200).collect();
         assert_eq!(heard(Circles::of_a_thought(), &format!("{before}{round}{some}Better so: {some}")), None);
+    }
+
+    #[test]
+    fn after_a_circle_a_thought_is_short() {
+        let long: String = (0..400).map(|n| format!("Lamp {n} was made in the year {}. ", n * 7)).collect();
+        assert_eq!(heard(Circles::of_a_thought(), &long), None);
+        assert!(heard(Circles::of_a_step(), &long).is_some_and(|at| at > A_STEP && at < A_STEP + 20));
+        assert_eq!(heard(Circles::of_a_step(), &long[..A_STEP - 100]), None);
     }
 
     #[test]

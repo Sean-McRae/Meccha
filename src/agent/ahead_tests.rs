@@ -458,6 +458,35 @@ async fn words_end_a_thought_at_once_and_it_is_handed_back() {
     assert!(result.result.contains("Done.") && took < Duration::from_secs(5), "{took:?} {result:?}");
 }
 
+/// After a thought in circles the next one chooses a step: one that broods on
+/// in other words is ended too, and both are there for what comes then.
+#[tokio::test]
+async fn who_broods_on_after_a_circle_is_asked_for_a_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    save(&mut agent, dir.path());
+    let first = format!("The month is the ninth. {}", "But wait, was it Yax or Sak? Let me count them again. ".repeat(80));
+    let second: String = (0..400).map(|n| format!("Perhaps it is the name number {n} of them. ")).collect();
+    let replies = std::sync::Mutex::new(std::collections::VecDeque::from([first, second]));
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let asked = seen.clone();
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        asked.lock().unwrap().push(body["messages"].to_string());
+        Some(replies.lock().unwrap().pop_front().map_or_else(|| Reply::Text("Looked up: Yax.".into()), |thought| never_ends(vec![head(), thinks(&thought)])))
+    }));
+    let result = tokio::time::timeout(LONG, agent.run_turn("do it", &None)).await.expect("both are ended");
+    assert!(result.result.contains("Looked up: Yax."), "{result:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[1].contains("same again and again") && seen[1].contains("Your next reply is a step"), "{}", seen[1]);
+    assert!(seen[2].contains("The month is the ninth.") && seen[2].contains("the name number 7 of them") && seen[2].contains("no step, so it ends here too"), "{}", seen[2]);
+    whole(&agent.messages);
+}
+
 /// A reply that never ends by itself: it is ended, its first round is what
 /// the model gets back, and it is asked a little differently.
 #[tokio::test]
