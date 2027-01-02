@@ -20,7 +20,9 @@
 //! That look also sees what the one at work does not: that all is there. An
 //! agent that has its answer writes one more program to check it, mends that,
 //! and checks that one too, and each of it looks like getting on. So it is
-//! told what was seen from outside, and decides.
+//! told what was seen from outside, and decides. The same where it has lost
+//! itself in a means: a program that is to play in its place, a check that
+//! keeps breaking. Whoever is in it does not see that the direct way is open.
 //!
 //! Nobody waits for one that only looks at the same work. Who has a share of
 //! it is waited for like any helper. Of one that was written to, the agent is
@@ -51,7 +53,7 @@ const LOOK: &str = "One agent works on the task below, alone. You see the task, 
 Somebody should where they bring what this agent cannot: a place, a rule or a check that lets one person do only a part takes somebody else for the rest; it tries the same in vain over and over; or the work has large parts that do not need each other's results, so that it is done much sooner or looked at much more closely by many at once.\n\
 Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it. Nor for a part that takes a few minutes: who knows it already has done it sooner than it is told, awaited and looked at. What is there and was checked once stands: somebody who works it out again costs the person time and brings nothing. They sit at the same computer: a program that is missing there is missing for them too. That closes nothing to one alone, and what was checked in another way for want of it is there. Whether its result wants a second pair of eyes it decides itself.\n\
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
-Answer with JSON alone: {\"lacks\": \"what the task asks for and is not there yet, or stands on a guess that nothing has shown; one more check of what was shown is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"minutes\": how many minutes that takes one of them, \"count\": 1}]}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
+Answer with JSON alone: {\"lacks\": \"what the task asks for and is not there yet, or stands on a guess that nothing has shown; one more check of what was shown is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"minutes\": how many minutes that takes one of them, \"count\": 1}], \"directly\": \"where it has been busy for several steps with a means (a program that is to play, choose or look in its place, a check that keeps breaking, something to install) while it could do the asked thing itself, or hand over what is there: in one sentence what to do right now; empty where it gets on, and where large work needs that means\"}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
 
 /// Less than this is sooner done than told, awaited and looked at.
 const A_PART: f64 = 5.0;
@@ -103,10 +105,21 @@ fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
     (closed, join)
 }
 
+fn read(reply: &str) -> Value {
+    reply.find('{').zip(reply.rfind('}')).and_then(|(from, to)| serde_json::from_str(reply.get(from..=to)?).ok()).unwrap_or_default()
+}
+
+/// What to do right now, where the one at work is lost in a means.
+fn directly(reply: &str) -> Option<String> {
+    let said = read(reply);
+    let way = said["directly"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!way.is_empty()).then(|| crate::tools::truncate_text(&way, 500))
+}
+
 /// Whether the one who looked finds nothing missing, and nothing closed that
 /// another could open.
 fn all_there(reply: &str) -> bool {
-    let said = reply.find('{').zip(reply.rfind('}')).and_then(|(from, to)| serde_json::from_str::<Value>(reply.get(from..=to)?).ok()).unwrap_or_default();
+    let said = read(reply);
     let empty = |key: &str| said[key].as_str().is_some_and(|text| text.trim().is_empty());
     empty("lacks") && (empty("closed") || said["open_to_another"] != true)
 }
@@ -204,9 +217,14 @@ impl Agent {
             None => Default::default(),
             Some(said) => {
                 let said = said.ok().flatten().unwrap_or_default();
-                match wanted(&said, most) {
+                match (wanted(&said, most), directly(&said)) {
+                    // Somebody more would only help with the means.
+                    ((closed, _), Some(way)) if closed.is_empty() && !all_there(&said) && !crate::again::left_out("directly") => {
+                        self.push_harness_message(tx, format!("<seen_from_outside>\nSomebody who looked at your work from outside thinks that you have been busy with a means for a while, and that the direct way is open: {way}\nYou know more than they saw. If it holds, do that now and leave the rest.\n</seen_from_outside>"));
+                        return;
+                    }
                     // Not now. Work that goes on for as long again is looked at anew.
-                    (_, nobody) if nobody.is_empty() => {
+                    ((_, nobody), _) if nobody.is_empty() => {
                         if all_there(&said) && !self.todos_open() && !self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) && !crate::again::left_out("stands") {
                             self.push_harness_message(tx, ALL_THERE.to_string());
                             // The same word is not said twice.
@@ -214,7 +232,7 @@ impl Agent {
                         }
                         return;
                     }
-                    found => found,
+                    (found, _) => found,
                 }
             }
         };
@@ -357,6 +375,8 @@ mod tests {
         let part = |minutes: u32| format!("{{\"lacks\": \"the letters\", \"closed\": \"\", \"join\": [{{\"brings\": \"reads them\", \"minutes\": {minutes}}}]}}");
         assert_eq!((wanted(&part(2), None).1.len(), wanted(&part(20), None).1.len()), (0, 1));
         assert!(all_there(whole) && all_there("{\"lacks\": \"\", \"closed\": \"\"}") && !all_there(&part(2)) && !all_there("{\"join\": []}") && !all_there("no"));
+        let lost = "{\"lacks\": \"a game won\", \"closed\": \"\", \"join\": [{\"brings\": \"ends the solver\", \"minutes\": 9}], \"directly\": \" Play the next move\\n yourself. \"}";
+        assert_eq!((directly(lost).as_deref(), directly(whole), directly("no")), (Some("Play the next move yourself."), None, None));
         // Closed to everybody: another would only stand there too.
         for no in ["{\"closed\": \"each page comes once, one after the other\", \"open_to_another\": false, \"join\": []}", "{\"closed\": \"the rest comes later\", \"join\": []}", "{\"join\": []}", "{\"join\": [{\"brings\": \"\"}]}", "{\"join\": [{\"brings\": \"x\", \"count\": 0}]}", "yes", "}{"] {
             assert!(wanted(no, None).1.is_empty(), "{no}");
@@ -472,6 +492,16 @@ mod tests {
         let (agent, answer, asked) = works(14, json!({"lacks": "", "closed": "", "join": []}), "", Reply::Text("Nothing to add.".into())).await;
         let told = agent.messages.iter().filter(|m| m.text().contains("looked at your work from outside")).count();
         assert!(answer.contains("the cook") && asked == 0 && joined(&agent) == 0 && told >= 1, "{answer} {asked} {told}");
+    }
+
+    /// Who is lost in a means hears what is open to them, and nobody comes to
+    /// help with the means.
+    #[tokio::test]
+    async fn who_is_lost_in_a_means_hears_of_the_direct_way() {
+        let look = json!({"lacks": "who did it", "closed": "", "join": [{"brings": "Ends the program that guesses.", "minutes": 20}], "directly": "Ask the cook yourself."});
+        let (agent, _, asked) = works(14, look, "", Reply::Text("Nothing to add.".into())).await;
+        let told = agent.messages.iter().filter(|m| m.text().contains("the direct way is open: Ask the cook yourself.")).count();
+        assert!(asked == 0 && joined(&agent) == 0 && told >= 1, "{asked} {told}");
     }
 
     /// The parts of one thing are shared out, and all shares are waited for.

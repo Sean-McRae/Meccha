@@ -17,6 +17,8 @@ All notable changes to Meccha, newest first.
 - A check is the simplest one that would show a mistake. One that breaks
   itself is replaced by a simpler one instead of being mended for longer than
   the work took.
+- An agent that gets lost in a means (a program that is to play in its place,
+  a check that keeps breaking) hears from outside that the direct way is open.
 - Small jobs are done alone. Others join by themselves only once the work has
   gone on for a while and has large parts to share.
 - The next step of the work no longer stands in line behind small questions
