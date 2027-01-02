@@ -715,6 +715,17 @@ pub struct LlmResponse {
 pub const LINE_BROKE: &str = "connection_lost";
 
 impl LlmResponse {
+    /// What was thought in it, as far as it was shown.
+    pub fn thought(&self) -> String {
+        let parts = self.content.iter().filter_map(|b| if let Block::Thinking { thinking, .. } = b { Some(thinking.as_str()) } else { None });
+        parts.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Its line broke while there was hardly more of it than a thought.
+    pub fn broke_in_thought(&self) -> bool {
+        self.stop_reason == LINE_BROKE && self.text().trim().len() <= WORTH_KEEPING && !self.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+    }
+
     /// It stops in the middle: at the output limit, or where its line broke.
     pub fn cut_off(&self) -> bool {
         matches!(self.stop_reason.as_str(), "max_tokens" | LINE_BROKE)
@@ -1146,18 +1157,20 @@ struct Attempt {
 }
 
 /// What is kept of a reply whose line broke, ready to go on from: its calls
-/// when the last is whole, else the long text or call it broke off in. `None`
-/// for so little that asking again is simpler.
+/// when the last is whole, else the long text, call or thought it broke off
+/// in. `None` for so little that asking again is simpler.
 fn worth_keeping(mut left: LlmResponse, inline_tags: &[(String, String)]) -> Option<LlmResponse> {
     if !inline_tags.is_empty() {
         left.content = think::split_inline(left.content, inline_tags);
     }
     loop {
         let calls = left.content.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count();
+        let thought = left.thought().trim().len();
         let ends = match left.content.last()? {
             Block::ToolUse { input, .. } if input.get(PARTIAL_ARGS_KEY).is_some() => LINE_BROKE,
             Block::ToolUse { input, .. } if input.get(INCOMPLETE_ARGS_KEY).is_none() && input.as_object().is_some_and(|i| !i.is_empty()) => "tool_use",
-            Block::Text { text } if calls == 0 && text.trim().len() > WORTH_KEEPING => LINE_BROKE,
+            Block::Text { text } if calls == 0 && text.trim().len().max(thought) > WORTH_KEEPING => LINE_BROKE,
+            Block::Thinking { .. } if calls == 0 && thought > WORTH_KEEPING => LINE_BROKE,
             _ => {
                 left.content.pop();
                 continue;
@@ -2454,7 +2467,7 @@ pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 /// which takes it out again.
 /// Asks for a call's arguments as they are written.
 const AS_WRITTEN: &str = "eager_input_streaming";
-/// More than this many bytes of a broken-off text or call are kept.
+/// More than this many bytes of a broken-off text, call or thought are kept.
 const WORTH_KEEPING: usize = 400;
 /// All of a reply within this time came at once.
 const ONE_PIECE: Duration = Duration::from_millis(50);

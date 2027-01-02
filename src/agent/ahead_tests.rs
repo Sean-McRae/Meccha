@@ -174,6 +174,48 @@ async fn a_reply_that_breaks_off_anywhere_has_no_call_run_twice() {
     }
 }
 
+/// A thought whose line breaks before its end.
+fn half_a_thought(text: &str) -> String {
+    event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}))
+        + &event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}))
+}
+
+#[tokio::test]
+async fn a_thought_whose_line_breaks_is_gone_on_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let thought = format!("The sum is wrong by a tenth each time. {}So the button takes it off again.", (0..60).map(|n| format!("{n} times {n} is {}. ", n * n)).collect::<String>());
+    let begun = [head(), half_a_thought(&thought), event(json!({"type": "content_block_stop", "index": 0})), event(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})) + &event(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "It is the"}}))];
+    for sent in [2, 4] {
+        let server = MockServer::start(vec![breaks_off(&begun[..sent]), breaks_off(&[head(), calls(0, "a", "Bash", notes("one")), tail()]), Reply::Text("Done.".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("do it", &None).await;
+        assert!(!result.is_error && result.result.contains("Done."), "{result:?}");
+        whole(&agent.messages);
+        let bodies: Vec<Value> = server.bodies.lock().unwrap().iter().filter(|b| b["messages"].is_array()).cloned().collect();
+        assert_eq!(bodies.len(), 3, "nothing is asked for a second time");
+        let said = bodies[1]["messages"].to_string();
+        assert!(said.contains("So the button takes it off again.") && said.contains("The connection broke"), "{said}");
+        assert_eq!(said.contains("It is the"), sent == 4, "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_line_that_always_breaks_is_not_gone_on_from_for_ever() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script: Vec<Reply> = (0..MAX_THOUGHTS_KEPT + 1).map(|n| breaks_off(&[head(), half_a_thought(&(0..60).map(|k| format!("{} and {}. ", k * 7 + n, k * k)).collect::<String>())])).collect();
+    script.push(Reply::Text("Done.".into()));
+    let server = MockServer::start(script).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let result = agent.run_turn("do it", &None).await;
+    assert!(!result.is_error && result.result.contains("Done."), "{result:?}");
+    assert_eq!(agent.messages.iter().filter(|m| m.text().starts_with(BROKEN_OFF_OPEN)).count(), MAX_THOUGHTS_KEPT);
+    // Little of a thought is simply thought again.
+    let server = MockServer::start(vec![breaks_off(&[head(), half_a_thought("Hm.")]), Reply::Text("Done.".into())]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    assert!(agent.run_turn("do it", &None).await.result.contains("Done."));
+    assert!(!agent.messages.iter().any(|m| m.text().starts_with(BROKEN_OFF_OPEN)));
+}
+
 #[tokio::test]
 async fn a_call_begun_after_the_reply_is_whole_belongs_to_it_once() {
     let dir = tempfile::tempdir().unwrap();
