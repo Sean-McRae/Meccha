@@ -2,40 +2,19 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.27.4 (2027-01-02)
 
-- More gets done in the same time, in every kind of work, with thinking as
-  deep as before. What does not wait for an outcome goes into one step
-  together; while something long runs, the next part is made, and long runs
-  are split so that parts run side by side. Waiting for a program that reports
-  as it goes takes one look instead of one for every line. What a check has
-  shown is not checked again, and a check of something small takes no longer
-  than a small thing is worth; large work is checked as thoroughly as before.
-  No helper joins only to work out once more what is there already, and a
-  finished answer no longer waits for one who joined by itself. Nor does it
-  wait for a check that says nothing for minutes unless the answer needs it.
-- A check is the simplest one that would show a mistake. One that breaks
-  itself is replaced by a simpler one instead of being mended for longer than
-  the work took.
-- A thought that comes again word for word by the page is ended at the second
-  page, and the work goes on from what it had found. Before, it could go round
-  for minutes, with any kind of work. The thought after it only chooses a step:
-  what does not come to mind is looked up, run or tried.
-- What counts once (a booking, a payment, a message) is done once: the receipt
-  is the check, and nothing is booked or sent again to see whether it worked.
-- An agent that gets lost in a means (a program that is to play in its place,
-  a check that keeps breaking) hears from outside that the direct way is open.
-- A helper that waits for a helper of its own hears what the others write to it
-  at once. Before, a whole team could stand still for minutes behind it.
-- Small jobs are done alone. Others join by themselves only once the work has
-  gone on for a while and has large parts to share.
-- The next step of the work no longer stands in line behind small questions
-  that Meccha asks on the side: they take a free place and make way.
-- A reviewer's remark about a file you supplied is a sentence in the answer;
-  the file stays as you gave it.
-- Meccha sees when it is done. Once what it made has stood for some steps and
-  was only checked since, it is told so, and decides whether to hand it over or
-  to go on with what is still missing.
+More gets done in the same time, in every kind of work, with thinking as deep as before.
+
+- **Thoughts that go round in circles are ended.** A thought could come again word for word, page after page, for minutes. It now ends at the second page, the work goes on from what it had found, and what does not come to mind is looked up, run or tried.
+- **Meccha sees when it is done.** Once what it made stands and is only being checked, it is told so, and decides whether to hand it over or to go on with what is missing. One check is enough, the simplest that would show a mistake; large work is checked as thoroughly as before.
+- **More in one step.** What does not wait for an outcome goes into one step together. While something long runs, the next part is made, and long runs are split so that parts run side by side.
+- **No idle waiting.** A finished answer does not wait for a helper who joined by itself, or for a check that says nothing for minutes, unless the answer needs it. Small questions that Meccha asks on the side no longer hold up the next step.
+- **Helpers join where they bring something.** Small jobs are done alone. Nobody joins to work out once more what is there, or to fetch a page that nobody can get.
+- **A team no longer stands still behind one of its own.** A helper that waits for a helper of its own hears what the others write to it at once.
+- **Lost in a means, Meccha hears that the direct way is open.** That may be a program that is to play in its place, or a check that keeps breaking.
+- **What counts once is done once.** After a booking, a payment or a message the receipt is the check; nothing is booked or sent again to see whether it worked.
+- **Your files stay as you gave them.** A reviewer's remark about one is a sentence in the answer.
 
 ## v0.27.3 (2027-01-01)
 
