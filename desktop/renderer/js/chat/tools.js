@@ -299,7 +299,7 @@ const openFile = (el, path, reveal = false) => el.dispatchEvent(new CustomEvent(
 function fileLink(path, root, line) {
   const shown = relPath(path, root);
   const at = shown.replace(/\\/g, '/').lastIndexOf('/') + 1;
-  const el = h('button.file-link', { type: 'button', dataset: { tip: 'Open file' } }, at ? h('span.dir', shown.slice(0, at)) : null, h('span', shown.slice(at)), line ? h('span.dir', `:${line}`) : null);
+  const el = h('button.file-link', { type: 'button', dataset: { tip: path } }, at ? h('span.dir', shown.slice(0, at)) : null, h('span', shown.slice(at)), line ? h('span.dir', `:${line}`) : null);
   el.addEventListener('click', () => openFile(el, path));
   return el;
 }

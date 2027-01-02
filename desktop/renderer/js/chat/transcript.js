@@ -1,7 +1,7 @@
 // The conversation. Each message has a view that is told to update and only
 // touches what changed; a reply that streams is drawn once per frame. Of a
 // long chat only the messages in sight and near it are built.
-import { state, currentChat, prefs, persist, setPlace, setPref } from '../state.js';
+import { state, baseName, currentChat, prefs, persist, setPlace, setPref } from '../state.js';
 import { atWork } from '../activity.js';
 import { crewButton } from '../crew.js';
 import { looking, pageChat } from '../look.js';
@@ -12,6 +12,7 @@ import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
+import { showMenu } from '../ui/menu.js';
 import { focusHome, keepFocus } from '../ui/focus.js';
 import { workingFox } from '../fox.js';
 import { fillComposer, focusComposer } from '../composer.js';
@@ -28,6 +29,8 @@ import { answerText, isEcho, isPlain, simplerWords } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
+import { ICONS, filesOfReply, madeIn, showFile } from '../made.js';
+import { fileMenu, installFileNames, openOutside } from './file-names.js';
 
 let scroller;
 let column;
@@ -389,7 +392,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, (msg.skills || []).length, wordsIn(chat, msg).length, !!msg.meta, !!msg.restsOn].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, (msg.skills || []).length, filesOfReply(madeIn(chat).files, msg).map((f) => f.path).join(), wordsIn(chat, msg).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -510,8 +513,23 @@ function* endingEls(msg, chat, last) {
       h('span', `Meccha also opens ${skills.length === 1 ? 'it' : 'them'} by itself when the work calls for it.`)
     );
   }
+  const files = chat.helper ? [] : filesOfReply(madeIn(chat).files, msg);
+  if (files.length) yield filesEl(files);
   const notes = (msg.notes || []).filter((line) => line && line.trim());
   if (notes.length) yield disclosure(plural(notes.length, 'note from Meccha', 'notes from Meccha'), () => h('pre.reply-notes.selectable', notes.join('\n')));
+}
+
+const CHIPS = 4;
+/** The files it made, each a way to it, and the way to all of them. */
+function filesEl(files) {
+  const few = files.length > CHIPS + 1 ? files.slice(0, CHIPS) : files;
+  return h(
+    'div.reply-files',
+    icon('files', 14),
+    h('span', `Made ${plural(files.length, 'file')}`),
+    ...few.map((file) => h('button.file-chip', { type: 'button', dataset: { tip: file.path }, oncontextmenu: (ev) => { ev.preventDefault(); showMenu({ x: ev.clientX, y: ev.clientY }, fileMenu(file.path, { folder: file.kind === 'folder' })); }, onclick: () => (file.kind === 'folder' ? openOutside(file.path) : showFile(file.path)) }, icon(ICONS[file.sort], 14), h('span.truncate', file.name))),
+    files.length > few.length ? h('button.btn.quiet.sm', { type: 'button', onclick: () => runAction('files.show') }, 'Show all') : null
+  );
 }
 
 function disclosure(label, build) {
@@ -654,8 +672,11 @@ async function openPath(path, reveal = false) {
     window.meccha.showItem(full);
     return;
   }
-  const res = await window.meccha.openFile({ path: full });
-  if (res && res.ok === false) toast(res.error || 'The file could not be opened. It may have been moved or deleted.', { tone: 'error' });
+  const res = await window.meccha.filesFind({ cwd: (shown && shown.workspace) || '', names: [full] }).catch(() => null);
+  const file = res && res.ok && res.found[full];
+  if (!file) toast(`${baseName(full)} is no longer there. It may have been moved, renamed or deleted.`, { tone: 'error' });
+  else if (file.kind === 'folder') openOutside(file.path);
+  else showFile(file.path);
 }
 
 // ── Scrolling ────────────────────────────────────────────────────────────
@@ -1079,6 +1100,7 @@ export function installTranscript() {
     for (const view of views) if (!view.filled && range.intersectsNode(view.el)) fill(view);
   }, true);
   column.addEventListener('open-file', (ev) => openPath(ev.detail.path, ev.detail.reveal));
+  installFileNames(column);
   // Opening something is reading: the page must not run away from it.
   column.addEventListener(
     'click',
@@ -1155,6 +1177,7 @@ export function installTranscript() {
     if (chat !== shown || (what === 'whole' && chat.helper)) show(chat);
     else if (chat && chat.helper) touch(views[views.length - 1]);
   });
+  on('made', (chatId) => shown && shown.id === chatId && views.forEach((view) => view.filled && touch(view)));
   // Who wrote to whom is known now, or there is more of it.
   on('words', ({ chatId }) => shown && (shown.parent || shown).id === chatId && views.forEach((view) => view.filled && touch(view)));
   on('look-message', ({ chat, msg }) => shown === chat && onMessage({ chatId: chat.id, msg }));

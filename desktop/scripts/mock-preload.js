@@ -441,7 +441,18 @@ contextBridge.exposeInMainWorld('meccha', {
   copyPicture: async ({ path: file }) => { told.push(`copy ${file}`); return { ok: true }; },
   told: () => told,
   openFile: async ({ path: file }) => { told.push(`open ${file}`); return answer('openFile', { ok: true })(); },
-  showItem: answer('showItem', true),
+  showItem: async (file) => { told.push(`show ${file}`); return true; },
+  // `answers.made`: what lies on the disk: { path, kind, size, at, born, show, text }, newest first.
+  filesMade: async () => later({ ok: true, files: ((scene.answers || {}).made || []).map(({ show, text, url, ...file }) => file), whole: !(scene.answers || {}).madeTooMuch }),
+  filesFind: async ({ names }) => {
+    const there = (scene.answers || {}).made || [];
+    const ends = (p, name) => p.replace(/\\/g, '/').toLowerCase().endsWith(name.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase());
+    return later({ ok: true, found: Object.fromEntries(names.map((name) => [name, there.find((f) => ends(f.path, name)) || (/[\\/]$/.test(name) && there.some((f) => f.path.replace(/\\/g, '/').includes(`/${name}`)) ? { path: `C:\\code\\atlas\\${name.slice(0, -1)}`, kind: 'folder' } : null)])) });
+  },
+  fileRead: async ({ path: file }) => {
+    const one = ((scene.answers || {}).made || []).find((f) => f.path === file);
+    return later(one ? { ok: true, opens: true, show: 'none', ...one } : { ok: false, gone: true, error: 'This file is no longer there. It may have been moved, renamed or deleted.' });
+  },
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
   draftEdit: async ({ text }) => {

@@ -138,8 +138,28 @@ const joined = (nodes) => {
   return out;
 };
 
+// What looks like a file in plain words: with a folder before it, or with an
+// ending files have. Whether there is one is for file-names.js to find out.
+const FILE = /(?<![\p{L}\p{N}_@/\\.:~-])(?:(?:[a-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|\/)?(?:[\p{L}\p{N}_.@+-]{1,120}[\\/]){0,20}[\p{L}\p{N}_.@+-]{1,160}\.(?:md|txt|pdf|docx?|xlsx?|pptx?|csv|tsv|jsonl?|ya?ml|toml|xml|html?|s?css|[mc]?js|tsx?|jsx|py|rs|go|java|c|h|cpp|hpp|cs|rb|php|sh|ps1|bat|sql|log|svg|png|jpe?g|gif|webp|bmp|mp4|mov|webm|mkv|avi|mp3|wav|flac|ogg|m4a|zip|7z|tar|gz|exe|msi|dmg|glb|gltf|obj|stl|blend|ipynb|srt|vtt|tex|epub|rtf|diff|patch|ini|cfg|conf|pcap(?:ng)?)|[a-z]:\\[^\s"'<>|*?,;:]{2,300}[\p{L}\p{N}_\\])(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}])/giu;
+
+const withFiles = (nodes) =>
+  nodes.flatMap((node) => {
+    if (typeof node !== 'string') return ['strong', 'em', 'del'].includes(node.t) ? [{ ...node, c: withFiles(joined(node.c)) }] : [node];
+    const out = [];
+    let at = 0;
+    for (const m of node.matchAll(FILE)) {
+      if (m.index > at) out.push(node.slice(at, m.index));
+      out.push({ t: 'file-name', c: [m[0]] });
+      at = m.index + m[0].length;
+    }
+    if (at < node.length) out.push(node.slice(at));
+    return out;
+  });
+
 /** One run of text with its marks → tree nodes. */
-export function inline(source, live = false) {
+export const inline = (source, live = false) => withFiles(words(source, live));
+
+function words(source, live = false) {
   let s = source;
   if (live) s = s.replace(/(?:[*~`]+|\\|!?\[|!|<[a-z/]{0,4})$/, (m) => (m === '!' ? m : ''));
   const items = [];
@@ -196,10 +216,10 @@ export function inline(source, live = false) {
       const label = s.slice(at + 1, close);
       const to = s[close + 1] === '(' ? linkTarget(s, close + 1) : null;
       if (to) {
-        add(anchor(to.target, inline(label || to.target)));
+        add(anchor(to.target, words(label || to.target)));
         i = to.end;
       } else if (live && (s[close + 1] === '(' || close === s.length - 1) && label.length > 1) {
-        add(n('a', { href: '#' }, inline(label)));
+        add(n('a', { href: '#' }, words(label)));
         i = s.length;
       } else {
         text += s.slice(i, at + 1);
@@ -529,6 +549,7 @@ export function toHtml(nodes) {
   return nodes
     .map((node) => {
       if (typeof node === 'string') return esc(node);
+      if (node.t === 'file-name') return esc(node.c[0]);
       if (node.t === 'code-block') return `<pre${node.lang ? ` data-lang="${esc(node.lang)}"` : ''}><code>${esc(node.text)}</code></pre>`;
       const attrs = Object.entries(node.a || {}).map(([k, v]) => ` ${k}="${esc(v)}"`).join('');
       return VOID.has(node.t) ? `<${node.t}${attrs}>` : `<${node.t}${attrs}>${toHtml(node.c || [])}</${node.t}>`;
@@ -552,7 +573,8 @@ function build(node) {
     views.set(view.el, view);
     return view.el;
   }
-  const el = document.createElement(node.t);
+  const el = document.createElement(node.t === 'file-name' ? 'span' : node.t);
+  if (node.t === 'file-name') el.className = 'maybe-file';
   for (const [k, v] of Object.entries(node.a || {})) el.setAttribute(k, v);
   for (const child of node.c || []) el.appendChild(build(child));
   return el;

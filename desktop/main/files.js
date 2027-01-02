@@ -341,4 +341,4 @@ function installFiles({ board = clipboard } = {}) {
   handle('git:info', gitInfo);
 }
 
-module.exports = { installFiles, searchFiles, thumbnail, picture, webPage, copyPicture, openFile, opensSafely, isBundle };
+module.exports = { installFiles, blockedShare, filesIn, searchFiles, thumbnail, picture, webPage, copyPicture, openFile, opensSafely, isBundle };

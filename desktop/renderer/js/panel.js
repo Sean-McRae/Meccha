@@ -28,6 +28,8 @@ import { looking } from './look.js';
 import { wordsOf } from './chat/words.js';
 import { openLook } from './look-view.js';
 import { revealHidden } from './composer/ask-rules.js';
+import { filesView } from './files-view.js';
+import { madeIn, showFile } from './made.js';
 
 const MIN = 300;
 const MAX = 640;
@@ -35,6 +37,7 @@ const OUTPUT_MOST = 40000; // characters of a command's output drawn at once
 
 let ui = null;
 let open = false;
+let side = 'activity'; // or 'files'
 let signature = null;
 let drawnChat = null;
 let timer = null;
@@ -130,8 +133,9 @@ const KINDS = {
     ],
     tip: (f) => f.path,
     body: fileBody,
-    tool: (f) => (f.kind === 'deleted' ? null : ['external-link', 'Open', () => openFile(f)]),
+    tool: (f) => (f.kind === 'deleted' ? null : ['eye', 'Preview', () => showFile(f.path)]),
     menu: (f) => [
+      { label: 'Preview', icon: 'eye', disabled: f.kind === 'deleted', run: () => showFile(f.path) },
       { label: 'Open', icon: 'external-link', disabled: f.kind === 'deleted', run: () => openFile(f) },
       { label: 'Show in folder', icon: 'folder-open', disabled: f.kind === 'deleted', run: () => reveal(f) },
       { separator: true },
@@ -651,6 +655,8 @@ function draw(force = false) {
   clearTimeout(timer);
   timer = null;
   if (!shown()) return;
+  drawSides();
+  if (side === 'files') return;
   const chat = currentChat();
   const messages = (chat && chat.messages) || [];
   const other = drawnChat !== chat;
@@ -718,6 +724,49 @@ function draw(force = false) {
   if (counting && !clock) clock = setInterval(tick, 1000);
   if (!counting) stopClock();
   tick(); // all of them at once: else one just drawn looks older than the one that started it
+}
+
+/** Which of its two sides is on the page, and how many files there are. */
+function drawSides() {
+  for (const [name, tab] of Object.entries(ui.tabs)) {
+    tab.setAttribute('aria-selected', String(name === side));
+    tab.tabIndex = name === side ? 0 : -1;
+  }
+  const { files } = madeIn(currentChat());
+  ui.tabs.files.textContent = files.length ? `Files ${files.length.toLocaleString('en-US')}` : 'Files';
+  ui.scroll.classList.toggle('hidden', side !== 'activity');
+  ui.files.el.classList.toggle('hidden', side !== 'files');
+}
+
+function turnTo(name) {
+  if (side === name) return;
+  if (side === 'activity') remembered(drawnChat).scroll = ui.scroll.scrollTop;
+  else {
+    ui.files.away();
+    widen(false);
+  }
+  side = name;
+  if (!shown()) return;
+  if (side === 'files') {
+    stopClock();
+    drawSides();
+    ui.files.draw();
+    if (ui.files.reads) widen(true);
+  } else {
+    draw(true);
+    ui.scroll.scrollTop = remembered().scroll;
+  }
+}
+
+/** Half the window, not more than stays readable beside it, for something to look at. */
+function widen(want) {
+  if (want && open && !isOverlay()) {
+    wide = true;
+    setWidth(Math.round(Math.max(prefs().panelWidth, window.innerWidth / 2)));
+  } else if (!want && wide) {
+    wide = false;
+    setWidth(clampWidth(prefs().panelWidth));
+  }
 }
 
 function tick() {
@@ -801,10 +850,12 @@ let returnFocus = null;
 let changedAt = 0;
 let wide = false; // half the window, for a picture; until the panel closes or is dragged
 
-function apply({ open: want, focus } = {}) {
+function apply({ open: want, focus, file, files } = {}) {
   changedAt = performance.now();
   const next = want === undefined ? true : !!want;
   const panel = $('panel');
+  if (next && (file || files)) turnTo('files');
+  else if (next && focus) turnTo('activity');
   if (next !== open) {
     open = next;
     if (open) returnFocus = document.activeElement;
@@ -813,14 +864,10 @@ function apply({ open: want, focus } = {}) {
     if (!open && (panel.contains(document.activeElement) || document.activeElement === document.body)) giveFocusBack();
   }
   // Watching needs room: half the window, not more than stays readable beside it.
-  if (open && focus && focus.wide && !isOverlay()) {
-    wide = true;
-    setWidth(Math.round(Math.max(prefs().panelWidth, window.innerWidth / 2)));
-  } else if (!open && wide) {
-    wide = false;
-    setWidth(clampWidth(prefs().panelWidth));
-  }
-  if (open) showFocus(focus);
+  if (open && focus && focus.wide) widen(true);
+  else if (!open) widen(false);
+  if (open && file) ui.files.show(file);
+  else if (open) showFocus(focus);
   cover();
 }
 
@@ -852,7 +899,8 @@ function show() {
   const visible = shown();
   if (visible === !panel.classList.contains('hidden')) return;
   if (!visible) {
-    remembered(drawnChat).scroll = ui.scroll.scrollTop;
+    if (side === 'activity') remembered(drawnChat).scroll = ui.scroll.scrollTop;
+    else ui.files.away();
     panel.classList.add('hidden');
     stopClock();
     cover();
@@ -862,6 +910,11 @@ function show() {
   // The room is made at once and only the panel moves: the conversation
   // finds its new width one time, not on every frame.
   cover();
+  if (side === 'files') {
+    drawSides();
+    ui.files.draw();
+    return;
+  }
   // Hidden, the list forgot its place; draw() is about to note it for the chat it showed.
   if (drawnChat && drawnChat !== currentChat()) ui.scroll.scrollTop = remembered(drawnChat).scroll;
   const place = remembered().scroll;
@@ -939,12 +992,24 @@ export function installPanel() {
     empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
   };
   ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
-  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.gap, ui.close), ui.scroll));
+  const tab = (name, words) => h('button.panel-tab', { type: 'button', role: 'tab', onclick: () => turnTo(name) }, words);
+  ui.tabs = { activity: tab('activity', 'Activity'), files: tab('files', 'Files') };
+  const turns = (ev) => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+    ev.preventDefault();
+    turnTo(side === 'files' ? 'activity' : 'files');
+    ui.tabs[side].focus();
+  };
+  ui.files = filesView({ wide: widen });
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('div.panel-tabs', { role: 'tablist', 'aria-label': 'What the panel shows', onkeydown: turns }, ui.tabs.activity, ui.tabs.files), ui.gap, ui.close), ui.scroll, ui.files.el));
+  drawSides();
   setWidth(clampWidth(prefs().panelWidth));
   installHandle();
 
   action({ id: 'panel.toggle', title: 'Show or hide activity', group: 'View', icon: 'panel-right', keys: 'mod+j', run: () => emit('panel', { open: !open }) });
   action({ id: 'panel.show', title: 'Show a part of the activity', group: 'View', hidden: true, run: (section, { wide: roomy = false } = {}) => emit('panel', { open: true, focus: { section: section === 'tasks' ? 'background' : section, wide: roomy } }) });
+
+  action({ id: 'files.show', title: 'Show the files Meccha made', group: 'View', icon: 'files', run: () => emit('panel', { open: true, files: true }) });
 
   // Links and copy buttons inside a helper's report.
   ui.scroll.addEventListener('click', (ev) => {
@@ -978,8 +1043,13 @@ export function installPanel() {
   on('live', (chatId) => chatId === (currentChat() || {}).id && drawSoon());
   on('words', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('web', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
-  on('chat', () => draw());
+  on('made', (chatId) => chatId === (currentChat() || {}).id && shown() && drawSides());
+  on('chat', () => {
+    draw();
+    if (shown() && side === 'files') ui.files.draw();
+  });
   on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('finished', ({ chatId }) => chatId === (currentChat() || {}).id && draw());
+  on('message', ({ chatId }) => side === 'files' && shown() && chatId === (currentChat() || {}).id && ui.files.follow());
   on('prefs', ({ key, value }) => key === 'panelWidth' && setWidth(clampWidth(value)));
 }

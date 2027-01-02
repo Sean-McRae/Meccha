@@ -78,7 +78,9 @@ async function web({ win, js, call, get, until, shot, check, wait, project, numb
   await shot('web-3-opened-row');
   await click('.work-step-picture');
   await wait(500);
-  check('the picture inside opens the file itself', opened.length === 1 && path.basename(opened[0]) === 'sea.png' && !(await js(`!!document.querySelector('dialog')`)), opened);
+  check('the picture inside leads to the file, beside the chat', (await until(`document.querySelector('.made-title').textContent === 'sea.png' && document.querySelector('.made-picture img').naturalWidth === 900`, 5000)) && !opened.length, await text('#panel'));
+  await call('emit', 'panel', { open: true, focus: {} });
+  await call('emit', 'panel', { open: false });
 
   await onTheWeb();
   shell.openPath = openPath;

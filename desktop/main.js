@@ -30,6 +30,7 @@ const { installSign, followWindow, signGone } = require('./main/sign.js');
 const { installMenu } = require('./main/menu.js');
 const { installStore, readPrefs, flushNow } = require('./main/store.js');
 const { installFiles } = require('./main/files.js');
+const { allowMedia, installMade } = require('./main/made.js');
 const { installProvider } = require('./main/provider.js');
 const { installSessions } = require('./main/sessions.js');
 const { installKept } = require('./main/kept.js');
@@ -88,6 +89,8 @@ function installApp() {
   handle('app:clipboardRead', () => board.readText());
 }
 
+allowMedia();
+
 async function start() {
   if (process.platform === 'win32') app.setAppUserModelId('com.meccha.desktop');
   if (playtest) await playtest.servers();
@@ -96,6 +99,7 @@ async function start() {
   installMenu();
   installStore();
   installFiles({ board: playtest ? playtest.clipboard : clipboard });
+  installMade();
   installProvider({ changed: () => chat.refresh() });
   installSessions();
   installKept();

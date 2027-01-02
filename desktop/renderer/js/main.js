@@ -16,6 +16,7 @@ import { installPalette } from './palette.js';
 import { installHome } from './home.js';
 import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
+import { installMade } from './made.js';
 import { installPanel } from './panel.js';
 import { installLook } from './look.js';
 import { installLookView } from './look-view.js';
@@ -73,6 +74,7 @@ async function init() {
   installCoreActions();
   installEngine();
   installLook();
+  installMade();
   installVoice();
   installOwn();
   installUpdates();

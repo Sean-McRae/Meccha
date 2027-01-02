@@ -27,6 +27,7 @@ const { jump } = require('./playtest-jump.js');
 const { secret } = require('./playtest-incognito.js');
 const { crew } = require('./playtest-crew.js');
 const { web } = require('./playtest-web.js');
+const { files } = require('./playtest-files.js');
 const { memory, clearing } = require('./playtest-memory.js');
 const { voice } = require('./playtest-voice.js');
 const { everly } = require('./playtest-everly.js');
@@ -278,6 +279,7 @@ async function run(win) {
     if (!realModel && part('incognito')) await secret({ ...t, standIn });
     if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && part('web')) await web({ ...t, standIn, configure: (more) => configure(scripted(), more) });
+    if (!realModel && !standIn && part('files')) await files(t);
     if (!realModel && part('everly')) await everly(t);
     if (!realModel && playtestPart === 'memory') await memory(t);
     if (!realModel && playtestPart === 'voice') await voice(t);

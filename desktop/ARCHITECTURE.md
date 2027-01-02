@@ -89,6 +89,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `talk` | `talk` (js/talk.js) | voice mode began, went on or ended |
 | `talk-levels` | `{ levels, voice }` | how loud the person and Meccha's own voice are, 0 to 1 |
+| `made` | chatId | the files of that chat are known, or others than before (made.js) |
+| `abilities` | the folder, or nothing for all | a skill, command, plugin or tool server came or went |
 | `talk-event` | `{ chatId, id, event }` | a `talk` line of docs/LIVE.md, for js/talk.js |
 | `talk-failed` | `{ message, lost }` | voice mode broke off; `lost`: what was heard and not sent |
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
@@ -296,6 +298,14 @@ sent as `{"type":"set","autonomy":…}`: the first line a new process reads, and
 once to one that runs. What the window shows is what the session answers in
 `state.autonomy`, for it may refuse. `result.account` (`did`, `decided`, `left`)
 is listed under the reply (`chat/account.js`).
+
+## The files Meccha made (`main/made.js`, `made.js`, `files-view.js`, `chat/file-names.js`)
+
+Nothing is recorded: the chat knows when Meccha worked and which paths it spoke of, and the
+disk knows when a file came into being. `files:made` walks the folder for what was made in those
+times (only folders that changed since are looked into; a new folder with more than 40 files is
+one row), `files:find` says where the names in a reply lead, `files:read` what is in one file.
+Videos, sound and PDFs reach the page through `meccha-media://`, an address for that one file.
 
 ## Who works for a chat (`crew.js`, `look.js`, `look-view.js`)
 

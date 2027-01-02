@@ -116,6 +116,10 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
     ][results.length] || [{ text: `WEB-DONE: ${results.at(-1).includes('opens at nine') ? 'at nine' : results.at(-1).slice(0, 600)}` }];
   }
   if (said('look it up')) return results.length ? [{ text: `LOOKED-UP: ${(results[0].match(/harbor\.example/g) || []).length} places` }] : [{ tool: 'WebSearch', input: { query: 'gate of the harbor on public holidays' } }];
+  if (said('files')) {
+    if (!results.length) return [{ tool: 'Write', input: { file_path: 'docs/STATE.md', content: '# How it stands\n\nThe tide is *in*.\n' } }, { tool: 'Bash', input: { command: 'node film.js', description: 'Make the film' } }];
+    return [{ text: 'FILES-MADE: all of it is in docs/STATE.md, the film is `out/clip.webm`, the rest lies in `out/`. There is no docs/NEVER.md.' }];
+  }
   if (said('pictures')) return results.length < 2 ? [{ tool: 'Read', input: { file_path: path.join(dir, ['sea.png', 'shore.png'][results.length]) } }] : [{ text: 'PICTURES-SEEN' }];
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('stream')) return [{ text: STREAM, pace: 12 }];

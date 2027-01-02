@@ -4,6 +4,8 @@ All notable changes to Meccha, newest first.
 
 ## v0.28.2 (2027-01-02)
 
+- **Files: everything Meccha made, and where it is.** The panel on the right has a second side: every report, picture, video, table and piece of code of the chat, by folder, also what commands and helpers left behind. A click shows it in the app, beside the chat: formatted text, code, pictures, PDFs, videos and sound, with *Open* and *Show in folder*. It works for chats from before, too.
+- **Names of files in a reply can be clicked**, folders as well, and under a reply stand the files it made.
 - **A new skill is a command at once.** Type `/` and its name as soon as Meccha has made it, also while it still works and in every other open chat. Before, the list was the one from before the reply, and the app kept an old copy for a minute more.
 - **Your own skills stand in the list a bare `/` opens**, the newest first and marked as skills. Before, you had to know the name.
 - **The chat says that there is a new skill.** It stands under the reply it was made in, and a click puts it in the message box.
