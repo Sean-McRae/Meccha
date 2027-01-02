@@ -582,7 +582,8 @@ its own.
   with a picture that is no older than the call, so what was done before it is
   in the one before, and the pointer is told before anything comes of it.
 - The hands are quicker than an eye. In the film, what they are about to do
-  waits until the sentence of the chapter is over, then the pointer goes there
+  waits until the sentence of the chapter has been heard for a second and a half, so that it is
+  seen while it is spoken of; then the pointer goes there
   (0.3 to 0.8 s) and its ring is seen, and only then comes the result, for 1.5 s
   at least. The thing that changed by it lights up for a second: things that
   changed apart are told apart, and the one nearest to where it was pressed is

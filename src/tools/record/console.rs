@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Between two looks.
-const APART: Duration = Duration::from_millis(66);
+const APART: Duration = Duration::from_millis(33);
 const GROUND: [u8; 3] = [30, 32, 38];
 const INK: [u8; 3] = [221, 224, 228];
 /// A command's output is shown in so many columns and rows.

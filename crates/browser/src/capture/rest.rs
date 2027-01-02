@@ -11,7 +11,7 @@
 //! taken of it at rest.
 
 use super::super::daemon_state::DaemonState;
-use super::super::session::{EvalOptions, Page};
+use super::super::session::{BrowserInstance, EvalOptions, Page};
 use super::still;
 use serde_json::Value;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -46,8 +46,8 @@ async fn say(page: &Page, on: u8) -> Option<Value> {
 /// The focused page, for as long as nothing is done with it.
 pub async fn rest(state: &Arc<DaemonState>) {
     let Some(inst) = state.instance().filter(|i| i.is_alive() && i.headless()) else { return };
-    // Someone follows the live picture.
-    if !super::super::stream::stream_state(state).cast.no_consumers() {
+    // Someone follows the live picture, or a film is made of it.
+    if inst.filmed() || !super::super::stream::stream_state(state).cast.no_consumers() {
         return;
     }
     let Some(target) = inst.focused_target() else { return };
@@ -91,6 +91,14 @@ pub(super) async fn lay(state: &Arc<DaemonState>, page: &Page) -> Result<(), Str
 pub(crate) async fn raise(state: &Arc<DaemonState>, page: &Page) {
     state.ext::<Rests>().asked.lock().await.retain(|(p, _)| p.target_id() != page.target_id());
     let _ = say(page, 0).await;
+}
+
+/// A film begins of a page: what was only put to rest between two calls goes
+/// on. One that is played on its own clock waits for the next step as before.
+pub async fn filmed(inst: Arc<BrowserInstance>, target: String) {
+    let Ok(page) = inst.page(&target).await else { return };
+    let js = format!("((t) => t && !t.played ? {}(0) : 0)(window[Symbol.for('meccha.time')])", *REST_JS);
+    let _ = tokio::time::timeout(PATIENCE, page.evaluate(&js)).await;
 }
 
 /// Until the focused page is at rest, if it was put there just now.

@@ -39,7 +39,7 @@ pub fn tool_def() -> ToolDef {
         "Films whatever is to be seen on this computer while you work there with your other tools: a walkthrough, a how-to, or proof of what happened. It goes on beside your work until end.\n\
          begin starts it: of says what, to is the .mp4 file. Open everything and try the steps first, so that the film shows only what it is about. chapter before each step: title names it, say is a sentence that is spoken over it, in the language of the text; with captions the title stands under the picture too. Then do the step; a chapter lasts as long as its sentence or its caption needs, and you never wait for it. end finishes the file.\n\
          of can change at any moment, with a chapter or with show in the middle of one, also to a window that opened just now, and back. A list shows several side by side.\n\
-         What you do in a chapter is shown after its sentence, and the pointer goes there first. close brings one place near, marks point at things as Mark does, until the next chapter or show: use them wherever a viewer would have to search. Where the result stands somewhere else, show that.\n\
+         What you do in a chapter is shown while its sentence is spoken, in the order you do it, and the pointer goes there first; where the sentence is longer, the result stays until it is over. close brings one place near, marks point at things as Mark does, until the next chapter or show: use them wherever a viewer would have to search. Where the result stands somewhere else, show that.\n\
          While nothing changes the film stands still after two seconds: your thinking is not in it. real_time leaves nothing out and puts nothing in, for proof and where time itself matters.\n\
          Choose what serves the film: one window, or the whole desktop and all on it. Tokens and names are in the film: look at it with Watch before you hand it on. For others, cover writes a second film with solid black in the places you say (film, to, hide); titles, captions and spoken words are not covered by that.\n\
          It is without the computer's own sound unless sound is true: begin with that where what is heard matters. Then everything this computer plays is in it, whichever program it comes from, so also music or a call of the person's; it is quieter while a sentence is spoken, and silent where the film waits for one. As long as something sounds, nothing is left out.",
@@ -422,7 +422,7 @@ fn told(shown: &str, done: &Done, voices: &[String]) -> String {
         }
     }
     if done.left_out >= 1.0 {
-        out += &format!("\nNot in it: {:.0} s in which nothing changed.", done.left_out);
+        out += &format!("\nNot in it: {:.0} s in which nothing changed (a standstill lasts two seconds in a film; real_time keeps all of it).", done.left_out);
     }
     if done.held >= 1.0 {
         out += &format!("\nFor {:.0} s of it the last picture stands, until a chapter had its time.", done.held);
@@ -491,7 +491,7 @@ fn chapter(film: &Recording, mut step: Step, of: Option<Looking>, say: Option<&s
     match say.map(voice) {
         None => {}
         Some(Ok(said)) => {
-            note = format!(" Its sentence takes {:.0} s, and the film waits for it by itself: do the step now.", said.sound.len() as f64 / f64::from(said.rate));
+            note = format!(" Its sentence takes {:.0} s: do the step now, it is seen while that is spoken, and the next chapter waits for the end of it by itself.", said.sound.len() as f64 / f64::from(said.rate));
             (step.sound, by) = (Some((said.rate, said.sound)), Some(said.by));
         }
         // The film is worth having without it.

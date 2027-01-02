@@ -4,9 +4,9 @@
 //! The film has a clock of its own. It stands still while nothing can be seen
 //! and, after a moment, while nothing changes: whoever shows something thinks
 //! in between. It goes on with the last picture where a sentence takes longer
-//! than what is shown. The hands are quicker than an eye: what is about to
-//! happen waits, in the film, until the sentence is over and the pointer has
-//! gone there. A chapter can be shown close, and with marks on it.
+//! than what is shown. What is done is seen while it is spoken of: the hands are
+//! quicker than an eye, so it waits, in the film, until the sentence has begun
+//! to say what it is about and the pointer has gone there. A chapter can be shown close, and with marks on it.
 //!
 //! What it shows can change at any moment ([`Recording::shows`]): the new source
 //! is opened beside the film, and takes over with its first picture. Several
@@ -47,6 +47,8 @@ pub const STILL: f64 = 2.0;
 const FIRST: Duration = Duration::from_secs(15);
 /// Samples in a second of the sound.
 const SOUND: u32 = 24_000;
+/// So much of a sentence is heard before what it speaks of begins.
+const LEADS: f64 = 1.5;
 /// Between two sentences.
 const BREATH: f64 = 0.3;
 /// The film ends no sooner than this after its last picture came.
@@ -326,7 +328,7 @@ impl Several {
 impl Views for Several {
     fn next(&mut self) -> Look {
         /// Between two pictures: as often as a film takes one.
-        const APART: Duration = Duration::from_millis(60);
+        const APART: Duration = Duration::from_millis(33);
         std::thread::sleep(APART);
         let mut new = std::mem::take(&mut self.first);
         for one in self.ones.iter_mut().filter(|one| one.gone.is_none()) {
@@ -779,7 +781,7 @@ impl Making {
         self.still.is_some()
     }
 
-    /// Something is about to be done: first the sentence is over, and the
+    /// Something is about to be done: first the sentence has begun, and the
     /// picture is as close as it will be.
     fn waits(&mut self) -> Result<(), String> {
         if self.puts_in() {
@@ -988,8 +990,9 @@ impl Making {
         self.acts_from = at;
         if let Some((rate, samples)) = step.sound.as_ref().filter(|(rate, samples)| *rate > 0 && !samples.is_empty()) {
             let samples = to_rate(samples, *rate);
-            self.acts_from = at + samples.len() as f64 / f64::from(SOUND);
-            self.speaks_until = self.speaks_until.max(self.acts_from + BREATH);
+            let long = samples.len() as f64 / f64::from(SOUND);
+            self.acts_from = at + long.min(LEADS);
+            self.speaks_until = self.speaks_until.max(at + long + BREATH);
             self.spoken.push(((at * f64::from(SOUND)).round() as u64, samples));
         }
         let times = self.goes_to(shows, now);
@@ -2027,25 +2030,26 @@ mod tests {
         let path = dir.join("played.mp4");
         let from = Instant::now();
         let now = move || from.elapsed().as_secs_f64();
-        let on = |at: f64| (4.0..7.0).contains(&at);
+        let on = |at: f64| (3.5..6.5).contains(&at);
         let source = drawn(move |_| { let at = now(); Look::New(Instant::now(), page(640, 360, 100, if on(at) { GREEN } else { RED })) });
         let film = Recording::begin_in((0, 0), &path, source, plays(from, on), Some(STILL), false).unwrap();
         assert_eq!(film.unheard(), None);
         let began = now();
         let says = |seconds: usize| Some((16_000, (0..16_000 * seconds).map(|n| (n as f32 * 300.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.4).collect::<Vec<f32>>()));
-        // Its sentence takes longer than it takes until something is done.
-        film.chapter(Step { sound: says(4), ..step("First") }).unwrap();
-        std::thread::sleep(Duration::from_secs_f64(3.5 - now()));
+        // Something is done before its sentence has said what.
+        std::thread::sleep(Duration::from_secs_f64(2.5 - now()));
+        let first = film.chapter(Step { sound: says(2), ..step("First") }).unwrap().at;
+        std::thread::sleep(Duration::from_secs_f64(3.0 - now()));
         film.acts();
-        std::thread::sleep(Duration::from_secs_f64(5.5 - now()));
+        std::thread::sleep(Duration::from_secs_f64(5.0 - now()));
         let second = film.chapter(Step { sound: says(1), ..step("Second") }).unwrap().at;
-        std::thread::sleep(Duration::from_secs_f64(7.6 - now()));
+        std::thread::sleep(Duration::from_secs_f64(7.1 - now()));
         let done = film.end().unwrap();
         let (tone, voice) = (pitch(&path, 1000.0), pitch(&path, 300.0));
         let (all, sound) = (heard_at(&tone), done.sound.clone().unwrap());
-        println!("began at {began:.2}, second at {second:.2}, heard {all:?}, spoken {:?}, {done:?}", heard_at(&voice));
+        println!("began at {began:.2}, first at {first:.2}, second at {second:.2}, heard {all:?}, spoken {:?}, {done:?}", heard_at(&voice));
         let begins = all[0].0;
-        assert!(begins > 4.3 && begins < 4.9, "after the sentence, as what was done: {begins}");
+        assert!((first + LEADS + 0.3..first + LEADS + 0.9).contains(&begins), "after the beginning of the sentence, as what was done: {first} {begins}");
         assert!(near(color(&path, begins - 0.15, 140, 80), RED) && near(color(&path, begins + 0.15, 140, 80), GREEN), "picture and sound begin together");
         // All three seconds of it, and how loud: under a voice a quarter.
         let long: f64 = all.iter().map(|(from, until)| until - from).sum();
@@ -2266,10 +2270,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // The hands do it a moment after the chapter was called for, while its
-    // sentence takes two seconds.
+    // The hands do it a moment after the chapter was called for, and its
+    // sentence takes three seconds.
     #[test]
-    fn what_is_done_is_seen_after_the_sentence_and_after_the_pointer_went_there() {
+    fn what_is_done_is_seen_while_it_is_spoken_of_and_after_the_pointer_went_there() {
         let Some(dir) = folder("after") else { return };
         let path = dir.join("after.mp4");
         let done_it = Arc::new(AtomicBool::new(false));
@@ -2279,7 +2283,7 @@ mod tests {
             now.pixels_mut().filter(|p| p.0 == [240; 3]).for_each(|p| p.0 = [90; 3]);
             Look::New(Instant::now(), now)
         }), Some(STILL), false).unwrap();
-        let tone: Vec<f32> = (0..32_000).map(|n| (n as f32 * 0.17).sin() * 0.5).collect();
+        let tone: Vec<f32> = (0..48_000).map(|n| (n as f32 * 0.17).sin() * 0.5).collect();
         let begun = film.chapter(Step { sound: Some((16_000, tone)), ..step("Press it") }).unwrap().at;
         film.pointer(520, 90, false);
         done_it.store(true, Ordering::SeqCst);
@@ -2291,11 +2295,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         let done = film.end().unwrap();
         println!("{begun} {next} {done:?}");
-        assert!(next >= begun + 2.0 + GOES + RING_BEFORE + RESULT && next < begun + 6.5, "{begun} {next}");
+        assert!(next >= begun + 3.0 + BREATH && next >= begun + LEADS + GOES + RING_BEFORE + RESULT && next < begun + 6.0, "{begun} {next}");
         let square = |second: f64| color(&path, second, 570, 50);
-        assert!(near(square(begun + 1.9), [220, 30, 30]) && near(square(next - 0.1), [30, 160, 30]), "{:?} {:?}", square(begun + 1.9), square(next - 0.1));
+        assert!(near(square(begun + LEADS - 0.1), [220, 30, 30]) && near(square(next - 0.1), [30, 160, 30]), "{:?} {:?}", square(begun + LEADS - 0.1), square(next - 0.1));
         // It lights up first.
-        let light = square(begun + 2.0 + GOES + GOES_FAR + RING_BEFORE + 0.1);
+        let light = square(begun + LEADS + GOES + GOES_FAR + RING_BEFORE + 0.1);
         assert!(!near(light, [220, 30, 30]) && !near(light, [30, 160, 30]), "{light:?}");
         // Inside the arrow, a little below its tip: it stays, then it goes.
         let white = |second: f64, x: u32, y: u32| color(&path, second, x + 3, y + 8).iter().all(|c| *c > 200);

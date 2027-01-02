@@ -525,6 +525,8 @@ pub struct BrowserInstance {
     process: Arc<ProcessState>,
     stderr: StderrTail,
     shut_down: Mutex<bool>,
+    /// How many films are being made of its pages.
+    films: std::sync::atomic::AtomicUsize,
     bus: EventTx,
     focused: Mutex<Option<String>>,
     /// The tabs that had the focus before, the last one at the end.
@@ -729,6 +731,7 @@ impl BrowserInstance {
             process,
             stderr: spawned.stderr,
             shut_down: Mutex::new(false),
+            films: Default::default(),
             bus,
             focused: Mutex::new(None),
             earlier: Mutex::default(),
@@ -944,6 +947,15 @@ impl BrowserInstance {
     }
     pub fn headless(&self) -> bool {
         self.headless
+    }
+    /// A film is made of its pages for as long as this is kept: somebody looks
+    /// at them, also between two calls.
+    pub fn film(self: &Arc<Self>) -> Filming {
+        self.films.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Filming(self.clone())
+    }
+    pub(crate) fn filmed(&self) -> bool {
+        self.films.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
     /// The cursor drawn over the window, that of the agent whose turn it is;
@@ -1299,6 +1311,15 @@ impl BrowserInstance {
         } else {
             e
         }
+    }
+}
+
+/// See [`BrowserInstance::film`].
+pub struct Filming(Arc<BrowserInstance>);
+
+impl Drop for Filming {
+    fn drop(&mut self) {
+        self.0.films.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

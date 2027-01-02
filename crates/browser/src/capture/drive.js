@@ -3,7 +3,7 @@
   if (w[D]) return true;
   if (!h || !h.resting || !t || t.at === null) return false;
   const EACH = 1000 / 30, real = t.now, undo = [], put = (o, k, v) => { const was = Object.getOwnPropertyDescriptor(o, k); Object.defineProperty(o, k, { ...was, value: v }); undo.push(() => { if (o[k] === v) Object.defineProperty(o, k, was); }); };
-  let goal = t.at, ahead = 0, asked = 0;
+  let goal = t.at, ahead = 0, asked = 0; t.played = true;
   // Code that asks again and again waits for the clock: for it, by the count of its questions, it goes on.
   t.ask = () => { if (++asked > 100) ahead += 0.1; return t.at + ahead; };
   const Day = w.Date, day = Day.now() - t.at, today = () => Math.floor(day + t.ask());

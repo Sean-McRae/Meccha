@@ -1804,6 +1804,57 @@ async fn a_picture_of_a_page_knows_its_words_and_where_they_are() {
     a.stop().await;
 }
 
+// The last of several quick changes is the one that stays: it is in the film,
+// also where whoever makes it is slow to take the pictures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_of_a_page_ends_up_with_what_the_page_shows() {
+    let Some(a) = Agent::on(&[("/", "<body style='background:#000'>")]).await else { return };
+    a.go("/").await;
+    let inst = a.hub.state().instance().expect("a browser");
+    let front = inst.clone();
+    let opens = crate::tools::record::page::opens(inst.clone(), move || front.focused_target());
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(([255u8; 3], std::time::Instant::now())));
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tells, ends) = (shown.clone(), over.clone());
+    let film = std::thread::spawn(move || {
+        let mut views = opens().unwrap();
+        while !ends.load(std::sync::atomic::Ordering::Relaxed) {
+            let (at, image) = match views.next() {
+                meccha_watch::stream::Look::New(at, image) => (at, Some(image)),
+                meccha_watch::stream::Look::Same(at) => (at, None),
+                _ => continue,
+            };
+            let mut shown = tells.lock().unwrap();
+            shown.1 = at;
+            if let Some(image) = image {
+                shown.0 = image.get_pixel(image.width() / 2, image.height() / 2).0;
+            }
+            drop(shown);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+    for last in [[200u8, 0, 0], [0, 200, 0], [0, 0, 200], [200, 200, 0], [0, 200, 200]] {
+        let [r, g, b] = last;
+        a.js(&format!("(() => {{ let n = 0; const f = () => {{ document.body.style.background = ++n < 7 ? `rgb(${{n * 20}},${{n * 20}},${{n * 20}})` : 'rgb({r},{g},{b})'; n < 7 && requestAnimationFrame(f); }}; requestAnimationFrame(f); return 1; }})()")).await;
+        // All of it is done by then, and what is known of the page from then on is that.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let done = std::time::Instant::now();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let (now, at) = *shown.lock().unwrap();
+            if at >= done {
+                assert!(now.iter().zip(last).all(|(a, b)| a.abs_diff(b) < 20), "the page shows {last:?}, the film {now:?}");
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "nothing is known of the page any more");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::task::block_in_place(|| film.join()).unwrap();
+    a.stop().await;
+}
+
 // A film of the page needs no window: it is what the browser draws, and it
 // goes along when the agent goes to another tab.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

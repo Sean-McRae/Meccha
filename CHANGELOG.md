@@ -2,6 +2,13 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.4 (2027-01-02)
+
+- **A recording shows a step while it is spoken of.** Until now the sentence came first, over a picture that stood still, and the step only after it. Meccha took its own film for a failed one and made it again, up to five times.
+- **A film of a web page shows what the page shows.** Where a page changed several times in a moment, the last change could be missing, and the film then stood on an old picture until something else moved. A page that has come to rest is now looked at once more, and a film does not end before what was done last is in it.
+- **What moves by itself on a page goes on moving in a film of it.** In a browser without a window, a page of this computer stood still between two steps of Meccha, and so did the film.
+- **30 pictures a second for these too**: web pages, command lines and several things side by side were still filmed with 15.
+
 ## v0.28.3 (2027-01-02)
 
 Long work goes straighter to what you asked for, whatever it is about.
