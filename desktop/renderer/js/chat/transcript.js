@@ -24,7 +24,7 @@ import { giveWay } from './diff.js';
 import { worksElsewhere } from '../sessions.js';
 import { foxDoes, workLine } from './working.js';
 import { aloudButton } from '../aloud.js';
-import { isEcho, isPlain, simplerWords } from './describe.js';
+import { answerText, isEcho, isPlain, simplerWords } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
@@ -147,8 +147,6 @@ function userView(msg, chat) {
 }
 
 // ── What Meccha answered ─────────────────────────────────────────────────
-
-const replyText = (msg) => (msg.blocks || []).filter((b, i, all) => b.type === 'text' && !isEcho(all, i)).map((b) => b.text.trim()).filter(Boolean).join('\n\n');
 
 /** How the person wants to see what the model thinks: not at all, behind a line, or open. */
 export const thoughts = () => ({ thinking: prefs().showThinking, open: prefs().openThoughts });
@@ -395,7 +393,7 @@ function replyView(msg, chat) {
       if (key === endKey) return;
       endKey = key;
       footKey = '';
-      const text = replyText(msg);
+      const text = answerText(msg);
       const nods = fox && last && !msg.stopped && !msg.error && !msg.failure;
       if (nods) fox.does('done');
       keepFocus(el, () => {
@@ -403,7 +401,7 @@ function replyView(msg, chat) {
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
         foot.classList.toggle('ended', !!nods);
-        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !isPlain(text) && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy the answer' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !isPlain(text) && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -416,7 +414,7 @@ function replyView(msg, chat) {
 
 /** The answer once more in simpler words, below. The first one stays: it may be needed again. */
 async function saySimpler(chat, msg) {
-  const res = await engine.send(simplerWords(isLast(msg) ? '' : replyText({ blocks: msg.blocks.filter((b, i, all) => b.type === 'text' && b.text.trim() && !isEcho(all, i)).slice(-1) })), { chatId: chat.id, plain: true });
+  const res = await engine.send(simplerWords(isLast(msg) ? '' : answerText(msg)), { chatId: chat.id, plain: true });
   if (res.error) toast(res.error, { tone: 'error' });
 }
 
@@ -1116,19 +1114,19 @@ export function installTranscript() {
     title: 'Say the last answer simpler',
     group: 'Chat',
     icon: 'message-square',
-    when: () => !!shown && !shown.helper && !engine.isRunning(shown.id) && !worksElsewhere(shown) && !!shown.messages.length && !!replyText(shown.messages.at(-1)),
+    when: () => !!shown && !shown.helper && !engine.isRunning(shown.id) && !worksElsewhere(shown) && !!shown.messages.length && !!answerText(shown.messages.at(-1)),
     run: () => saySimpler(shown, shown.messages.at(-1)),
   });
   action({
     id: 'reply.copy',
-    title: 'Copy the last reply',
+    title: 'Copy the last answer',
     group: 'Chat',
     icon: 'copy',
-    when: () => !!shown && shown.messages.some((m) => m.role === 'assistant' && replyText(m)),
+    when: () => !!shown && shown.messages.some((m) => m.role === 'assistant' && answerText(m)),
     run: () => {
-      const last = [...shown.messages].reverse().find((m) => m.role === 'assistant' && replyText(m));
-      window.meccha.clipboardWrite(replyText(last));
-      toast('Reply copied', { tone: 'ok' });
+      const last = [...shown.messages].reverse().find((m) => m.role === 'assistant' && answerText(m));
+      window.meccha.clipboardWrite(answerText(last));
+      toast('Answer copied', { tone: 'ok' });
     },
   });
 
@@ -1181,7 +1179,7 @@ export function installTranscript() {
       spoken.textContent = `${msg.ok === false ? 'The command failed.' : 'The command is done.'} ${said}`;
       return;
     }
-    const text = replyText(msg);
+    const text = answerText(msg);
     spoken.textContent = msg.stopped ? 'The reply was stopped.' : text ? `Meccha replied: ${plainText(text).slice(0, 1200)}` : 'The reply failed.';
   });
 }

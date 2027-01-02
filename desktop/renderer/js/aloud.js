@@ -11,6 +11,7 @@ import { icon } from './ui/icon.js';
 import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
 import { renderMarkdown } from './chat/markdown.js';
+import { answerBlocks } from './chat/describe.js';
 import { pieces, placeOf } from './aloud/pieces.js';
 import { SPEEDS, readyVoices, voiceFor, speak, hush, hold, goOn } from './aloud/voices.js';
 import { own, offerOnce, setOwn, speakOwn, hushOwn, holdOwn, goOnOwn } from './aloud/own.js';
@@ -196,7 +197,7 @@ function trouble(res, all, voices) {
   return { text: `This computer has no ${missingFrom(all, [])} voice. Add one in the settings of the system, under language or speech.`, tone: 'error' };
 }
 
-/** Read a reply; the same again stops it. */
+/** Read what a reply ends with, its answer; the same again stops it. */
 export function readReply(msg) {
   if (aloud.on && aloud.what === msg) {
     stopReading();
@@ -204,9 +205,10 @@ export function readReply(msg) {
   }
   const find = () => {
     const el = shownIn.get(msg)?.deref();
-    const there = pieces(el ? el.querySelectorAll('.reply-body > .md') : []);
+    const answer = answerBlocks(msg);
+    const there = pieces(el && answer.length ? [...el.querySelectorAll('.reply-body > .md')].slice(-answer.length) : []);
     // Far off the screen a reply is not built: read it all the same.
-    return there.blocks.length ? there : pieces(msg.blocks.filter((b) => b.type === 'text').map((b) => renderMarkdown(b.text)));
+    return there.blocks.length ? there : pieces(answer.map((b) => renderMarkdown(b.text)));
   };
   read({ find, what: msg });
 }
@@ -227,7 +229,7 @@ export function readMarked() {
   if (now) read({ find: () => pieces([now.root], now.range), chosen: true });
 }
 
-const lastReply = () => ((currentChat() || {}).messages || []).findLast((m) => m.role === 'assistant' && m.done !== false && (m.blocks || []).some((b) => b.type === 'text' && b.text.trim()));
+const lastReply = () => ((currentChat() || {}).messages || []).findLast((m) => m.role === 'assistant' && m.done !== false && answerBlocks(m).length);
 
 /** What is marked, else the last reply; while something is read, silence. */
 function readOrStop() {
@@ -339,5 +341,5 @@ export function installAloud() {
   // Whoever begins to speak is not talked over.
   on('voice', () => voice.active && stopReading());
   window.addEventListener('beforeunload', hush);
-  action({ id: 'aloud.read', title: 'Read aloud what is marked, or the last reply', group: 'Chat', icon: 'volume-2', keys: 'mod+shift+l', when: () => aloud.on || !!marked() || !!lastReply(), run: readOrStop });
+  action({ id: 'aloud.read', title: 'Read aloud what is marked, or the last answer', group: 'Chat', icon: 'volume-2', keys: 'mod+shift+l', when: () => aloud.on || !!marked() || !!lastReply(), run: readOrStop });
 }

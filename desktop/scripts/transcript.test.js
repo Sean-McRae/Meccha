@@ -32,6 +32,20 @@ test('an answer that only repeats the one before, or says only OK, is not shown'
   assert.deepEqual(seen([text('OK'), { ...tool('Bash', { command: 'ls' }), id: 't' }, text('OK')]), ['OK', 'OK']);
 });
 
+test('the answer is what a reply ends with, not what it said on the way', async () => {
+  const { answerText } = await import('../renderer/js/chat/describe.js');
+  const text = (words) => ({ type: 'text', text: words });
+  const step = tool('Bash', { command: 'ls' });
+  const think = { type: 'thinking', text: 'Is it all there?' };
+  const of = (...blocks) => answerText({ blocks });
+  assert.equal(of(text('I look first.'), step, text('Found it.'), step, text('Done: 3 files.\n')), 'Done: 3 files.');
+  assert.equal(of(text('I look first.'), step, text('Done.'), think, text('One is missing.')), 'Done.\n\nOne is missing.', 'a thought in the middle of it does not part it');
+  assert.equal(of(text('Done: 3 files.'), think, text('OK')), 'Done: 3 files.', 'what only repeats it is no answer');
+  assert.equal(of(text('I look first.'), step, text('Done: 3 files.'), step), 'Done: 3 files.', 'a step after it does not hide it');
+  assert.equal(of(text('Shall I?'), { type: 'user', text: 'Yes' }, text('Done.')), 'Done.');
+  assert.deepEqual([of(step), answerText({}), answerText(null)], ['', '', '']);
+});
+
 test('an answer is asked for again in simpler words, the last one or an earlier one', async () => {
   const { isPlain, simplerWords } = await import('../renderer/js/chat/describe.js');
   assert.deepEqual(['Yes, it is done.', 'Run `git rebase`.', 'It is so. '.repeat(40)].map(isPlain), [true, false, false]);

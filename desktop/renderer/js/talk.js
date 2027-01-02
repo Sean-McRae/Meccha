@@ -18,6 +18,8 @@ export const talkChat = () => (talk.on && state.chats[talk.chatId]) || null;
 /** It is that of the chat on the screen. */
 export const talksHere = () => talk.on && (currentChat() || {}).id === talk.chatId;
 
+let ended = ''; // the one they ended last
+
 /** Begin a talk in the chat on the screen, or bring back the one that runs. Answers an error text or null. */
 export async function startTalk() {
   if (talk.on) {
@@ -33,7 +35,8 @@ export async function startTalk() {
   Object.assign(talk, NONE, { on: true, id, chatId: chat.id, state: 'preparing', hands: prefs().talkHands === 'key' ? 'key' : 'free' });
   changed();
   const res = await toSession('liveTalk', chat, { talk: id, do: 'start', hands: talk.hands });
-  if (!res.error) return null;
+  // Ended meanwhile, by them: nothing to tell.
+  if (!res.error || ended === id) return null;
   if (talk.id === id) over();
   return (res.failure && `${res.failure.title}. ${res.failure.detail}`) || res.error;
 }
@@ -54,8 +57,13 @@ export function holdTalk(down) {
 export function tellTalk(word) {
   if (!talk.on) return;
   const { id, chatId } = talk;
-  const none = () => talk.id === id && word === 'stop' && over();
-  Promise.resolve(window.meccha.liveTalk({ chat: chatId, talk: id, do: word })).then((res) => (!res || res.error) && none(), none);
+  // Their end is the end, at once and whatever the session is at: the main
+  // process sees to it that the microphone closes (main/chat.js, `endTalk`).
+  if (word === 'stop') {
+    ended = id;
+    over();
+  }
+  Promise.resolve(window.meccha.liveTalk({ chat: chatId, talk: id, do: word })).catch(() => {});
 }
 
 export function showLarge(large) {

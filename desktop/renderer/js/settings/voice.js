@@ -284,7 +284,7 @@ export default {
     if (downloading()) drawProgress();
     else check();
 
-    const keys = [['Start and stop speaking', 'composer.voice'], ['Voice mode', 'talk.start'], ['Read aloud what is marked, or the last reply', 'aloud.read']].map(([label, id]) => [label, (getAction(id) || {}).keys]).filter(([, k]) => k);
+    const keys = [['Start and stop speaking', 'composer.voice'], ['Voice mode', 'talk.start'], ['Read aloud what is marked, or the last answer', 'aloud.read']].map(([label, id]) => [label, (getAction(id) || {}).keys]).filter(([, k]) => k);
     return [
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
       section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem,

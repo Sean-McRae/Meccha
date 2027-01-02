@@ -49,11 +49,13 @@ pub struct OwnVoice {
     since: AtomicU32,
     /// Somebody may be speaking: it is to be quieter.
     soft: AtomicBool,
+    /// Until when the sound that says "ready" may be heard.
+    rings: Mutex<Option<Instant>>,
 }
 
 impl Default for OwnVoice {
     fn default() -> OwnVoice {
-        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0), since: AtomicU32::new(0), soft: AtomicBool::new(false) }
+        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0), since: AtomicU32::new(0), soft: AtomicBool::new(false), rings: Mutex::default() }
     }
 }
 
@@ -178,6 +180,17 @@ impl OwnVoice {
 
     fn last(&self) -> Option<(Instant, Instant)> {
         *self.heard.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A sound of its own that is no voice goes to the loudspeaker now, for so
+    /// long. It hides nobody: who speaks is heard beside it.
+    pub fn rings_for(&self, time: Duration) {
+        *self.rings.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + time + Duration::from_millis(u64::from(AHEAD)) + ECHO * 2);
+    }
+
+    /// Whether what this computer plays now may be that sound.
+    pub(crate) fn rings(&self) -> bool {
+        self.rings.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|until| Instant::now() < until)
     }
 
     /// Whether the microphone may hear it now.

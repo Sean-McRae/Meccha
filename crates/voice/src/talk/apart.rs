@@ -1195,6 +1195,23 @@ mod tests {
         faults
     }
 
+    /// It would be a word of theirs, sent to the agent.
+    #[test]
+    fn the_sound_that_says_ready_is_no_word_in_every_room() {
+        let Ok(crate::Scribe { mut detector, .. }) = crate::Voice::new().scribe(None) else { return println!("not run: no detector") };
+        let ready = Resampler::new(crate::play::READY_RATE).push(&crate::play::ready());
+        for hall in HALLS {
+            // Alone, in the silence before and after it.
+            let mut hears = hall.begins(&ready);
+            hears.given(&ready);
+            hears.given(&[0.0; 2 * RATE]);
+            let sound: Vec<f32> = (0..2 * RATE).map(|n| n.checked_sub(RATE / 2).map_or(0.0, |n| hears.at(n))).collect();
+            let most = sound.chunks_exact(crate::vad::FRAME).map(|frame| detector(frame)).fold(0.0_f32, f32::max);
+            println!("{} ms late, as loud as {}: speech {most:.2}", hall.late, hall.loud);
+            assert!(most < crate::live::SPEECH, "{most}");
+        }
+    }
+
     /// Ten times a second beside everything else.
     #[test]
     fn it_takes_little_time() {

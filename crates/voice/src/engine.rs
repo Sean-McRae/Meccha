@@ -336,7 +336,7 @@ impl<P: Parts> Engine<P> {
                 apart.heeds = own.doubts() < DOUBTS && other.is_none() && theirs.is_none();
                 let clean = apart.hear(&new, own);
                 match beside {
-                    Beside::Sounds if !own.is_near_by(FADED) => other = Some(Instant::now()),
+                    Beside::Sounds if !own.is_near_by(FADED) && !own.rings() => other = Some(Instant::now()),
                     Beside::Silent if other.is_some_and(|at| at.elapsed() > SILENT) => other = None,
                     _ => {}
                 }
@@ -380,6 +380,7 @@ impl<P: Parts> Engine<P> {
                 _ if theirs.is_some() => None,
                 (true, _) => Some(Covered::OwnVoice),
                 (false, Beside::Sounds) if own.is_near() => Some(Covered::OwnVoice),
+                (false, Beside::Sounds) if own.rings() => None,
                 (false, Beside::Sounds) => Some(Covered::Loudspeaker),
                 _ => None,
             });

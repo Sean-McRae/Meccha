@@ -2153,6 +2153,26 @@ fn stop_stops_the_work_when_it_is_silent() {
     talk.end();
 }
 
+/// Whatever it is at: who wants it to end is not kept in it.
+#[test]
+fn it_ends_at_once_in_the_middle_of_work_and_the_work_goes_on() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "sleep 4; echo through >> done"})), text("It is done.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, FREE, "Write it down. [said] [pause:60]");
+    talk.of("said");
+    talk.0.until(|e| e["type"] == "assistant");
+    let click = Instant::now();
+    talk.end();
+    assert!(click.elapsed() < Duration::from_secs(2), "{:?}", click.elapsed());
+    // Ended twice, or one that never was: also an answer.
+    for id in ["t1", "never"] {
+        talk.0.send(json!({"type": "talk", "id": id, "do": "stop"}));
+        talk.0.until(|e| e["type"] == "talk" && e["id"] == id && e["event"]["type"] == "ended");
+    }
+    assert_eq!(talk.0.of("result")["subtype"], "success");
+    assert!(folders.work.path().join("done").exists());
+}
+
 #[test]
 fn written_words_silence_the_voice() {
     let (url, _) = model(vec![text("I am telling you a long story about all of the lamps in the shop on the corner, and who took each of them home."), text("Yes.")]);

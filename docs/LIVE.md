@@ -219,7 +219,7 @@ not beside a `dictate`: there is one microphone.
 
 | `event` | Meaning |
 | --- | --- |
-| `state`: `state` | `preparing`, `listening`, `hearing` (the person speaks), `thinking` (a turn runs), `speaking`, `muted` (the microphone is closed). In every other state but `preparing` it is open with `hands` `free` |
+| `state`: `state` | `preparing`, `listening`, `hearing` (the person speaks), `thinking` (a turn runs), `speaking`, `muted` (the microphone is closed). In every other state but `preparing` it is open with `hands` `free`. With the first state after `preparing` a short sound says that it listens |
 | `text`: `text` | What the person is saying now, as far as it was heard; it may still change. Empty once it is over |
 | `levels`: `levels`, `voice` | How loud the microphone was, as in `dictation`, and how loud Meccha's own voice is; 20 lines a second. None when the waveform is off |
 | `said`: `message`, `text` | They have finished. It goes on as the message with the id `message`, with its `turn`, `holding` and `steered` like one that was written |
@@ -231,7 +231,7 @@ not beside a `dictate`: there is one microphone.
 | `deaf`: `why`, `message` | Nothing the microphone hears counts now, and `message` says so in a few words: `why` is `speaks` (Meccha speaks itself, and could not find out within two seconds what that sounds like here) or `plays` (this computer plays something). `why` null: it counts again; a `message` is there when the last words were lost and are to be said again |
 | `needs_model`: `offer` | The end: the speech model is missing, as in `dictation` |
 | `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard and not sent |
-| `ended` | The end, by `stop` or with the session |
+| `ended` | The end, by `stop` or with the session. Also the answer to a `stop` for one that is over already |
 
 - They can speak while Meccha does. It knows its own voice sample by sample, works
   out what the room makes of it, and takes that away. When somebody else is left, it

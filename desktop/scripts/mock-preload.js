@@ -80,6 +80,7 @@ const speaks = {
   ...(scene.speaks || {}),
 };
 let talking = null; // voice mode: { chat, id }
+let talkHangs = false; // it does not answer its end
 let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, shown: 3.1e8 };
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
@@ -254,7 +255,8 @@ const live = {
       open(opts);
       talking = { chat: opts.chat, id: opts.talk };
       setTimeout(() => say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: 'listening' } }), 30);
-    } else if (opts.do === 'stop') say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'ended' } });
+    } else if (opts.do === 'stop' && talkHangs) return { ok: true };
+    else if (opts.do === 'stop') say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'ended' } });
     else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
     return { ok: true, full: true };
   },
@@ -565,10 +567,12 @@ contextBridge.exposeInMainWorld('meccha', {
 
 contextBridge.exposeInMainWorld('mock', {
   fire: (name, payload) => fire(name, payload),
+  on: (name, cb) => void on(name)(cb),
   say: (chat, ...lines) => say(chat, ...lines),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
   /** Answers too large to travel with the scene. */
   /** What happens in voice mode; { message, text } begins a turn with it as well. */
+  talkHangs: (now) => { talkHangs = now; },
   talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
   line: (event, chat = talking.chat) => say(chat, event),
   /** What the session of a chat says of itself from now on. */

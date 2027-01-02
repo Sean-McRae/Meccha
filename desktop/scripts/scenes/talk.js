@@ -75,6 +75,35 @@ module.exports = [
     },
   },
   {
+    // The large view is gone with the click, whatever is going on and whether the session answers or not.
+    name: 'talk-ends', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot }) {
+      const gone = `document.getElementById('talk').classList.contains('hidden') && document.querySelector('.talk-sign').classList.contains('hidden') && !document.querySelector('.fox-talks')`;
+      const begin = async () => {
+        await js(`window.__meccha.runAction('talk.start'); 1`);
+        await waitFor(`${text('.talk-state')} === 'Listening'`);
+      };
+      const end = () => js(`[...document.querySelectorAll('.talk-bar button')].find((b) => b.textContent === 'End').click(); 1`);
+      await begin();
+      await end();
+      await js(must('it is gone at once', gone));
+      await begin();
+      await talk(js, { type: 'said', message: 'said-1', text: QUESTION });
+      await line(js, { type: 'turn', id: 'said-1' });
+      await talk(js, { type: 'state', state: 'thinking' });
+      await js(`window.mock.talkHangs(true); 1`);
+      await end();
+      await js(must('also while it works and says nothing', gone));
+      await js(must('and the chat can be used', `!document.getElementById('chat-view').classList.contains('talks')`));
+      await wait(200);
+      await shot('1-over');
+      await js(`window.mock.talkHangs(false); 1`);
+      await begin();
+      await talk(js, { type: 'ended' });
+      await js(must('the end of the session ends it too', gone));
+    },
+  },
+  {
     name: 'talk-camera', state: base(), sessions, size: small,
     async run({ js, wait, waitFor, shot }) {
       const button = `document.querySelector('#talk .camera-btn')`;

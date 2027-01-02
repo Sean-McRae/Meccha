@@ -123,9 +123,11 @@ test('Esc at once reaches the program, also before it said that it listens', asy
   const { voice, startVoice, cancelVoice } = await load;
   calls.length = 0;
   const starting = startVoice();
+  const { id } = voice;
   cancelVoice();
   assert.deepEqual(calls, ['cancel']);
-  events({ id: voice.id, event: { type: 'cancelled', text: '' } });
+  assert.equal(voice.active, false, 'nothing is waited for');
+  events({ id, event: { type: 'state', state: 'listening' } });
   await starting;
   assert.equal(voice.active, false);
   assert.equal(voice.problem, null);

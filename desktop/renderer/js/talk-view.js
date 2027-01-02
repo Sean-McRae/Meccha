@@ -6,7 +6,7 @@ import { currentChat, openChat } from './state.js';
 import { on } from './bus.js';
 import { offerOnce } from './aloud/own.js';
 import { action } from './actions.js';
-import { isRunning, stop } from './chat/engine.js';
+import { isRunning, isStopping, stop } from './chat/engine.js';
 import { liveWords } from './chat/tools.js';
 import { viewEl } from './chat/view.js';
 import { screenOf } from './activity.js';
@@ -19,7 +19,7 @@ import { createWave } from './composer/wave.js';
 import { cameraButton, cameraSign } from './camera.js';
 import { createListenLine, createRecordLine, createWatchLine } from './composer/control-line.js';
 
-const STATES = { preparing: 'One moment', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
+const STATES = { preparing: 'Getting ready', listening: 'Listening', hearing: 'Listening to you', thinking: 'Working', speaking: 'Speaking', muted: 'Your microphone is off' };
 /** What is going on, in words. */
 const stateWords = () => (talk.hands === 'key' && talk.state === 'muted' ? 'Hold Space and speak' : talk.deaf === 'plays' && talk.state === 'listening' ? 'Not listening' : STATES[talk.state] || 'Voice mode');
 /** The same where there is no room for more. */
@@ -191,6 +191,7 @@ function build() {
   const camera = cameraButton(talkChat);
   const sees = cameraSign(talkChat);
   const halt = h('button.btn.quiet', { type: 'button', onclick: () => stop(talk.chatId) }, icon('square'), h('span', 'Stop the work'));
+  halt.words = halt.lastChild;
   const small = h('button.btn.quiet', { type: 'button', dataset: { keys: 'escape', tip: 'Read and write in the chat; the talk goes on', tipSide: 'top' }, onclick: () => showLarge(false) }, icon('minimize-2'), h('span', 'Show the chat'));
   const end = h('button.btn', { type: 'button', onclick: () => tellTalk('stop') }, icon('x'), h('span', 'End'));
   return {
@@ -214,12 +215,14 @@ export function installTalk() {
 
   const leave = () => {
     if (!ui) return;
-    fox.leaves();
-    root.replaceChildren();
-    ui = fox = question = view = null;
-    does = '';
+    // First of all out of their way, whatever goes wrong in tidying up.
     root.classList.add('hidden');
     $('chat-view').classList.remove('talks');
+    root.replaceChildren();
+    const gone = fox;
+    ui = fox = question = view = null;
+    does = '';
+    gone.leaves();
   };
 
   const enter = () => {
@@ -283,6 +286,9 @@ export function installTalk() {
     ui.camera.draw();
     ui.sees.draw();
     ui.halt.classList.toggle('hidden', !reply());
+    const stops = isStopping(talk.chatId);
+    ui.halt.disabled = stops;
+    set(ui.halt.words, stops ? 'Stopping…' : 'Stop the work');
     const quiet = talk.speaks;
     ui.fox.disabled = !quiet;
     ui.fox.setAttribute('aria-label', quiet ? 'Be quiet' : 'Meccha');

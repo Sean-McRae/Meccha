@@ -504,6 +504,64 @@ test('speaking is heard by the session of the chat, or by the one that starts fo
   assert.strictEqual(told('v4', 'cancelled').length, 1);
 });
 
+test('voice mode ends when they end it, whatever the session does', async () => {
+  const { timing } = live;
+  const patience = timing.talk;
+  timing.talk = 200;
+  script = () => [{ text: 'ok' }];
+  const talk = (id, word, chat = 'talks') => ask('live:talk', { chat, cwd: dir, mode: 'default', talk: id, do: word, hands: 'free' });
+  const told = (id, type, chat = 'talks') => events(chat, 'talk').filter((e) => e.id === id && e.event.type === type);
+  const begun = (id) => until(() => told(id, 'state').some((e) => e.event.state === 'listening'));
+  const { run } = await talk('t1', 'start');
+  await begun('t1');
+  // The next one right behind the end of the first: nothing is busy.
+  await Promise.all([talk('t1', 'stop'), talk('t2', 'start')]);
+  await begun('t2');
+  assert.strictEqual(told('t2', 'error').length, 0);
+  // A page that was loaded anew knows nothing of the one that runs.
+  await talk('t3', 'start');
+  await begun('t3');
+  assert.strictEqual(told('t2', 'ended').length, 1);
+  await talk('t3', 'stop');
+  await until(() => told('t3', 'ended').length === 1);
+  await wait(timing.talk + 100);
+  assert.deepStrictEqual(closed('talks'), [], 'one that ends is not put away');
+  // It says nothing any more: then its program ends, and the microphone with it.
+  await talk('t4-hangs', 'start');
+  await begun('t4-hangs');
+  await talk('t4-hangs', 'stop');
+  await until(() => closed('talks').length === 1);
+  assert.strictEqual(closed('talks')[0].run, run);
+  // And the chat goes on, in writing and speaking.
+  await talk('t5', 'start');
+  await begun('t5');
+  await talk('t5', 'stop');
+  // From one way of speaking to the other, without a wait: the microphone is never taken.
+  const speech = (id) => sent.filter(([channel, p]) => channel === 'voice:event' && p.id === id).map(([, p]) => p.event);
+  const dictate = async (id) => {
+    await ask('voice:start', { id, chat: 'talks', cwd: dir, mode: 'default' });
+    await until(() => speech(id).some((e) => e.state === 'listening'));
+  };
+  await dictate('w1');
+  await Promise.all([ask('voice:cancel', { id: 'w1' }), talk('t7', 'start')]);
+  await begun('t7');
+  await Promise.all([talk('t7', 'stop'), dictate('w2')]);
+  assert.deepStrictEqual([...told('t7', 'error'), ...speech('w2').filter((e) => e.type === 'error')], []);
+  await ask('voice:cancel', { id: 'w2' });
+  await dictate('w3-hangs');
+  const before = closed('talks').length;
+  await ask('voice:cancel', { id: 'w3-hangs' });
+  await until(() => closed('talks').length === before + 1);
+  // Ended before the program was there: it never listens.
+  const starting = talk('t6', 'start', 'talks-late');
+  await talk('t6', 'stop', 'talks-late');
+  await starting;
+  await until(() => events('talks-late', 'ready').length);
+  await wait(150);
+  assert.deepStrictEqual(told('t6', 'state', 'talks-late'), []);
+  timing.talk = patience;
+});
+
 test('a connection changed by hand: the next message goes to the new one', async () => {
   script = () => [{ text: 'ok' }];
   const { run } = await say('changed', 'one');

@@ -233,3 +233,38 @@ jobs:
               gh release view "$TAG" >/dev/null # another job just created it
           fi
           gh release upload "$TAG" "${files[@]}" --clobber
+
+  # Every scene of the window, clicked through with a made-up session: a part
+  # that breaks off, or never comes, is an error here and not only a picture.
+  window:
+    name: Window ${{ matrix.part }}
+    needs: meta
+    if: needs.meta.outputs.tag == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Electron no longer fetches its program by itself.
+      - run: npm ci && node node_modules/electron/install.js
+        working-directory: desktop
+      - name: The scenes
+        working-directory: desktop
+        run: xvfb-run -a -s "-screen 0 1920x1200x24" node_modules/electron/dist/electron scripts/shots.js --no-sandbox --theme=dark --part=${{ matrix.part }}/2 --out="$PWD/scenes"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: scenes-${{ matrix.part }}
+          path: desktop/scenes
+          retention-days: 7

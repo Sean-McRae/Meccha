@@ -335,8 +335,8 @@ export function talkingFox(size = 200) {
     },
     loud,
     leaves() {
-      if (sight) forget(el);
       el.remove();
+      if (sight) forget(fox);
     },
   };
 }

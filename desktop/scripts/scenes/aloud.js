@@ -2,7 +2,7 @@
 
 // Reading aloud, with voices that make no sound. Names start with "aloud-".
 
-const { user, reply, text, sessions, withChat } = require('./fixtures.js');
+const { user, reply, text, tool, sessions, withChat } = require('./fixtures.js');
 
 const answer = `The import works again. I changed \`src/dates.ts\` so that plain dates stay local.
 
@@ -50,6 +50,27 @@ module.exports = [
     await waitFor(`document.querySelector('.aloud-bar').hidden && !CSS.highlights.get('aloud')`);
     console.log(`  said: ${JSON.stringify(await js('said'))}`);
   }),
+  // After hours of work only what it ends with is read and copied, not each word on the way.
+  {
+    ...scene('answer', async ({ js, click, wait, waitFor }) => {
+      const wrong = (what) => js(`console.error(${JSON.stringify(what)})`);
+      await js(silent);
+      await js(`window.copied = []; window.mock.on('mock:clipboard', (t) => window.copied.push(t)); 1`);
+      await click('.aloud-btn');
+      await waitFor('said.length === 1');
+      for (let i = 0; i < 9; i += 1) {
+        await js('next()');
+        await wait(40);
+      }
+      const said = await js('said');
+      if (!/^The import works/.test(said[0]) || said.some((s) => /look at|found it/i.test(s))) await wrong(`Not only the answer is read: ${JSON.stringify(said)}`);
+      await click('.reply-foot [data-tip="Copy the answer"]');
+      await waitFor('window.copied.length === 1');
+      const [copied] = await js('window.copied');
+      if (copied !== answer) await wrong(`Not only the answer is copied: ${copied}`);
+    }),
+    state: withChat([user('Why are the dates one day off?'), reply([text('I will look at the import first.'), tool('Read', { file_path: 'src/dates.ts' }, 'text'), text('Found it. Now I change it.'), tool('Bash', { command: 'npm test' }, 'PASS'), text(answer)])]),
+  },
   // Far from the screen a reply is taken down, and built anew when the person comes back to it.
   {
     ...scene('away', async ({ js, wait, waitFor }) => {

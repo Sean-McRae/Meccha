@@ -49,3 +49,21 @@ export function isEcho(blocks, index) {
   if (!said || !before) return false;
   return said === before || /^\W*ok\W*$/i.test(said) || (!!live && (before.startsWith(said) || 'ok'.startsWith(said.toLowerCase())));
 }
+
+/**
+ * What a reply ends with: its texts after the last step, or before it where
+ * nothing was written after. What it said on the way there is not the answer.
+ */
+export function answerBlocks(msg) {
+  const blocks = (msg && msg.blocks) || [];
+  const out = [];
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const { type, text } = blocks[i];
+    if (type === 'text') {
+      if (text && text.trim() && !isEcho(blocks, i)) out.unshift(blocks[i]);
+    } else if (out.length && type !== 'thinking') break;
+  }
+  return out;
+}
+
+export const answerText = (msg) => answerBlocks(msg).map((b) => b.text.trim()).join('\n\n');

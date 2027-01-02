@@ -123,6 +123,8 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   check('and then it listens again', await holds('!talk.deaf && talk.state === "listening"', 20000), await talk('talk'));
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
+  const gone = await js(`document.getElementById('talk').classList.contains('hidden') && !document.getElementById('chat-view').classList.contains('talks')`);
+  check('and nothing of it stays on the screen', gone, '');
   await readsAloud({ js, check, wait, numbers });
   check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 5, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 }

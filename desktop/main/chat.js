@@ -24,6 +24,7 @@ const timing = {
   fence: 3000, // it says in this time what of the waiting messages it still has
   grace: 5000, // a process has to stop its commands and save its session
   interrupt: 12000, // a turn has to end after it was told to stop
+  talk: 4000, // the microphone has to be closed after the end of voice mode
   idle: 30 * 60000, // nothing asked, said or running: the process may go
   answer: 15000, // `get`
 };
@@ -303,7 +304,10 @@ function heard(s, event) {
     if (s.stale && !needed(s)) close(s, 'idle');
     return;
   }
-  if (event.type === 'talk' && event.id === s.talk && /^(ended|needs_model|error)$/.test((event.event || {}).type)) s.talk = null;
+  if (event.type === 'talk' && event.id === s.talk && /^(ended|needs_model|error)$/.test((event.event || {}).type)) {
+    s.talk = null;
+    clearTimeout(s.talkTimer);
+  }
   // Said before anybody listened: told when a chat takes it over.
   if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
   if ((event.type === 'turn' || event.type === 'steered') && event.id) s.taken.add(event.id);
@@ -324,6 +328,7 @@ function heard(s, event) {
 
 function ended(s, { code = null, signal = null, error = null } = {}) {
   clearTimeout(s.stopTimer);
+  clearTimeout(s.talkTimer);
   clearTimeout(s.killing);
   s.out.flush();
   if (sessions.get(s.chat) === s) sessions.delete(s.chat);
@@ -563,9 +568,11 @@ async function dictate(opts, id, { tell, over }) {
     s = sessions.get(AHEAD);
     if (s && !sameStart(s.opts, opts)) s = null;
   }
+  if (s && !s.closing && s.full) await microphoneFree(s);
   if (!s || s.closing || !s.full) return null;
   const end = (code = 0) => {
     if (!s.dictation || s.dictation.id !== id) return;
+    clearTimeout(s.dictation.timer);
     s.dictation = null;
     over(code);
   };
@@ -582,7 +589,13 @@ async function dictate(opts, id, { tell, over }) {
   write(s, { type: 'dictate', id, do: 'start' });
   return {
     say(word) {
-      if (s.dictation && s.dictation.id === id) write(s, { type: 'dictate', id, do: word });
+      const one = s.dictation;
+      if (one && one.id === id) write(s, { type: 'dictate', id, do: word });
+      if (one && one.id === id && word === 'cancel') {
+        one.ends = true;
+        clearTimeout(one.timer);
+        one.timer = setTimeout(() => s.dictation === one && close(s, 'stopped'), timing.talk);
+      }
       if (heardOf) return;
       // A program that does not know the word never answers it.
       tell({ type: 'cancelled', text: '' });
@@ -595,22 +608,47 @@ async function dictate(opts, id, { tell, over }) {
  * Voice mode: { talk, do, hands }, `talk` is its id. The session of the chat
  * listens and speaks; what happens comes with its other lines.
  */
+let unwanted = ''; // the talk that was ended last: it may not have begun yet
+
 async function talk(opts) {
   const id = chatId(opts.talk);
   const word = ['start', 'stop', 'mute', 'unmute', 'hush', 'press', 'release'].find((w) => w === opts.do);
   if (!id || !word) return { error: 'There is nothing to do.' };
-  const line = { type: 'talk', id, do: word };
   if (word !== 'start') {
+    if (word === 'stop') unwanted = id;
+    // Said while the session still starts.
+    if (opening.has(opts.chat)) await opening.get(opts.chat);
     const s = running(opts.chat);
-    return s && s.full ? write(s, line) : NOT_RUNNING;
+    if (!s || !s.full) return NOT_RUNNING;
+    return word === 'stop' && s.talk === id ? endTalk(s) : write(s, { type: 'talk', id, do: word });
   }
   const opened = await open(opts);
   const s = opened.session;
   if (!s) return opened;
   if (!s.full) return { error: 'This version of the Meccha program cannot do this. Update it to talk with it.' };
+  // One before it is ending, or a page that is gone left it.
+  if (s.talk) endTalk(s);
+  await microphoneFree(s);
+  if (id === unwanted) return outcome(opened);
+  if (s.closing) return talk(opts);
   s.talk = id;
-  write(s, { ...line, hands: opts.hands === 'key' ? 'key' : 'free' });
+  write(s, { type: 'talk', id, do: 'start', hands: opts.hands === 'key' ? 'key' : 'free' });
   return outcome(opened);
+}
+
+/** Who ended the one and begins the other is not told that the microphone is taken. */
+async function microphoneFree(s) {
+  const ends = () => (s.talk && s.talkEnds === s.talk) || (s.dictation && s.dictation.ends);
+  while (ends() && !s.closing) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+/** The microphone closes. Does the session not say so soon, it closes itself: the chat goes on with the next message. */
+function endTalk(s) {
+  const id = s.talk;
+  s.talkEnds = id;
+  clearTimeout(s.talkTimer);
+  s.talkTimer = setTimeout(() => s.talk === id && close(s, 'stopped'), timing.talk);
+  return write(s, { type: 'talk', id, do: 'stop' });
 }
 
 function interrupt({ chat }) {

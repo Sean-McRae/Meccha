@@ -16,12 +16,13 @@ mod tests;
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::agent::AgentEvent;
+use crate::voice::{ErrorKind, VoiceError};
 
 #[allow(unused_imports)] // For who watches along with the person.
 pub(crate) use own::{own_words, Own};
@@ -127,7 +128,13 @@ pub(crate) fn start(id: Option<String>, hands: Hands, port: Box<dyn Port>) -> bo
 }
 
 async fn run(hands: Hands, port: Box<dyn Port>, news: UnboundedReceiver<News>) {
-    let last = conversation::hold(hands, &*port, news).await;
+    let port: Arc<dyn Port> = Arc::from(port);
+    let holds = port.clone();
+    // Of its own, so that it is over for the person too should it break off:
+    // nobody would be left to hear that they want to end it.
+    let last = tokio::spawn(async move { conversation::hold(hands, &*holds, news).await })
+        .await
+        .unwrap_or_else(|_| crate::voice_cli::error_json(&VoiceError::new(ErrorKind::Internal, "Voice mode stopped unexpectedly", "Start it again")));
     REMARKS.store(false, Ordering::SeqCst);
     *lock(&HEARD) = None;
     // Free before the end is told, so that it may begin again at once.
@@ -135,12 +142,14 @@ async fn run(hands: Hands, port: Box<dyn Port>, news: UnboundedReceiver<News>) {
     port.tell(last);
 }
 
-/// The person's hand. `id` is the mode's own, or none.
-pub(crate) fn order(id: Option<&str>, what: Do) {
+/// The person's hand. `id` is the mode's own, or none. False when no such
+/// mode is on.
+pub(crate) fn order(id: Option<&str>, what: Do) -> bool {
     let meant = lock(&MODE).as_ref().is_some_and(|mode| id.is_none() || mode.id.as_deref() == id);
     if meant {
         send(News::Do(what));
     }
+    meant
 }
 
 /// Fall silent: the turn was stopped by hand.

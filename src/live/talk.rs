@@ -56,5 +56,8 @@ pub(super) fn heard(id: Option<String>, said: &Value) {
         Some("release") => Do::Release,
         _ => return,
     };
-    voice_mode::order(id.as_deref(), what);
+    // Over already: who asks for the end is told so, and waits for nothing.
+    if !voice_mode::order(id.as_deref(), what) && what == Do::Stop {
+        say(&id, json!({"type": "ended"}));
+    }
 }

@@ -843,11 +843,28 @@ function dictate({ id, do: what }) {
     }, 50);
     return;
   }
-  if (!speech || speech.id !== id) return;
+  if (!speech || speech.id !== id || (what === 'cancel' && id.includes('hangs'))) return;
   clearInterval(speech.timer);
   const { heard } = speech;
   speech = null;
   tell(what === 'cancel' ? { type: 'cancelled', text: heard } : { type: 'final', text: heard, doubts: [], send: false });
+}
+
+// Voice mode: nobody speaks. One whose id says so does not listen to its end.
+let talks = null;
+function talk({ id, do: what }) {
+  const tell = (event) => say({ type: 'talk', id, event });
+  if (what === 'start') {
+    if (talks) return tell({ type: 'error', kind: 'busy', message: 'Meccha is listening already', fix: 'Finish that first', text: '' });
+    talks = id;
+    tell({ type: 'state', state: 'preparing' });
+    return tell({ type: 'state', state: 'listening' });
+  }
+  if (what !== 'stop' || id.includes('hangs')) return;
+  setTimeout(() => {
+    if (talks === id) talks = null;
+    tell({ type: 'ended' });
+  }, 30);
 }
 
 // ── Lines in ───────────────────────────────────────────────────────────────
@@ -871,6 +888,7 @@ function hear(line) {
     state();
     for (const kill of commands.values()) kill();
   } else if (msg.type === 'dictate') dictate(msg);
+  else if (msg.type === 'talk') talk(msg);
   else if (msg.type === 'answer') closeAsk(msg.id, msg);
   else if (msg.type === 'command') command(msg);
   else if (msg.type === 'set') {

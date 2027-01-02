@@ -260,8 +260,11 @@ export function stopVoice() {
   window.meccha.voiceStop(voice.id).catch(() => {});
 }
 
+/** Over at once, whatever the program is at: main/chat.js sees to it that the microphone closes. */
 export function cancelVoice() {
-  if (voice.active) window.meccha.voiceCancel(voice.id).catch(() => {});
+  if (!voice.active) return;
+  window.meccha.voiceCancel(voice.id).catch(() => {});
+  handle({ type: 'cancelled', text: '' });
 }
 
 /** The words the program was unsure of, each once: places in `text`. */

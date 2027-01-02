@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.1 (2027-01-02)
+
+- **Voice mode ends when you end it.** Its large view could stay on the screen after "End", and no button worked any more until the app was closed. Now it is gone with the click, whatever Meccha is doing, and the microphone closes even if the session no longer answers.
+- **A sound says when voice mode is ready.** Two soft notes, as soon as Meccha listens, so you can look elsewhere while it gets ready.
+- **Copy and "Read aloud" take the final answer.** Not everything that was said on the way there.
+- **Cancelling dictation is immediate**, and going from dictation to voice mode or back never says that the microphone is taken.
+- **The Stop buttons say that they were clicked**, for the work in voice mode and for what Meccha listens to, watches or records.
+- **In a narrow window every button under the message box fits again**, and the model's name can be read.
+
 ## v0.28.0 (2027-01-02)
 
 Fewer steps and less waiting for the same work, with thinking as deep as before.

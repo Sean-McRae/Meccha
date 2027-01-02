@@ -250,6 +250,9 @@ export async function answer(chatId, askId, given) {
   return { error: res.error };
 }
 
+/** They want it to end, and it has not yet. */
+export const isStopping = (chatId) => !!(turns.get(chatId) || {}).stopping;
+
 const stopWords = (turn) => (turn.skipping ? 'Keeping the answer' : 'Stopping');
 const SLOW = 4000; // a step that has not ended by then is spoken of
 
@@ -271,7 +274,7 @@ export function stop(chatId = (currentChat() || {}).id) {
 }
 
 /** End what is heard, watched along and filmed. It goes on between replies, and ends with the one that runs. */
-export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
+export const stopListening = async (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
 
 /** The person's own click, and nothing else: it opens their camera, or closes it. */
 export const setCamera = (chatId, on) => call('liveCamera', { chat: chatId, on: !!on });
@@ -932,6 +935,14 @@ function setUntrusted(chat, untrusted) {
 /** Lines that add words to the end of a reply, or change nothing in it. */
 const ADDS = new Set(['stream_event', 'agent', 'helper', 'job']);
 
+function take(chat, event) {
+  if (Object.hasOwn(LIVE_LINES, event.type)) {
+    LIVE_LINES[event.type](chat, event);
+    // What a helper sees is a part of its own session as well.
+    if (event.agent_id && !['helper', 'ask'].includes(event.type)) emit('helper', { chat, id: event.agent_id, event });
+  } else if (!event.parent_tool_use_id) handle(chat, event); // what helpers write is their own
+}
+
 /** Everything that arrived within one frame: one change for whoever draws it. */
 function handleAll({ chat: chatId, run, events }) {
   const chat = state.chats[chatId];
@@ -944,11 +955,12 @@ function handleAll({ chat: chatId, run, events }) {
   for (const event of events || []) {
     if (!event || typeof event !== 'object') continue;
     if (!ADDS.has(event.type)) tail = false;
-    if (Object.hasOwn(LIVE_LINES, event.type)) {
-      LIVE_LINES[event.type](chat, event);
-      // What a helper sees is a part of its own session as well.
-      if (event.agent_id && !['helper', 'ask'].includes(event.type)) emit('helper', { chat, id: event.agent_id, event });
-    } else if (!event.parent_tool_use_id) handle(chat, event); // what helpers write is their own
+    try {
+      take(chat, event);
+    } catch (err) {
+      // What came with it still counts: an end among it would be missed.
+      console.error(`A line of the session failed: ${event.type}`, err);
+    }
     changed = turns.get(chatId) || changed;
   }
   if (!changed || changed.msg.done) return;

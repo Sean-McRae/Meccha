@@ -146,16 +146,50 @@ struct Talk<'a> {
     asks: Vec<Asking>,
     remarks: Vec<(Remark, oneshot::Sender<bool>)>,
     messages: u64,
+    /// It was said that it listens now.
+    ready: bool,
     state: &'static str,
 }
 
 /// The voice that speaks, and where. A scripted session is silent: no test
 /// makes a sound.
 fn voice() -> (Box<dyn Mouth>, Opens) {
-    if cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_SCRIPT").is_some() {
-        return (Box::new(talk::mouth::Silent), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))));
+    if is_scripted() {
+        return (Box::new(talk::mouth::Silent), loudspeaker());
     }
-    (mouth::chosen(), Box::new(play::own))
+    (mouth::chosen(), loudspeaker())
+}
+
+fn is_scripted() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_SCRIPT").is_some()
+}
+
+fn loudspeaker() -> Opens {
+    if is_scripted() {
+        return Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate))));
+    }
+    Box::new(play::own)
+}
+
+/// It listens from now on: a short sound says so to who looks elsewhere. Not
+/// by its voice, which would have to be told apart from the person.
+fn says_ready(own: &Arc<OwnVoice>) {
+    let own = Arc::downgrade(own);
+    // Without it the screen says the same.
+    let _ = std::thread::Builder::new().name("voice-ready".into()).spawn(move || {
+        let Ok(mut speaker) = loudspeaker()(play::READY_RATE) else { return };
+        let sound = play::ready();
+        // Ended meanwhile.
+        let Some(own) = own.upgrade() else { return };
+        own.rings_for(Duration::from_secs_f64(sound.len() as f64 / f64::from(play::READY_RATE)));
+        for part in sound.chunks((play::READY_RATE / 1000 * play::PIECE) as usize) {
+            if speaker.play(part).is_err() {
+                return;
+            }
+        }
+        // Its last moment still waits in the system.
+        std::thread::sleep(Duration::from_millis(u64::from(play::AHEAD) + 20));
+    });
 }
 
 /// Holds it until the end, whose event is returned.
@@ -212,6 +246,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         asks: Vec::new(),
         remarks: Vec::new(),
         messages: 0,
+        ready: false,
         state: "preparing",
     };
     if hands == Hands::Free {
@@ -937,6 +972,9 @@ impl Talk<'_> {
             "listening"
         };
         if state != self.state {
+            if !std::mem::replace(&mut self.ready, true) {
+                says_ready(&self.own);
+            }
             self.state = state;
             self.port.tell(json!({"type": "state", "state": state}));
         }

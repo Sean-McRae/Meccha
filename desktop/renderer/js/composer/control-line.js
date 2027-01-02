@@ -80,7 +80,25 @@ function createBesideLine({ label, sign, says, of, whole = false, everywhere = f
   const whose = h('strong', { role: 'status' });
   const what = h(`span.control-what.tnum${whole ? '' : '.truncate'}`, { dir: 'auto' });
   const each = h('span.control-each.hidden');
-  const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => chatsOf(of, everywhere).forEach(({ chat }) => stopListening(chat.id)) }, 'Stop');
+  const end = h('button.btn.quiet.sm', { type: 'button', onclick: async () => {
+    ending(true);
+    const all = await Promise.all(chatsOf(of, everywhere).map(({ chat }) => stopListening(chat.id)));
+    const failed = all.find((res) => res && res.error);
+    if (!failed) return;
+    ending(false);
+    toast(failed.error, { tone: 'error' });
+  } }, 'Stop');
+  // The click was seen: a film is finished first, and that takes a moment.
+  let timer = null;
+  let ends = false;
+  let stop = 'Stop';
+  const ending = (now) => {
+    clearTimeout(timer);
+    ends = now;
+    end.disabled = now;
+    end.textContent = now ? 'Stopping…' : stop;
+    if (now) timer = setTimeout(() => ending(false), 8000); // it may be tried again
+  };
   const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, each, what), end);
   let shown = '';
   const drawEach = (all) => {
@@ -89,7 +107,8 @@ function createBesideLine({ label, sign, says, of, whole = false, everywhere = f
     if (now === shown) return;
     shown = now;
     each.classList.toggle('hidden', !ones.length);
-    end.textContent = ones.length ? 'Stop all' : 'Stop';
+    stop = ones.length ? 'Stop all' : 'Stop';
+    if (!ends) end.textContent = stop;
     whose.classList.toggle('sr-only', ones.length > 0); // the names stand in the buttons then
     const row = ({ id, name, chat }) => h('button.btn.sm.control-one', { type: 'button', 'aria-label': `Stop ${says.toLowerCase()} ${name}`, dataset: { tip: 'Stop only this' }, onclick: async () => {
       const res = await endOne(chat, id);
@@ -101,7 +120,10 @@ function createBesideLine({ label, sign, says, of, whole = false, everywhere = f
     const all = chatsOf(of, everywhere);
     el.classList.toggle('hidden', !all.length);
     drawEach(all);
-    if (!all.length) return;
+    if (!all.length) {
+      if (ends) ending(false);
+      return;
+    }
     const words = `${says} ${list.format([...new Set(all.flatMap(({ now }) => now.names))])}`;
     if (whose.textContent !== words) whose.textContent = words;
     const more = all.map(({ now }) => now.what).filter(Boolean).join(' · ');

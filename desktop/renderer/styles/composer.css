@@ -574,7 +574,7 @@
 /* ── Little room ──────────────────────────────────────────────────────── */
 
 /* The icon alone still says it: its tip and its colour stay. */
-@container (max-width: 450px) {
+@container (max-width: 540px) {
   .composer-tools :is(.mode-chip, .autonomy-chip, .context-ring) > span {
     display: none;
   }
@@ -596,6 +596,10 @@
 
   .composer-tools :is(.mode-chip, .autonomy-chip, .context-ring, .model-chip) {
     padding: 0 4px;
+  }
+
+  .composer-tools .chip > svg:last-child:not(:first-child) {
+    display: none;
   }
 }
 

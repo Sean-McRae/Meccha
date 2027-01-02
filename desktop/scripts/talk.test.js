@@ -198,6 +198,30 @@ test('when it breaks off, what was heard and not sent is given back', async () =
   assert.strictEqual(talk.on, false);
 });
 
+test('End ends it at once, also where the session says nothing any more', async () => {
+  const { talk, chat, startTalk, tellTalk } = await talking();
+  const { id } = talk;
+  const late = (event) => tells(chat, { type: 'talk', id, event });
+  late({ type: 'state', state: 'thinking' });
+  tellTalk('stop');
+  assert.deepStrictEqual([talk.on, orders()], [false, ['start', 'stop']]);
+  // What comes late of it brings nothing back, and ends no other one.
+  late({ type: 'state', state: 'speaking' });
+  assert.strictEqual(talk.on, false);
+  assert.strictEqual(await startTalk(), null);
+  late({ type: 'ended' });
+  assert.deepStrictEqual([talk.on, talk.state], [true, 'preparing']);
+});
+
+test('ended while it still gets ready, nothing is said of it', async () => {
+  const { startTalk, tellTalk, talk } = await parts;
+  const starting = startTalk();
+  tellTalk('stop');
+  answer = { ok: false, error: 'The session was closed.' };
+  assert.strictEqual(await starting, null);
+  assert.strictEqual(talk.on, false);
+});
+
 test('a session that cannot be started ends it with the reason', async () => {
   const { startTalk, talk } = await parts;
   answer = { ok: false, error: 'No model is set.' };
