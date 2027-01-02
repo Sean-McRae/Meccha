@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.27.3 (2027-01-01)
 
 - **An old note no longer wins over what Meccha can do itself.** It had noted down a voice from the web as the way to make films, and would have taken it again although it has its own. A note now counts as what worked then.
 
