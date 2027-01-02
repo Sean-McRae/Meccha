@@ -12,6 +12,9 @@ All notable changes to Meccha, newest first.
   shown is not checked again, and a check of something small takes no longer
   than a small thing is worth; large work is checked as thoroughly as before.
   No helper joins only to work out once more what is there already.
+- Meccha sees when it is done. Once what it made has stood for some steps and
+  was only checked since, it is told so, and decides whether to hand it over or
+  to go on with what is still missing.
 
 ## v0.27.3 (2027-01-01)
 

@@ -386,6 +386,8 @@ pub struct Agent {
     /// step of the last one.
     colleague_look: tokio::task::JoinSet<Option<String>>,
     looked_at: usize,
+    /// The steps after which it was last told that what it made stands.
+    stood: usize,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
     /// The mission, todos and tasks as they stood when each prompt was sent,
@@ -1131,6 +1133,7 @@ impl Agent {
             takes_colleagues: !cfg!(test),
             colleague_look: Default::default(),
             looked_at: 0,
+            stood: 0,
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
@@ -5055,6 +5058,7 @@ impl Agent {
         self.colleagues.clear();
         self.colleague_look = Default::default();
         self.looked_at = 0;
+        self.stood = 0;
         // What has to be looked up on the way, and what goes on for it.
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);
         let mut on_the_way = crate::first_look::moments::Beside::default();
@@ -5231,6 +5235,9 @@ impl Agent {
                 }
             }
             self.colleagues_join(tx, prompt, turn_start, turns).await;
+            if let Some(text) = self.it_stands(turn_start) {
+                self.push_harness_message(tx, text);
+            }
             // Skills it named after the start.
             if self.depth == 0 && turns > 0 && !self.state.skills_due.lock().unwrap().is_empty() {
                 let window = self.window();
@@ -8761,6 +8768,7 @@ mod loaded_tools;
 mod ahead;
 mod broken_off;
 mod colleague;
+mod stands;
 mod steer_reading;
 mod warming;
 pub(crate) mod thinks_ahead;
