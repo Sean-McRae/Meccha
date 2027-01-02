@@ -17,6 +17,9 @@ All notable changes to Meccha, newest first.
 - A check is the simplest one that would show a mistake. One that breaks
   itself is replaced by a simpler one instead of being mended for longer than
   the work took.
+- A thought that comes again word for word by the page is ended at the second
+  page, and the work goes on from what it had found. Before, it could go round
+  for minutes, with any kind of work.
 - What counts once (a booking, a payment, a message) is done once: the receipt
   is the check, and nothing is booked or sent again to see whether it worked.
 - An agent that gets lost in a means (a program that is to play in its place,

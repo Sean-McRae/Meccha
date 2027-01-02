@@ -160,8 +160,8 @@ impl Agent {
         let mut streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
         let circles = matches!(why, Why::Circles { .. });
         if circles {
-            crate::circles::once(&mut streamed);
-            crate::circles::once(&mut unsaid.thought);
+            crate::circles::once(&mut streamed, false);
+            crate::circles::once(&mut unsaid.thought, true);
         }
         let theirs = why == Why::TheyWrote;
         if why == Why::MadeWay {

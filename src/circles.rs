@@ -3,6 +3,11 @@
 //! while it is being written: the end of a thought or an answer is one
 //! stretch of text, over and over, word for word.
 //!
+//! In a thought the round may be long: pages of it come again word for word,
+//! until the server ends the thought. Of 975 thoughts of one model 6 did, and
+//! from there on half of each was nothing new. No other thought said as much
+//! as [`PAGE`] a second time.
+//!
 //! What is written into a file is never judged: rows of the same are common
 //! in data. In whole folders of real source text, tables, tests and
 //! generated code (see the tests), only such data looks like a circle.
@@ -19,15 +24,25 @@ const TIMES: usize = 5;
 /// Without a word in it, it is a drawn line or a row of zeros, which may be
 /// long.
 const LONG_BARE: usize = 12_000;
+/// So much of a thought, word for word a second time, is a round of a long
+/// circle, and how far back that is looked for.
+const PAGE: usize = 1_600;
+const KEEP_THOUGHT: usize = 256 * 1024;
 
 #[derive(Default)]
 pub struct Circles {
     text: Vec<u8>,
     /// Bytes since it was last looked at.
     fresh: usize,
+    thought: bool,
 }
 
 impl Circles {
+    /// Hears a thought, where a round may be pages long.
+    pub fn of_a_thought() -> Circles {
+        Circles { thought: true, ..Circles::default() }
+    }
+
     /// More of it. True as soon as it goes in a circle.
     pub fn hears(&mut self, more: &str) -> bool {
         self.text.extend_from_slice(more.as_bytes());
@@ -36,17 +51,18 @@ impl Circles {
             return false;
         }
         self.fresh = 0;
-        if self.text.len() > KEEP * 2 {
-            self.text.drain(..self.text.len() - KEEP);
+        let keep = if self.thought { KEEP_THOUGHT } else { KEEP };
+        if self.text.len() > keep * 2 {
+            self.text.drain(..self.text.len() - keep);
         }
-        circle(&self.text[self.text.len().saturating_sub(KEEP)..]).is_some()
+        found(&self.text, self.thought).is_some()
     }
 }
 
 /// Leaves of a circle at the end of `text` its first round.
-pub fn once(text: &mut String) {
+pub fn once(text: &mut String, thought: bool) {
     let bytes = text.as_bytes();
-    let Some((length, same)) = circle(&bytes[bytes.len().saturating_sub(KEEP)..]) else { return };
+    let Some((length, same)) = found(bytes, thought) else { return };
     // It may have begun before what was looked at.
     let further = bytes[..bytes.len() - same].iter().rev().zip(bytes[..bytes.len() - same + length].iter().rev()).take_while(|(a, b)| a == b).count();
     let mut end = bytes.len() - same - further + length;
@@ -57,6 +73,22 @@ pub fn once(text: &mut String) {
         end += 1;
     }
     text.truncate(end);
+}
+
+fn found(text: &[u8], thought: bool) -> Option<(usize, usize)> {
+    let last = |keep: usize| &text[text.len().saturating_sub(keep)..];
+    circle(last(KEEP)).or_else(|| thought.then(|| page(last(KEEP_THOUGHT))).flatten())
+}
+
+/// The same as [`circle`], where the last [`PAGE`] stands once before.
+fn page(text: &[u8]) -> Option<(usize, usize)> {
+    let end = text.len().checked_sub(PAGE).filter(|at| *at > 0)?;
+    let last = text[text.len() - 1];
+    let at = (0..end).rev().find(|at| text[*at + PAGE - 1] == last && text[*at..*at + PAGE] == text[end..])?;
+    let length = end - at;
+    let same = text.iter().rev().zip(text.iter().rev().skip(length)).take_while(|(a, b)| a == b).count() + length;
+    let words = text[end..].split(|b| !(b.is_ascii_alphabetic() || !b.is_ascii())).any(|word| word.len() >= 3);
+    (words || same >= LONG_BARE).then_some((length, same))
 }
 
 /// The length of the stretch that `text` ends with again and again, and how
@@ -82,7 +114,10 @@ mod tests {
 
     /// After how much of `text`, given in small pieces as a model writes it.
     fn found(text: &str) -> Option<usize> {
-        let mut circles = Circles::default();
+        heard(Circles::default(), text)
+    }
+
+    fn heard(mut circles: Circles, text: &str) -> Option<usize> {
         let mut upto = 0;
         while upto < text.len() {
             let mut next = (upto + 7).min(text.len());
@@ -118,18 +153,40 @@ mod tests {
         assert!(found(&"0, ".repeat(6_000)).is_some(), "in the end also without words");
     }
 
+    /// A model thought 35,000 characters, and then the last 18,000 of them
+    /// again, two and a half times, for minutes.
+    #[test]
+    fn a_thought_that_comes_again_by_the_page_is_heard() {
+        let line = |n: usize| format!("Row {n}: the piece can lie on {} or stand on {}, so für diese Reihe {} ways. ", n * 7 % 97, n * 13 % 89, n * n);
+        let (before, round): (String, String) = ((0..200).map(line).collect(), (200..480).map(line).collect());
+        assert!(round.len() > KEEP, "longer than what is kept of an answer");
+        let all = format!("{before}{}", round.repeat(3));
+        let first = before.len() + round.len();
+        let at = heard(Circles::of_a_thought(), &all).expect("heard");
+        assert!(at >= first + PAGE && at <= first + PAGE + 2 * STEP, "{}", at - first);
+        assert_eq!(found(&all), None, "an answer may say a page twice");
+        for upto in [at, all.len()] {
+            let mut text = all[..upto].to_string();
+            once(&mut text, true);
+            assert!(text.len().abs_diff(first) <= 12, "{} of {first}", text.len());
+        }
+        // A paragraph that is weighed again is none.
+        let some: String = round.chars().take(1_200).collect();
+        assert_eq!(heard(Circles::of_a_thought(), &format!("{before}{round}{some}Better so: {some}")), None);
+    }
+
     #[test]
     fn of_a_circle_one_round_is_left() {
         for again in ["Wait, let me check that again. ", "Noch einmal: für die Größe zählt der Rand. "] {
             for rounds in [60, 2_000] {
                 let mut text = format!("{}{}", beginning(), again.repeat(rounds));
-                once(&mut text);
+                once(&mut text, false);
                 let left = text.len() - beginning().len();
                 assert!(text.starts_with(&beginning()) && left >= again.len() && left < again.len() * 2, "{left} of {rounds} rounds: {again}");
             }
         }
         let mut text = beginning();
-        once(&mut text);
+        once(&mut text, true);
         assert_eq!(text, beginning());
     }
 

@@ -5321,7 +5321,7 @@ impl Agent {
                 self.state.scope.begins(&request);
             }
             let tx_for_delta = tx.clone();
-            let circles = Arc::new(std::sync::Mutex::new((crate::circles::Circles::default(), crate::circles::Circles::default())));
+            let circles = Arc::new(std::sync::Mutex::new((crate::circles::Circles::of_a_thought(), crate::circles::Circles::default())));
             let round = Arc::new(tokio::sync::Notify::new());
             let repeating = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (may_repeat, repeated) = (repeats, repeating.clone());
@@ -5413,7 +5413,7 @@ impl Agent {
                     filter_for_retry.lock().unwrap().reset();
                     streamed_before.lock().unwrap().clear();
                     *unsaid_before.lock().unwrap() = Default::default();
-                    *circles_before.lock().unwrap() = Default::default();
+                    *circles_before.lock().unwrap() = (crate::circles::Circles::of_a_thought(), crate::circles::Circles::default());
                     if let Some(kept) = &kept_before {
                         kept.lock().unwrap().restart();
                     }
