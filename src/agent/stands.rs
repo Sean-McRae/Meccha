@@ -7,12 +7,17 @@
 //! step after that only read or ran. So it is told once, and again when it
 //! has gone on for twice as long. Whether it is done is its own judgement:
 //! a check that found a fault, or a part that is missing, goes on.
+//!
+//! Large work is checked for longer: the word comes once the checking has
+//! taken a good part of what the making did, be that five steps or weeks.
 
 use super::*;
 
 /// Steps after the last change until the first word: one to run it, one to
 /// look at what came out, and one more.
 const STEPS: usize = 3;
+/// And this part of the steps the work took before.
+const PART: usize = 6;
 
 /// What makes or changes something.
 const MAKES: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "ApplyPatch", "Generate", "Paint"];
@@ -37,16 +42,22 @@ fn checked_only(messages: &[Message]) -> usize {
     0
 }
 
+/// After so many steps of checking the word is due, where `all` were made.
+fn due(checking: usize, all: usize) -> usize {
+    STEPS.max(all.saturating_sub(checking) / PART)
+}
+
 impl Agent {
     /// The word to one whose work has stood for a while.
-    pub(super) fn it_stands(&mut self, turn_start: usize) -> Option<String> {
+    /// `all`: the steps of this request so far.
+    pub(super) fn it_stands(&mut self, turn_start: usize, all: usize) -> Option<String> {
         let steps = checked_only(&self.messages[turn_start.min(self.messages.len())..]);
         if steps < self.stood {
             self.stood = 0;
         }
         // Parts on its own list, a command that still runs and others at
         // work say by themselves that it is not over; a mission has its gate.
-        if steps < STEPS.max(self.stood * 2)
+        if steps < due(steps, all).max(self.stood * 2)
             || crate::again::left_out("stands")
             || self.todos_open()
             || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live())
@@ -55,7 +66,7 @@ impl Agent {
             return None;
         }
         self.stood = steps;
-        Some(format!("<it_stands>\nWhat you made has not changed for {steps} steps; since then it was only read, run and checked. Is all there that was asked for, and did nothing you saw speak against it? Then it is done: give your answer now, it is being waited for, and one more way to show the same adds nothing. If something did speak against it, mend just that; if a part is missing, go on with that part.\n</it_stands>"))
+        Some(format!("<it_stands>\nWhat you made has not changed for {steps} steps; since then it was only read, run and checked. Is all there that was asked for, and did nothing you saw speak against it? Then it is done: give your answer now, it is being waited for, and one more way to show the same adds nothing. Would nothing so far have shown it if it were wrong? Then make the one check that would. If something did speak against it, mend just that; if a part is missing, go on with that part.\n</it_stands>"))
     }
 }
 
@@ -76,6 +87,11 @@ mod tests {
         assert_eq!(of(&[&["Write"], &["Bash"], &["Edit", "Bash"], &["Bash"]]), 1);
         assert_eq!(of(&[&["Write"], &["Bash"], &["WebFetch"], &["Bash"], &["Bash"]]), 0, "it reads up on something");
         assert_eq!(of(&[&["Write"], &["Computer"], &["Computer"], &["Computer"]]), 0, "it plays");
+    }
+
+    #[test]
+    fn large_work_is_checked_for_longer() {
+        assert_eq!([(3, 4), (3, 21), (3, 33), (20, 200), (30, 3_030)].map(|(checking, all)| due(checking, all)), [3, 3, 5, 30, 500]);
     }
 
     /// Told after three steps and after six, not at each; who hears it can
