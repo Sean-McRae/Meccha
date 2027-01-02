@@ -53,7 +53,7 @@ const LOOK: &str = "One agent works on the task below, alone. You see the task, 
 Somebody should where they bring what this agent cannot: a place, a rule or a check that lets one person do only a part takes somebody else for the rest; it tries the same in vain over and over; or the work has large parts that do not need each other's results, so that it is done much sooner or looked at much more closely by many at once.\n\
 Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it. Nor for a part that takes a few minutes: who knows it already has done it sooner than it is told, awaited and looked at. What is there and was checked once stands: somebody who works it out again costs the person time and brings nothing. They sit at the same computer: a program that is missing there is missing for them too. That closes nothing to one alone, and what was checked in another way for want of it is there. Whether its result wants a second pair of eyes it decides itself.\n\
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
-Answer with JSON alone: {\"lacks\": \"what the task asks for and is not there yet, or stands on a guess that nothing has shown; one more check of what was shown is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"minutes\": how many minutes that takes one of them, \"count\": 1}], \"directly\": \"where it has been busy for several steps with a means (a program that is to play, choose or look in its place, a check that keeps breaking, something to install) while it could do the asked thing itself, or hand over what is there: in one sentence what to do right now; empty where it gets on, and where large work needs that means\"}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
+Answer with JSON alone: {\"asked\": [{\"what\": \"each thing the task asks for, one by one, in a few words\", \"there\": true only where what came back shows that it is made or answered; a program that is to make it is not it}], \"lacks\": \"what the task asks for and is not there yet, or stands on a guess that nothing has shown; one more check of what was shown is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"makes\": \"which of the asked things that are not there yet they make, whole or a part; empty where they check, compare or look up something for it\", \"again\": true where that is to work out or check once more what it already has, else false, \"minutes\": how many minutes that takes one of them, \"count\": 1}], \"in_vain\": true where it has tried the same over and over and does not get on, else false, \"directly\": \"where it has been busy for several steps with a means (a program that is to play, choose or look in its place, a check that keeps breaking, something to install) while it could do the asked thing itself, or hand over what is there: in one sentence what to do right now; empty where it gets on, and where large work needs that means\"}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
 
 /// Less than this is sooner done than told, awaited and looked at.
 const A_PART: f64 = 5.0;
@@ -78,15 +78,19 @@ struct Wanted {
 /// named for it. What is closed to all is nobody's errand.
 fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
     let words = |said: &Value| crate::tools::truncate_text(&said.as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "), 900);
-    let Some(said) = reply.find('{').zip(reply.rfind('}')).and_then(|(from, to)| serde_json::from_str::<Value>(reply.get(from..=to)?).ok()) else {
-        return Default::default();
-    };
+    let said = read(reply);
     let closed = if said["open_to_another"] == true { words(&said["closed"]) } else { String::new() };
+    // A check of what one agent does, or a look for something it needs, is its
+    // own next step. Another makes a part of what is not there, beside it.
+    let missing = said["asked"].as_array().map(|all| all.iter().filter(|a| a["there"] != true).count());
+    let makes = |one: &Value| one["makes"].as_str().is_some_and(|m| !m.trim().is_empty());
+    let side_by_side = said["join"].as_array().into_iter().flatten().filter(|one| makes(one)).map(|one| one["count"].as_u64().unwrap_or(1)).sum::<u64>();
+    let wants = |one: &Value| !closed.is_empty() || missing.is_none_or(|missing| makes(one) && (missing > 1 || side_by_side > 1 || said["in_vain"] == true));
     let one = |one: &Value| {
         let (brings, count) = (words(&one["brings"]), one["count"].as_u64().unwrap_or(1) as usize);
         // Whether its result wants a second pair of eyes the agent decides.
         let small = closed.is_empty() && one["minutes"].as_f64().is_some_and(|m| m < A_PART);
-        (!brings.is_empty() && count > 0 && one["again"] != true && !small).then_some(Wanted { brings, count })
+        (!brings.is_empty() && count > 0 && one["again"] != true && !small && wants(one)).then_some(Wanted { brings, count })
     };
     // Whoever comes now could only look at it again.
     let all_there = all_there(reply);
@@ -121,7 +125,9 @@ fn directly(reply: &str) -> Option<String> {
 fn all_there(reply: &str) -> bool {
     let said = read(reply);
     let empty = |key: &str| said[key].as_str().is_some_and(|text| text.trim().is_empty());
-    empty("lacks") && (empty("closed") || said["open_to_another"] != true)
+    // Named one by one: who only says that nothing is missing has looked less.
+    let each = said["asked"].as_array().is_none_or(|all| !all.is_empty() && all.iter().all(|a| a["there"] == true));
+    each && empty("lacks") && (empty("closed") || said["open_to_another"] != true)
 }
 
 /// What was done and what came back, without a word of what was thought.
@@ -375,6 +381,14 @@ mod tests {
         let part = |minutes: u32| format!("{{\"lacks\": \"the letters\", \"closed\": \"\", \"join\": [{{\"brings\": \"reads them\", \"minutes\": {minutes}}}]}}");
         assert_eq!((wanted(&part(2), None).1.len(), wanted(&part(20), None).1.len()), (0, 1));
         assert!(all_there(whole) && all_there("{\"lacks\": \"\", \"closed\": \"\"}") && !all_there(&part(2)) && !all_there("{\"join\": []}") && !all_there("no"));
+        // Who makes a part of what is missing comes, who only checks does not.
+        let asked = |there: bool, makes: &str, count: usize, vain: bool| {
+            json!({"asked": [{"what": "a page", "there": there}, {"what": "the dates", "there": true}], "lacks": "", "closed": "", "in_vain": vain,
+                "join": [{"brings": "works on it", "makes": makes, "minutes": 20, "count": count}]}).to_string()
+        };
+        let come = |said: String| wanted(&said, None).1.iter().map(|w| w.count).sum::<usize>();
+        assert_eq!([("", 1, false), ("the page", 1, false), ("the page", 4, false), ("the page", 1, true), ("", 1, true)].map(|(makes, count, vain)| come(asked(false, makes, count, vain))), [0, 0, 4, 1, 0]);
+        assert!(!all_there(&asked(false, "", 1, false)) && all_there(&asked(true, "", 1, false)), "what is not there is missing, whatever the rest says");
         let lost = "{\"lacks\": \"a game won\", \"closed\": \"\", \"join\": [{\"brings\": \"ends the solver\", \"minutes\": 9}], \"directly\": \" Play the next move\\n yourself. \"}";
         assert_eq!((directly(lost).as_deref(), directly(whole), directly("no")), (Some("Play the next move yourself."), None, None));
         // Closed to everybody: another would only stand there too.
