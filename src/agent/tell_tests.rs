@@ -60,6 +60,39 @@ fn given(agent: &Agent, words: &str) -> usize {
     }).sum()
 }
 
+/// The same one floor down: a helper that waits for a helper of its own is
+/// reached too, and nobody in the team stands still for it.
+#[tokio::test]
+async fn a_helper_that_waits_for_its_own_helper_hears_what_is_written_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("LOWEST WORK", vec![
+            tool("Tell", json!({"to": "h1", "text": "Which slip is next?", "answer": true})),
+            text("The slip says Clara."),
+        ].into()),
+        ("MIDDLE WORK", vec![
+            tool("Agent", json!({"description": "check the chain", "subagent_type": "general-purpose", "prompt": "LOWEST WORK: check the chain"})),
+            tool("Tell", json!({"to": "h2", "text": "Number 2805."})),
+            text("It was Clara."),
+            text("It was Clara."),
+        ].into()),
+        ("ROOT WORK", vec![
+            tool("Agent", json!({"description": "follow the lantern", "subagent_type": "general-purpose", "prompt": "MIDDLE WORK: follow the lantern"})),
+            text("Clara, in the chapel."),
+            text("Clara, in the chapel."),
+        ].into()),
+    ]);
+    let mut agent = agent_in(dir.path(), &server.url);
+    let turn = in_time(&mut agent, "ROOT WORK", &None).await;
+    assert!(turn.result.contains("Clara, in the chapel."), "{}", turn.result);
+    let middle = asked(&seen, "MIDDLE WORK");
+    let second = middle[1]["messages"].to_string();
+    assert!(second.contains("Another agent wrote to you while") && second.contains("Which slip is next?"), "{second}");
+    let lowest = asked(&seen, "LOWEST WORK");
+    assert!(lowest[1]["messages"].to_string().contains("Number 2805."), "{}", lowest[1]["messages"]);
+}
+
 /// A helper asks the one that waits for it, is answered, and goes on: who
 /// waits has its turn back, and the person sees both sides.
 #[tokio::test]

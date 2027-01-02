@@ -7717,6 +7717,21 @@ async fn helper_with_patience(ctx: &ToolContext, input: &Value, patience: Option
     }
 }
 
+/// The Agent tool's way to a helper: whoever waits for one hears what is
+/// written to it meanwhile, a helper with a helper of its own as well. Else a
+/// team stands still because one of them sits behind a check of its own. Who
+/// needs the whole report before anything else calls [`run_subagent_boxed`].
+pub fn run_helper_boxed<'a>(
+    ctx: &'a ToolContext,
+    input: &'a Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    let background = input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
+    if ctx.depth > 0 && !background && !ctx.state.daemon.in_daemon() {
+        return Box::pin(helper_with_patience(ctx, input, None));
+    }
+    run_subagent_boxed(ctx, input)
+}
+
 /// `run_subagent` as a boxed `Send` future. The explicit signature breaks
 /// the recursive type cycle (agent → tool → agent), so the compiler can see
 /// subagents are `Send` and background ones can run on their own task.

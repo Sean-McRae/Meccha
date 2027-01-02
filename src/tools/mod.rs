@@ -1396,7 +1396,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Agent" => {
             // Box the recursive subagent call so the future has a finite size.
             // Boxed as `dyn Future + Send` (see `run_subagent_boxed`).
-            let fut = agent::run_subagent_boxed(ctx, &value);
+            let fut = agent::run_helper_boxed(ctx, &value);
             match fut.await {
                 Ok(output) => ToolOutcome::ok(output),
                 Err(err) => ToolOutcome::err(format!("Subagent failed: {err:#}")),
