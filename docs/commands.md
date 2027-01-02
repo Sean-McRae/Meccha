@@ -63,6 +63,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/cost` | Session token usage in one line (with a cost only when [prices](providers.md#prices) are set) |
 | `/memory` | What Meccha remembers, on one page: what you asked for, what you told it, what it noted, what worked before, what only this chat knows, skills that wait for you. `enter` reads, `e` edits, `d` forgets, `u` takes that back, `s` makes a lesson hold here or everywhere, `/` searches. `/memory credit` shows how checks went with each, `/memory tidy` makes one of what is there twice, `/memory apart ID` takes that back for one `/memory clear` shows what can be cleared and clears it for good: `all`, `long`, `entries`, `notes`, `brains`, `brain "NAME"`, `skills`, `short`, `chat`, with `here` for this folder only (outside a chat: `meccha memory clear`) |
 | `/skills [edit\|remove\|keep\|back NAME]` | All skills, and what Meccha [made for itself](plugins-and-skills.md#what-meccha-makes-for-itself): how checks went with it, with edit, remove, confirm and go back |
+| `/reload` | Read skills, commands, plugins, helpers and tool servers anew, without a new session; says what is new, changed or gone. Also `/reload-skills` and `/reload-plugins` |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
 | `/swarm [N\|auto\|bench]` | Slots in use, queue length, and the measured throughput table; `/swarm bench` re-measures, `/swarm N` or `/swarm auto` sets (and saves) the limit |

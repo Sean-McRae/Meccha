@@ -188,6 +188,34 @@ module.exports = [
   },
   ...each('live-slash', withChat(fixedDates), async (s) => { await commands(s); await s.js('window.__meccha.runAction("composer.focus")'); await s.js('document.getElementById("input").focus()'); await s.type('/'); await s.wait(400); await s.shot(); }),
   {
+    // A skill Meccha makes while the list is open stands in it, and under the reply it can be taken from.
+    name: 'live-new-skill',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      const rows = '[...document.querySelectorAll(".mention.commands .menu-item")].map((r) => r.textContent)';
+      await s.wait(400);
+      await commands(s);
+      await s.js('document.getElementById("input").focus()');
+      await s.type('/');
+      await s.wait(300);
+      await must(s, `${rows}.some((t) => t.startsWith('/diagrams') && t.endsWith('Skill'))`, 'their own skills are not in the list a bare "/" opens');
+      await s.js(`import('./js/composer/commands.js').then((m) => m.setCommands(${JSON.stringify([...COMMANDS.commands, { name: '/vuln-report', group: 'Skills', kind: 'skill', plugin: null, changed: now, description: 'Use whenever writing up any finding: the format, the evidence, the steps to reproduce it' }])}))`);
+      await s.wait(300);
+      await must(s, `${rows}.some((t) => t.startsWith('/vuln-report'))`, 'the new skill is not in the open list');
+      await s.shot('1-list');
+      await s.js('(() => { const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); })()');
+      await s.js(`(() => { const m = window.__meccha; const c = m.currentChat(); const msg = c.messages.findLast((x) => x.role === 'assistant'); msg.skills = ['vuln-report']; m.emit('message', { chatId: c.id, msg }); })()`);
+      await s.wait(300);
+      await must(s, `document.querySelector('.reply-skills').textContent.startsWith('New skill/vuln-report')`, 'the reply does not say that there is a new skill');
+      await s.js('document.querySelector(".reply-skills").scrollIntoView({ block: "center" })');
+      await s.wait(200);
+      await s.shot('2-reply');
+      await s.js('document.querySelector(".reply-skills .cmd-chip").click()');
+      await must(s, `document.getElementById('input').value === '/vuln-report '`, 'the skill is not in the message box');
+    },
+  },
+  {
     name: 'live-lines',
     state: withChat(fixedDates),
     sessions,

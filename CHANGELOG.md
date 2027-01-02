@@ -2,6 +2,13 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.2 (2027-01-02)
+
+- **A new skill is a command at once.** Type `/` and its name as soon as Meccha has made it, also while it still works and in every other open chat. Before, the list was the one from before the reply, and the app kept an old copy for a minute more.
+- **Your own skills stand in the list a bare `/` opens**, the newest first and marked as skills. Before, you had to know the name.
+- **The chat says that there is a new skill.** It stands under the reply it was made in, and a click puts it in the message box.
+- **`/reload`** reads skills, commands, plugins, helpers and tool servers anew, without a new chat, and says what is new, changed or gone. `/reload-skills` and `/reload-plugins` do the same, and so does the button under Settings, Capabilities.
+
 ## v0.28.1 (2027-01-02)
 
 - **Voice mode ends when you end it.** Its large view could stay on the screen after "End", and no button worked any more until the app was closed. Now it is gone with the click, whatever Meccha is doing, and the microphone closes even if the session no longer answers.

@@ -25,7 +25,7 @@ const turns = new Map();
 // commands whose end stands with their step }
 const lives = new Map();
 const lifeOf = (chatId) => {
-  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null, sending: null, jumping: false, jumped: null, ends: new Set() });
+  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null, sending: null, jumping: false, jumped: null, ends: new Set(), abilities: 0, skills: new Set() });
   return lives.get(chatId);
 };
 
@@ -904,7 +904,24 @@ function takeState(chat, event) {
   }
   if (has('trust')) setUntrusted(chat, event.trust === false || (!!event.trust && event.trust.trusted === false) || /^(restricted|untrusted)/i.test(String(event.trust)));
   if (waits) emit('chats');
+  if (has('abilities') && event.abilities !== life.abilities) {
+    life.abilities = event.abilities;
+    emit('abilities', chat.workspace);
+  }
+  if (Array.isArray(event.new_skills)) madeSkills(chat, life, event.new_skills);
   emit('live', chat.id);
+}
+
+/** A skill Meccha made stands under the reply it was made in: what it is called, and that it can be used. */
+function madeSkills(chat, life, names) {
+  const fresh = names.filter((name) => typeof name === 'string' && name && !life.skills.has(name));
+  const turn = turns.get(chat.id);
+  const msg = turn ? turn.msg : chat.messages.findLast((m) => m.role === 'assistant');
+  if (!fresh.length || !msg) return;
+  fresh.forEach((name) => life.skills.add(name));
+  msg.skills = [...new Set([...(msg.skills || []), ...fresh])];
+  persist(chat.id);
+  emit('message', { chatId: chat.id, msg });
 }
 
 /** The program forgets its background commands when it ends: how each ended stays with the step that started it. */

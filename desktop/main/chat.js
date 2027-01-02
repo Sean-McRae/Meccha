@@ -319,7 +319,11 @@ function heard(s, event) {
   }
   else if (event.type === 'ask') s.asks.set(String(event.id), event);
   else if (event.type === 'ask_closed') s.asks.delete(String(event.id));
-  else if (event.type === 'state') s.state = event;
+  else if (event.type === 'state') {
+    // A skill came or went: the home screen has it with the next "/".
+    if (event.abilities !== (s.state || {}).abilities) lists.clear();
+    s.state = event;
+  }
   else if (event.type === 'queue') s.queue = Array.isArray(event.ids) ? event.ids : [];
   else if (event.type === 'output' && event.done) s.commands.delete(event.id);
   s.out.add(event);
@@ -428,6 +432,7 @@ setInterval(closeIdle, 60000).unref();
 
 /** What a session read at its start has changed (trust, the connection): it starts anew when it has nothing to do. */
 function refresh(cwd = null, except = null) {
+  lists.clear();
   for (const s of sessions.values()) {
     if (s.chat === except) continue;
     if (cwd && path.resolve(s.opts.cwd) !== path.resolve(cwd)) continue;
@@ -784,7 +789,7 @@ async function get({ chat, session, cwd, what, agent, task, before }) {
   if (!s && what === 'commands' && next && !next.closing && next.opts.cwd === cwd) s = next;
   if (!s && what === 'commands') {
     const before = lists.get(cwd);
-    if (before && Date.now() - before.at < 60000) return before.answer;
+    if (before && Date.now() - before.at < 10000) return before.answer;
     const opened = await begin(`list of ${cwd}`, { cwd }, { quiet: true });
     if (!opened.session) return { ok: false, error: opened.error };
     s = opened.session;

@@ -278,6 +278,20 @@
   font-size: var(--fs-body);
 }
 
+.reply-skills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-height: 28px;
+  color: var(--text-3);
+  font-size: var(--fs-ui);
+}
+
+.reply-skills > svg {
+  margin-inline: 2px;
+}
+
 .reply-stopped {
   display: flex;
   align-items: center;

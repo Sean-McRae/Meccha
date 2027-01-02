@@ -1,12 +1,12 @@
 // The commands of the session on screen: every one it knows, the
-// person's own and the skills. Asked of Meccha once per folder and again when
-// the list has grown old.
+// person's own and the skills. What is known is shown at once and read again
+// behind it; Meccha says itself when a skill came or went.
 import { state, currentChat, prefs, setPref } from '../state.js';
-import { emit } from '../bus.js';
+import { emit, on } from '../bus.js';
 import * as engine from '../chat/engine.js';
 import { commandList } from './lines.js';
 
-const FRESH = 60e3;
+const FRESH = 1500; // one list for the keys of one word
 const known = new Map(); // folder → { list, at, loading }
 
 const folderNow = () => (currentChat() || {}).workspace || state.activeWorkspace;
@@ -45,3 +45,10 @@ export function loadCommands(cwd = folderNow()) {
   }
   return had.list ? have() : had.loading;
 }
+
+// A skill, a command or a plugin came or went, in this folder or in all of them.
+on('abilities', (cwd) => {
+  for (const [folder, had] of known) if (!cwd || folder === cwd) had.at = 0;
+  const now = folderNow();
+  if ((!cwd || cwd === now) && known.has(now)) loadCommands(now);
+});

@@ -321,3 +321,27 @@ async fn a_skill_a_command_moves_to_every_folder_stays_as_unconfirmed_as_it_was(
     let opened = execute_tool(&ctx, "Skill", &json!({"skill": "glaze"})).await.output;
     assert!(opened.starts_with("(An agent wrote this skill") && ctx.state.memory.tainted(), "{opened}");
 }
+
+/// A skill is a command as soon as it is there, also in the middle of a turn,
+/// and only what this session made is called new.
+#[tokio::test]
+async fn a_skill_that_is_made_is_a_command_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = session(dir.path(), PermissionMode::BypassPermissions);
+    let rt = &ctx.runtime;
+    look_again(rt);
+    assert!(new_skills(rt).is_empty());
+    let before = rt.abilities.changes();
+    let path = rt.config_dir.join("skills/tide/SKILL.md");
+    let made = execute_tool(&ctx, "Write", &json!({"file_path": path, "content": skill("tide", "Reads the tides")})).await;
+    assert!(!made.is_error && made.output.contains("The skill tide is in use from now on") && made.output.contains("the person types /tide"), "{}", made.output);
+    assert!(rt.abilities.changes() > before && rt.abilities.known().unwrap().skills["tide"].user_invocable);
+    assert_eq!(new_skills(rt), ["tide"]);
+    // One the person puts there is no news to them.
+    let theirs = rt.config_dir.join("skills/ebb");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("SKILL.md"), skill("ebb", "Waits for low water")).unwrap();
+    look_again(rt);
+    assert!(rt.now().skills.contains_key("ebb"));
+    assert_eq!(new_skills(rt), ["tide"]);
+}

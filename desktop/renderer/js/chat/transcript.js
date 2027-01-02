@@ -389,7 +389,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, wordsIn(chat, msg).length, !!msg.meta, !!msg.restsOn].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, (msg.skills || []).length, wordsIn(chat, msg).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -498,6 +498,16 @@ function* endingEls(msg, chat, last) {
       icon('circle-stop', 14),
       h('span', msg.blocks.length ? 'Stopped before it was finished' : 'Stopped before it began'),
       last ? h('button.btn.sm', { type: 'button', onclick: () => (kept ? goOn(chat) : tryAgain(msg, chat)) }, kept ? 'Continue' : 'Try again') : null
+    );
+  }
+  const skills = chat.helper ? [] : msg.skills || [];
+  if (skills.length) {
+    yield h(
+      'div.reply-skills',
+      icon('blocks', 14),
+      h('span', skills.length === 1 ? 'New skill' : 'New skills'),
+      ...skills.map((name) => h('button.cmd-chip', { type: 'button', dataset: { tip: 'Put it in the message box' }, onclick: () => fillComposer(`/${name} `) }, `/${name}`)),
+      h('span', `Meccha also opens ${skills.length === 1 ? 'it' : 'them'} by itself when the work calls for it.`)
     );
   }
   const notes = (msg.notes || []).filter((line) => line && line.trim());

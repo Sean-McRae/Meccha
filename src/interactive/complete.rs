@@ -59,6 +59,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/polish [on|preview|off|plain]", "Turn what you type into a clear prompt"),
     ("Setup", "/browser [private|keep|forget]", "The logins the browser keeps: none for now, or delete them"),
     ("Setup", "/skills [edit|remove|keep|back]", "What Meccha knows how to do, and what it made for itself"),
+    ("Setup", "/reload", "Read skills, commands, plugins and helpers anew, without a new session"),
     ("Setup", "/agents", "The kinds of agents it can call on"),
     ("Setup", "/plugins [search|add|remove|update|market]", "Add what Meccha cannot do yet: find and install plugins"),
     ("Setup", "/mcp", "Connected tool servers"),
@@ -129,6 +130,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("settings", "config"),
     ("plugin", "plugins"),
     ("marketplace", "plugins"),
+    ("reload-skills", "reload"),
+    ("reload-plugins", "reload"),
+    ("refresh", "reload"),
     ("permission", "permissions"),
     ("perms", "permissions"),
     ("stations", "workflow"),
@@ -224,6 +228,11 @@ impl SlashEntry {
 }
 
 pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
+    slash_entries(&agent.runtime.now())
+}
+
+/// The built-in commands, and every command and skill there is in `now`.
+fn slash_entries(now: &crate::context::LoadedContext) -> Vec<SlashEntry> {
     let mut entries: Vec<SlashEntry> = BUILTIN_COMMANDS
         .iter()
         .map(|(group, name, desc)| SlashEntry {
@@ -233,7 +242,6 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
             subcommands: builtin_subcommands(name.split_whitespace().next().unwrap_or("")),
         })
         .collect();
-    let now = agent.runtime.now();
     let mut custom: Vec<SlashEntry> = now
         .commands
         .values()
@@ -541,6 +549,30 @@ impl MenuNav {
 
 /// The commands the prompt offers.
 static COMMANDS: Mutex<Vec<SlashEntry>> = Mutex::new(Vec::new());
+/// Where they came from, and how much had changed there by then: a skill that
+/// is made while Meccha works is offered at once, not after the turn.
+static MADE_OF: Mutex<Option<(std::sync::Arc<crate::abilities::Abilities>, u64)>> = Mutex::new(None);
+
+/// Offer what this agent's session has, now and whenever that changes.
+pub(crate) fn offer_commands(agent: &Agent) {
+    let abilities = agent.runtime.abilities.clone();
+    let changes = abilities.changes();
+    publish_commands(&all_slash_entries(agent));
+    *MADE_OF.lock().unwrap() = Some((abilities, changes));
+}
+
+fn commands_now() -> std::sync::MutexGuard<'static, Vec<SlashEntry>> {
+    if let Some((abilities, seen)) = MADE_OF.lock().unwrap().as_mut() {
+        let changes = abilities.changes();
+        if *seen != changes {
+            if let Some(now) = abilities.known() {
+                publish_commands(&slash_entries(&now));
+                *seen = changes;
+            }
+        }
+    }
+    COMMANDS.lock().unwrap()
+}
 
 pub(crate) fn publish_commands(entries: &[SlashEntry]) {
     *COMMANDS.lock().unwrap() = entries.to_vec();
@@ -553,7 +585,7 @@ static FILES_SEEN: AtomicU64 = AtomicU64::new(0);
 /// Paths to search: files and the directories that hold them.
 /// The commands the prompt offers now.
 pub(crate) fn published() -> Vec<SlashEntry> {
-    COMMANDS.lock().unwrap().clone()
+    commands_now().clone()
 }
 
 struct Files {
@@ -594,7 +626,7 @@ pub(crate) fn files_seen() -> u64 {
 /// one: commands for the whole line, files for the `@word` it is in.
 pub(crate) fn menu_at(line: &str, cursor: usize) -> Option<Menu> {
     if line.starts_with('/') {
-        if let Some(menu) = slash_menu(&COMMANDS.lock().unwrap(), line) {
+        if let Some(menu) = slash_menu(&commands_now(), line) {
             return Some(menu);
         }
     }
@@ -1055,7 +1087,7 @@ pub(crate) fn turn_unknown_command(line: &str) -> Option<Option<String>> {
     if !line.starts_with('/') {
         return None;
     }
-    let commands = COMMANDS.lock().unwrap();
+    let commands = commands_now();
     if commands.is_empty() {
         return None;
     }
@@ -1064,7 +1096,7 @@ pub(crate) fn turn_unknown_command(line: &str) -> Option<Option<String>> {
 
 /// How to use the command a line names, once a space follows it.
 pub(crate) fn usage_row(line: &str, width: usize, color: bool) -> Option<String> {
-    line.starts_with('/').then(|| slash_usage(&COMMANDS.lock().unwrap(), line, width, color)).flatten()
+    line.starts_with('/').then(|| slash_usage(&commands_now(), line, width, color)).flatten()
 }
 
 /// For `/xyz` that matches no command at all: `Some(suggestion)`.

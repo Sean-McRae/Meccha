@@ -54,7 +54,8 @@ fn only_looks(command: &str, args: &str) -> bool {
         return true;
     }
     match command {
-        "" | "?" | "help" | "diff" | "subagents" => true,
+        // Everybody has the same list of abilities, whoever reads it anew.
+        "" | "?" | "help" | "diff" | "subagents" | "reload" => true,
         "status" | "context" | "cost" | "doctor" | "todos" | "agents" | "mcp" | "hooks" | "sessions" | "workflow" => true,
         "model" | "permissions" | "browser" | "notify" | "polish" | "appearance" | "swarm" | "plugins" | "catchup" | "skills" => first.is_empty(),
         "config" => first != "set",

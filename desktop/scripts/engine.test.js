@@ -123,6 +123,28 @@ test('full autonomy: for one chat, told to its session, and shown as that sessio
   assert.strictEqual(store.createChat().settings, undefined, 'the next chat does not take it over');
 });
 
+test('a skill that was made stands under its reply, once, and the list of commands is read again', async () => {
+  const { store, engine } = await parts;
+  const bus = await import('../renderer/js/bus.js');
+  const chat = store.createChat();
+  await engine.send('make a skill', { chatId: chat.id });
+  let told = 0;
+  bus.on('abilities', (cwd) => cwd === chat.workspace && (told += 1));
+  const state = (abilities, skills) => event(chat, { type: 'state', abilities, new_skills: skills });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', abilities: 0, new_skills: [] }, { type: 'turn', id: asked('liveSend')[0].id });
+  assert.strictEqual(told, 0, 'nothing came');
+  state(1, ['tide']);
+  state(1, ['tide']);
+  assert.strictEqual(told, 1);
+  const first = chat.messages.at(-1);
+  assert.deepStrictEqual(first.skills, ['tide']);
+  event(chat, result({}));
+  await engine.send('and another', { chatId: chat.id });
+  event(chat, { type: 'turn', id: asked('liveSend')[1].id });
+  state(2, ['ebb', 'tide']);
+  assert.deepStrictEqual([first.skills, chat.messages.at(-1).skills, told], [['tide'], ['ebb'], 2]);
+});
+
 test('with full autonomy a mode that asks is sent only when the person picks one', async () => {
   const { store, engine } = await parts;
   const autonomy = await import('../renderer/js/autonomy.js');

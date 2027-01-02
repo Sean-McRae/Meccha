@@ -708,6 +708,14 @@
   font-weight: 400;
 }
 
+.mention-tag {
+  flex: none;
+  max-width: 30%;
+  margin-inline-start: 8px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
 .mention-more {
   padding: 7px 8px 5px;
   color: var(--text-3);

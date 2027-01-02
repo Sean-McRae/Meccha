@@ -2,6 +2,7 @@
 // skill of the session, in a list that follows what is typed. The box keeps the keyboard; the list only shows
 // what Enter will take.
 import { state, currentChat } from '../state.js';
+import { on } from '../bus.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { isRtl, kindOf, mentionAt, mentionText, nameOf, wantsMark } from './words.js';
@@ -41,7 +42,7 @@ const COMMANDS = {
     const res = await loadCommands(folderNow());
     return { ...res, items: query ? findCommands(res.list, query) : oftenUsed(res.list, usedCommands()), more: query ? 0 : res.list.length };
   },
-  row: ({ command, sub }) => ({ name: `/${command.name}${sub ? ` ${sub.word}` : ''}`, args: (sub || command).takes, detail: sub ? sub.what : command.what }),
+  row: ({ command, sub }) => ({ name: `/${command.name}${sub ? ` ${sub.word}` : ''}`, args: (sub || command).takes, detail: sub ? sub.what : command.what, tag: command.skill ? command.plugin || 'Skill' : '' }),
   opens: ({ command, sub }) => !sub && command.subs.length > 0,
   text: ({ command, sub }) => `/${command.name}${sub ? ` ${sub.name.replace(/\s*[<[].*$/, '')}` : ''} `,
   // Enter runs what needs nothing more; the rest waits for its words.
@@ -113,12 +114,13 @@ export function createMention(input, box, replace, run) {
     else {
       el.replaceChildren(
         ...items.map((item, i) => {
-          const { icon: sign, name, args, detail } = hit.source.row(item);
+          const { icon: sign, name, args, detail, tag } = hit.source.row(item);
           const row = h(
             'button.menu-item',
             { type: 'button', role: 'option', id: `mention-${i}`, tabindex: '-1', onclick: () => ((moved = true), take(i, false, true)) },
             sign ? icon(sign) : null,
-            h('span.menu-text.truncate', h('span.mention-name', name, args ? h('span.mention-args', ` ${args}`) : null), detail ? h('span.mention-dir', detail) : null)
+            h('span.menu-text.truncate', h('span.mention-name', name, args ? h('span.mention-args', ` ${args}`) : null), detail ? h('span.mention-dir', detail) : null),
+            tag ? h('span.mention-tag.truncate', tag) : null
           );
           row.addEventListener('pointermove', () => {
             if (at === i) return;
@@ -153,9 +155,11 @@ export function createMention(input, box, replace, run) {
     else if (runs) run();
   };
 
-  const ask = async (wanted) => {
+  // `again`: the list is open and may have become another; what was chosen stays.
+  const ask = async (wanted, again = false) => {
     const { source, query } = wanted;
     const mine = (asked += 1);
+    const chosen = again && moved && items[at] ? hit.source.row(items[at]).name : '';
     const slow = setTimeout(() => mine === asked && !el && draw(source.waiting), 300);
     let res;
     try {
@@ -167,8 +171,8 @@ export function createMention(input, box, replace, run) {
     if (mine !== asked || !hit) return;
     items = (res.ok && res.items) || [];
     more = res.more || 0;
-    at = 0;
-    moved = false;
+    at = Math.max(0, chosen ? items.findIndex((item) => source.row(item).name === chosen) : 0);
+    moved = !!chosen && at > 0;
     shown = wanted;
     const key = waiting;
     waiting = '';
@@ -208,6 +212,10 @@ export function createMention(input, box, replace, run) {
     clearTimeout(timer);
     timer = setTimeout(() => ask(next), 50);
   };
+
+  on('commands', (cwd) => {
+    if (el && hit && shown === hit && hit.source === COMMANDS && cwd === folderNow()) ask(hit, true);
+  });
 
   return {
     update,

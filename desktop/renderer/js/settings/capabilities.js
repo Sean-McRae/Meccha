@@ -1,4 +1,5 @@
 import { state, shortPath } from '../state.js';
+import { emit } from '../bus.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { segmented, notice, waiting, details, errorText } from './kit.js';
@@ -8,8 +9,8 @@ const KINDS = {
   skills: {
     label: 'Skills',
     load: (cwd) => window.meccha.skillsList(cwd),
-    lead: 'Ways of working Meccha takes up by itself when a task calls for them. Type / in a message to start one yourself.',
-    empty: ['No skills here', 'A skill is a folder with a SKILL.md file, kept in .meccha/skills inside this folder.'],
+    lead: 'Ways of working Meccha takes up by itself when a task calls for them. Type / and its name in a message to start one yourself.',
+    empty: ['No skills here', 'Ask Meccha to make one. Or add your own: a folder with a SKILL.md file, in .meccha/skills inside this folder.'],
     find: 'Find a skill',
   },
   agents: {
@@ -68,8 +69,16 @@ export default {
     const searchBox = h('div.search-box', icon('search', 14), search);
     const problem = h('div.form-error', { role: 'alert' });
     const edit = h('button.btn.sm', { type: 'button', onclick: () => openConfig() }, icon('file-pen', 14), 'Edit configuration');
-    const again = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Read again', onclick: () => { delete answers[kind]; delete parts[kind]; show(); } }, icon('refresh-cw', 14));
+    const again = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Reload, in the open chats too', 'aria-label': 'Reload', onclick: reload }, icon('refresh-cw', 14));
     const tabs = segmented({ label: 'Kind', value: kind, options: Object.entries(KINDS).map(([value, k]) => ({ value, label: k.label })), onchange: (value) => { kind = value; search.value = ''; show(); } });
+
+    function reload() {
+      answers = {};
+      parts = {};
+      // Each chat reads everything anew with its next message.
+      window.meccha.liveRefresh({}).catch(() => {}).then(() => emit('abilities'));
+      show();
+    }
 
     async function openConfig() {
       clear(problem);
@@ -116,7 +125,7 @@ export default {
       }
       const groups = [['Yours and this folder’s', shown.filter((i) => !i.builtin)], ['Comes with Meccha', shown.filter((i) => i.builtin)]].filter(([, rows]) => rows.length);
       for (const [title, rows] of groups) {
-        list.append(h('section.cap-group', groups.length > 1 || !rows[0].builtin ? h('h3', title, h('span.count.tnum', String(rows.length))) : null, h('div.cap-rows', rows.map((item) => h('div.cap-row', h('div.cap-name.selectable', item.name), h('div.cap-detail.selectable', item.description || 'No description'))))));
+        list.append(h('section.cap-group', groups.length > 1 || !rows[0].builtin ? h('h3', title, h('span.count.tnum', String(rows.length))) : null, h('div.cap-rows', rows.map((item) => h('div.cap-row', h('div.cap-name.selectable', kind === 'skills' && !item.builtin ? `/${item.name}` : item.name), h('div.cap-detail.selectable', item.description || 'No description'))))));
       }
     }
 

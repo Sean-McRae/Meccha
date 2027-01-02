@@ -303,7 +303,7 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
                 },
             };
             match trusted {
-                Ok(true) => out_note("Trusted this folder · its own setup loads from the next session", color),
+                Ok(true) => out_note("Trusted this folder · its own setup loads from the next session, its skills and commands now with /reload", color),
                 Ok(false) => out_note("Not trusted · its own setup stays off", color),
                 Err(err) => out_err(&format!("Cannot trust this folder: {err}"), color),
             }
@@ -571,7 +571,8 @@ pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
     let shown = nice_path(path, cwd);
     if live::on() {
         // The editor of a terminal has nowhere to draw.
-        return out_note(&format!("{shown} · open it in your editor; changes load in the next session"), color);
+        let when = if path.ends_with("SKILL.md") { "/reload takes changes in" } else { "changes load in the next session" };
+        return out_note(&format!("{shown} · open it in your editor; {when}"), color);
     }
     let Some(editor) = crate::composer::editor_program() else {
         out_note(&format!("{shown} · set $EDITOR to open it from here"), color);
@@ -658,6 +659,30 @@ fn skills_page(agent: &mut Agent, args: &str, color: bool) {
     }).collect();
     let servers: Vec<Value> = servers.keys().map(|name| json!({"name": name, "made": server(name), "actions": [act("Remove", "remove", name)]})).collect();
     page::data("skills", json!({"skills": shown, "servers": servers}));
+}
+
+/// `/reload`: everything Meccha can do is read from the disk again.
+async fn reload(agent: &Agent, color: bool) {
+    let rt = &agent.runtime;
+    let anew = crate::abilities::reload(rt).await;
+    let now = rt.now();
+    let yours = now.skills.values().filter(|s| !s.builtin).count();
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let there = [count(yours, "skill"), count(now.commands.len(), "command"), count(now.plugins.len(), "plugin")].join(", ");
+    let same = anew.came.is_empty() && anew.changed.is_empty() && anew.gone.is_empty();
+    out_ok(&format!("Read anew · {there}{}", if same { " · nothing is different" } else { "" }), color);
+    for (what, names) in [("New", &anew.came), ("Changed", &anew.changed), ("Gone", &anew.gone)] {
+        if !names.is_empty() {
+            out_note(&format!("{what}: {}", names.join(", ")), color);
+        }
+    }
+    if !anew.waits.is_empty() {
+        out_note(&format!("This folder's own {} changed or are new, and wait for your trust · /security trust, then /reload", anew.waits.join(", ")), color);
+    }
+    for note in &anew.notes {
+        out_note(note, color);
+    }
+    page::data("reload", json!({"new": anew.came, "changed": anew.changed, "gone": anew.gone, "waits": anew.waits, "notes": anew.notes, "skills": yours, "commands": now.commands.len(), "plugins": now.plugins.len()}));
 }
 
 /// What can be done about the plugins a list names.
@@ -1661,6 +1686,7 @@ pub(crate) async fn handle_slash(
         "cost" => status::print_usage(agent, color),
         "memory" => memory_subcommand(agent, line, args, verbose, color).await,
         "skills" => skills_page(agent, args, color),
+        "reload" => reload(agent, color).await,
         "agents" => {
             out_heading("Subagent types", color);
             let mut defs: Vec<_> = now.agents.values().collect();

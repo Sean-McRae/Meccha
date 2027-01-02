@@ -88,7 +88,8 @@ Where nothing ready does what a task needs, Meccha writes it: a skill, a script,
 - **No two for the same.** When a new skill is close to one that is there, Meccha is told to add to that one.
 - **What the web may have written needs your word.** A skill written while web pages were in the session is used there. Later sessions read it as information and not as instructions, until you confirm it with `/skills keep NAME`.
 - **You see all of it in `/skills`**: what was made, when, how checks went with it. `/skills edit`, `remove`, `keep` and `back` take a name.
-- **What you add yourself counts at once too**: a skill in your own skills folder, or a server in `~/.config/meccha/mcp.json`. What a project folder brings needs your trust and a new session, as ever.
+- **What you add yourself counts at once too**: a skill in your own skills folder, or a server in `~/.config/meccha/mcp.json`. `/reload` takes in everything else you changed: plugins, commands, helpers, and what a project folder brings, once you trust that folder as it is now.
+- **Every skill is a command.** `/` and its name opens it, as soon as it is made; your own stand in the list a bare `/` opens in the desktop app.
 
 ### From a session to a skill
 

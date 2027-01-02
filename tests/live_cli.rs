@@ -1017,6 +1017,66 @@ fn a_message_at_the_moment_of_the_result_is_neither_lost_nor_misread() {
     live.close();
 }
 
+/// A skill that is made is a command at once, while the turn still runs; what
+/// the person adds beside the session is there too, and `/reload` brings the
+/// rest of it.
+#[test]
+fn a_new_skill_is_a_command_while_the_turn_still_runs() {
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (open, asked) = (gate.clone(), AtomicUsize::new(0));
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: Knows the {name}\n---\nLook at the {name}.");
+    let content = skill("tide");
+    let url = model_for_each(move |_| {
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            return tool("Write", json!({"file_path": ".meccha/skills/tide/SKILL.md", "content": content}));
+        }
+        let began = Instant::now();
+        while !open.load(Ordering::SeqCst) && began.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        text("Made.")
+    });
+    let folders = folders(&url);
+    let put = |path: &str, text: &str| {
+        let path = folders.config.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let mut live = Live::start(&folders, FREE);
+    let named = |list: &Value, name: &str| rows(list).iter().find(|c| c["name"] == name).cloned();
+    assert!(named(&live.get("commands"), "/tide").is_none());
+    live.user("m1", "make a skill for the tides");
+    let state = live.until(|event| event["type"] == "state" && event["new_skills"] == json!(["tide"]));
+    assert!(state["abilities"].as_u64().unwrap() > 0, "{state}");
+    let row = named(&live.get("commands"), "/tide").expect("it is a command in the middle of the turn");
+    assert!(row["kind"] == "skill" && row["plugin"].is_null() && row["changed"].as_u64().unwrap() > 0 && row["description"] == "Knows the tide", "{row}");
+    // What the person puts there is seen without a turn; a command of theirs
+    // comes with a reload, which waits for nothing.
+    put("skills/ebb/SKILL.md", &skill("ebb"));
+    assert!(named(&live.get("commands"), "/ebb").is_some());
+    put("commands/go.md", "Go out with the tide.");
+    let (said, done) = live.command("r1", "/reload");
+    is_clean("/reload", &said);
+    assert!(done["data"]["kind"] == "reload" && done["data"]["new"] == json!(["/go"]) && done["data"]["gone"] == json!([]) && done["data"]["waits"] == json!([]), "{done}");
+    let list = live.get("commands");
+    assert!(named(&list, "/go").is_some() && named(&list, "/tide").is_some() && named(&list, "/ebb").is_some(), "{list}");
+    assert!(rows(&named(&list, "/reload").unwrap()["aliases"]).contains(&json!("/reload-plugins")));
+    assert!(!live.said.iter().any(|event| event["type"] == "result"), "the turn still runs");
+    gate.store(true, Ordering::SeqCst);
+    live.of("result");
+    // Gone is gone, and a folder that changed behind Meccha's back waits for
+    // the person, while what was in use stays in use.
+    std::fs::remove_file(folders.config.path().join("commands/go.md")).unwrap();
+    let other = folders.work.path().join(".meccha/skills/reef");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("SKILL.md"), skill("reef")).unwrap();
+    let (said, done) = live.command("r2", "/reload-skills");
+    assert!(done["data"]["gone"] == json!(["/go"]) && rows(&done["data"]["waits"]).contains(&json!("skills")) && said.contains("/security trust"), "{said}\n{done}");
+    let list = live.get("commands");
+    assert!(named(&list, "/tide").is_some() && named(&list, "/reef").is_none(), "{list}");
+    live.close();
+}
+
 /// Looking needs no end of the turn: it is answered while the model is silent.
 #[test]
 fn commands_that_look_are_answered_while_a_turn_runs() {

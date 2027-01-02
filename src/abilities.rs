@@ -31,6 +31,8 @@ enum What {
     Plugin(String),
     Skill(String),
     Server(String),
+    /// A kind of helper.
+    Helper(String),
 }
 
 #[derive(Default)]
@@ -59,6 +61,8 @@ struct Inner {
     /// The skills opened so far that can be written, with their names, and
     /// whether one was spoken of in [`mended`].
     opened: BTreeMap<PathBuf, (String, bool)>,
+    /// The files of the skills this session made.
+    made: Vec<PathBuf>,
 }
 
 /// What a look at the places found to do.
@@ -81,6 +85,11 @@ impl Abilities {
     /// of these.
     pub fn changes(&self) -> u64 {
         self.lock().changes
+    }
+
+    /// Everything there is now, once anybody asked for it.
+    pub fn known(&self) -> Option<Arc<LoadedContext>> {
+        self.lock().now.clone()
     }
 }
 
@@ -303,15 +312,115 @@ pub async fn meet(rt: &Arc<Runtime>) {
 /// is to say of the servers that started, or did not.
 pub async fn settle(rt: &Runtime) -> Vec<String> {
     let todo = rt.abilities.lock().look(rt);
+    carry_out_and_tell(rt, todo, "Once that is mended, Plugins connect starts it anew.").await
+}
+
+/// `again`: what starts one anew that does not run.
+async fn carry_out_and_tell(rt: &Runtime, todo: Vec<Do>, again: &str) -> Vec<String> {
     let started: Vec<String> = todo.iter().filter_map(|d| if let Do::Start(name, _) = d { Some(name.clone()) } else { None }).collect();
     let mut out = Vec::new();
     for (name, result) in started.into_iter().zip(carry_out(rt, todo).await) {
         out.push(match result {
             Ok(tools) => format!("The tool server {name} runs. {}", offered(&tools)),
-            Err(why) => format!("The tool server {name} does not run: {why}\nOnce that is mended, Plugins connect starts it anew."),
+            Err(why) => format!("The tool server {name} does not run: {why}\n{again}"),
         });
     }
     out
+}
+
+/// What a [`reload`] found to be different, by name.
+#[derive(Default)]
+pub struct Anew {
+    pub came: Vec<String>,
+    pub changed: Vec<String>,
+    pub gone: Vec<String>,
+    /// What of the folder waits until the person trusts it as it is now.
+    pub waits: Vec<String>,
+    /// What there is to say of tool servers, and of files nobody can read.
+    pub notes: Vec<String>,
+}
+
+/// Everything is read from the disk again, as at the start: skills, commands,
+/// kinds of helpers, plugins and tool servers. Only the person asks for it.
+/// What lies in the folder joins where the folder is trusted as it is now;
+/// where not, what was in use stays in use.
+pub async fn reload(rt: &Runtime) -> Anew {
+    let mut todo = {
+        let mut inner = rt.abilities.lock();
+        inner.looked = None;
+        inner.look(rt)
+    };
+    let mut anew = Anew::default();
+    if let Some(mut options) = rt.loaded.found.options.clone() {
+        if !options.bare {
+            options.trust = Some(!crate::security::trust::state(&rt.config_dir, &rt.cwd).restricted());
+        }
+        let mut fresh = crate::context::load_context(&options);
+        let before = rt.now();
+        anew.waits = fresh.restricted.clone();
+        if !anew.waits.is_empty() {
+            let here = |path: &Path| !path.starts_with(&rt.config_dir) && path.is_file();
+            fresh.skills.extend(before.skills.iter().filter(|(_, s)| !s.builtin && s.plugin.is_none() && here(&s.path)).map(|(n, s)| (n.clone(), s.clone())));
+            fresh.commands.extend(before.commands.iter().filter(|(_, c)| c.plugin.is_none() && here(&c.path)).map(|(n, c)| (n.clone(), c.clone())));
+            for (name, agent) in &before.agents {
+                fresh.agents.entry(name.clone()).or_insert_with(|| agent.clone());
+            }
+        }
+        let skills = anew.compare(&before.skills, &fresh.skills, "/", |s| s.mark().to_string());
+        let commands = anew.compare(&before.commands, &fresh.commands, "/", |c| format!("{c:?}"));
+        let helpers = anew.compare(&before.agents, &fresh.agents, "", |a| format!("{a:?}"));
+        anew.notes.extend(fresh.warnings.iter().filter(|w| !before.warnings.contains(w)).cloned());
+        let statuses = rt.mcp.statuses();
+        for (name, config) in fresh.mcp_servers.iter().filter(|(_, c)| !c.disabled) {
+            let runs = statuses.iter().any(|s| s.name == *name && s.error.is_none());
+            if !runs && !todo.iter().any(|d| matches!(d, Do::Start(n, _) | Do::Stop(n) if n == name)) {
+                todo.push(Do::Start(name.clone(), config.clone()));
+            }
+        }
+        let strangers = folder_skills(&rt.cwd).into_iter().filter(|p| !fresh.skills.values().any(|s| s.path == *p)).collect();
+        crate::permissions::set_read_only_agents(&rt.cwd, &fresh.agents.values().cloned().collect::<Vec<_>>());
+        let mut inner = rt.abilities.lock();
+        inner.strangers = strangers;
+        (inner.installed, inner.skills) = (fresh.found.installed.clone(), fresh.found.skills.clone());
+        inner.change(rt, |now| {
+            (now.skills, now.commands, now.agents, now.plugins) = (fresh.skills, fresh.commands, fresh.agents, fresh.plugins);
+            now.mcp_servers.extend(fresh.mcp_servers);
+            (now.gone, now.restricted) = (fresh.gone, fresh.restricted);
+        });
+        skills.into_iter().for_each(|name| inner.note(What::Skill(name)));
+        helpers.into_iter().for_each(|name| inner.note(What::Helper(name)));
+        inner.changes += u64::from(!commands.is_empty());
+    }
+    anew.notes.extend(carry_out_and_tell(rt, todo, "/reload tries it again.").await);
+    anew
+}
+
+impl Anew {
+    /// The names whose things are not what they were.
+    fn compare<T>(&mut self, before: &BTreeMap<String, T>, now: &BTreeMap<String, T>, sign: &str, says: impl Fn(&T) -> String) -> Vec<String> {
+        let mut names = Vec::new();
+        for (name, one) in now {
+            let to = match before.get(name) {
+                None => &mut self.came,
+                Some(was) if says(was) != says(one) => &mut self.changed,
+                Some(_) => continue,
+            };
+            to.push(format!("{sign}{name}"));
+            names.push(name.clone());
+        }
+        for name in before.keys().filter(|n| !now.contains_key(*n)) {
+            self.gone.push(format!("{sign}{name}"));
+            names.push(name.clone());
+        }
+        names
+    }
+}
+
+/// The skills this session made that the person can open by their name.
+pub fn new_skills(rt: &Runtime) -> Vec<String> {
+    let inner = rt.abilities.lock();
+    let Some(now) = inner.now.as_ref().filter(|_| !inner.made.is_empty()) else { return Vec::new() };
+    now.skills.values().filter(|s| s.user_invocable && inner.made.contains(&s.path)).map(|s| s.name.clone()).collect()
 }
 
 async fn carry_out(rt: &Runtime, todo: Vec<Do>) -> Vec<Result<Vec<ToolDef>, String>> {
@@ -431,6 +540,11 @@ pub fn news(rt: &Runtime, since: u64, may: &dyn Fn(&str) -> bool, window: usize)
                 None => rows.push_str(&format!("- {name} (skill): gone\n")),
             },
             What::Skill(_) => {}
+            What::Helper(name) if may("Agent") => match now.agents.get(name) {
+                Some(agent) => rows.push_str(&format!("- {name} (helper for the Agent tool): {}\n", words(&agent.description))),
+                None => rows.push_str(&format!("- {name} (kind of helper): gone\n")),
+            },
+            What::Helper(_) => {}
             What::Server(name) if of_plugins.contains(name) => {}
             What::Server(name) => rows.push_str(&server("", name)),
         }
@@ -505,7 +619,7 @@ fn wrote(ctx: &ToolContext, path: &Path, was: Option<&str>) -> String {
         return String::new();
     }
     let Some(skill) = crate::context::skill_at(path) else { return String::new() };
-    let (name, torn, about) = (skill.name.clone(), skill.torn, skill.description.clone());
+    let (name, torn, about, typed) = (skill.name.clone(), skill.torn, skill.description.clone(), skill.user_invocable);
     let key = path.parent().and_then(Path::file_name).unwrap_or_default().to_os_string();
     let holds_a_code = crate::code::read_to_string(path).is_ok_and(|text| crate::memory::codes::for_another_chat(&text) != text);
     let everywhere = rt.config_dir.join("skills");
@@ -515,7 +629,11 @@ fn wrote(ctx: &ToolContext, path: &Path, was: Option<&str>) -> String {
     }
     let record = crate::skill_record::written(ctx, &skill, was, &now.skills);
     inner.put(rt, skill);
-    let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it.{record}");
+    if was.is_none() && !inner.made.iter().any(|p| p == path) {
+        inner.made.push(path.to_path_buf());
+    }
+    let theirs = if typed { format!(", and the person types /{name}") } else { String::new() };
+    let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it{theirs}.{record}");
     if here && was.is_none() {
         out.push_str(&format!(" Only this folder has it. If it holds for such work anywhere, its place is {} instead.", meccha_sys::path::shown(&everywhere.join(key).join("SKILL.md"))));
     } else if !here {

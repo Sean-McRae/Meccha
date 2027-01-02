@@ -204,6 +204,9 @@ fn now() -> Option<Value> {
         "needs": needs(),
         "title": seen.title,
         "trust": seen.trust,
+        // Grows with every skill, command, plugin and server that comes or goes.
+        "abilities": seen.ctx.runtime.abilities.changes(),
+        "new_skills": crate::abilities::new_skills(&seen.ctx.runtime),
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
         "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
         "watching": crate::tools::watch::now_here(&seen.ctx.session_id),
@@ -339,7 +342,13 @@ pub(super) fn get(id: Value, said: &Value) {
     let (what, agent_id, task_id, before) = (text("what"), text("agent_id"), text("task_id"), said["before"].as_u64());
     tokio::spawn(async move {
         let found = match what.as_str() {
-            "commands" => Ok(commands()),
+            "commands" => {
+                // What somebody put there since the last step is meant too.
+                if let Some(runtime) = runtime() {
+                    crate::abilities::look_again(&runtime);
+                }
+                Ok(commands())
+            }
             "state" => now().ok_or_else(|| "the session has not begun".to_string()),
             "models" => models().await,
             "agent" => helper_record(&agent_id).map(|record| super::helper::session(&record).0),
@@ -357,12 +366,28 @@ pub(super) fn get(id: Value, said: &Value) {
     });
 }
 
+fn runtime() -> Option<std::sync::Arc<crate::runtime::Runtime>> {
+    lock(&SEEN).as_ref().map(|seen| seen.ctx.runtime.clone())
+}
+
 pub(crate) fn commands() -> Value {
     let all = crate::interactive::complete::published();
+    let there = runtime().map(|runtime| runtime.now());
     all.iter()
         .map(|entry| {
             let subcommands: Vec<Value> = entry.subcommands.iter().map(|(name, about)| json!({"name": name, "description": super::keys_as_commands(about)})).collect();
-            json!({"name": entry.name, "description": super::keys_as_commands(&entry.description), "group": entry.group, "subcommands": subcommands})
+            let mut said = json!({"name": entry.name, "description": super::keys_as_commands(&entry.description), "group": entry.group, "subcommands": subcommands});
+            let others = crate::interactive::complete::other_names(entry.command_plain());
+            if !others.is_empty() {
+                said["aliases"] = json!(others);
+            }
+            if let Some(skill) = there.as_ref().filter(|_| entry.group == "Skills").and_then(|now| now.skills.get(entry.command_plain())) {
+                said["kind"] = json!("skill");
+                let changed = std::fs::metadata(&skill.path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                said["plugin"] = json!(skill.plugin.as_ref().map(|p| &p.name));
+                said["changed"] = json!(changed.map(|d| d.as_millis() as u64));
+            }
+            said
         })
         .collect()
 }

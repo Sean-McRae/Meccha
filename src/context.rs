@@ -545,6 +545,8 @@ pub struct Found {
     pub skills: BTreeMap<PathBuf, u64>,
     /// The servers in the person's own `mcp.json`.
     pub servers: BTreeMap<String, McpServerConfig>,
+    /// How it was looked for, to look the same way again (`/reload`).
+    pub options: Option<LoadOptions>,
 }
 
 pub fn encode_project_dir(cwd: &Path) -> String {
@@ -1455,6 +1457,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         installed: store.installed().unwrap_or_default().into_iter().filter(|i| i.enabled).map(|i| i.root).collect(),
         skills: BTreeMap::new(),
         servers: if options.bare { BTreeMap::new() } else { own_servers(&cfg_dir).unwrap_or_default() },
+        options: Some(options.clone()),
     };
     let project = in_json(&options.cwd);
     let mut brought: HashMap<PathBuf, Brought> = HashMap::new();

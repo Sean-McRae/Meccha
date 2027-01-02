@@ -14,7 +14,8 @@ function takesOf(name, args, known) {
 
 /**
  * One shape for what the session lists: [{ name, args, takes, example, what,
- * group, subs: [{ name, what, word, takes, example }], quiet, skill }]. `name`
+ * group, subs: [{ name, what, word, takes, example }], quiet, skill, plugin,
+ * changed }]. `plugin` is the one that brought a skill, or ''. `name`
  * without its slash; `args` as the program writes them, `takes` for people.
  */
 export function commandList(data) {
@@ -32,7 +33,7 @@ export function commandList(data) {
       return { ...s, word, ...takesOf(`${name} ${word}`, args, !skill) };
     });
     const args = str(item.args) || str(item.argument_hint) || rest;
-    out.push({ name, args, ...takesOf(name, args, !skill && !/^yours$/i.test(group)), what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill });
+    out.push({ name, args, ...takesOf(name, args, !skill && !/^yours$/i.test(group)), what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill, plugin: str(item.plugin), changed: Number(item.changed) || 0 });
   }
   return out;
 }
@@ -49,10 +50,14 @@ export function titleOfLine(line) {
 // What people ask for most, until this person's own use says otherwise.
 const OFTEN = ['mission', 'plan', 'review', 'diff', 'rewind', 'inbox', 'memory', 'model', 'resume', 'help'];
 
-/** What a bare "/" offers: this person's commands of late, then the common ones. */
+/**
+ * What a bare "/" offers: this person's commands of late, the skills that are
+ * their own, the newest first, then the common ones.
+ */
 export function oftenUsed(list, used = [], most = 9) {
-  const names = [...new Set([...used, ...OFTEN])];
-  const found = names.map((name) => list.find((c) => c.name === name)).filter((c) => c && !NOT_HERE.has(c.name)).slice(0, most);
+  const own = list.filter((c) => c.skill && !c.plugin && !used.includes(c.name)).sort((a, b) => b.changed - a.changed).slice(0, 5).map((c) => c.name);
+  const names = [...new Set([...used, ...own, ...OFTEN])];
+  const found = names.map((name) => list.find((c) => c.name === name)).filter((c) => c && !NOT_HERE.has(c.name)).slice(0, most + own.length);
   return found.length > 3 ? found.map((command) => ({ command })) : findCommands(list, '').slice(0, most);
 }
 

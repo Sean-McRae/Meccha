@@ -615,7 +615,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     if !kept.is_empty() {
         crate::composer::lock(&composer).editor.set(kept.join("\n"));
     }
-    publish_commands(&all_slash_entries(&agent));
+    offer_commands(&agent);
     let saved = &agent.runtime.app_config;
     if !crate::live::on() {
         theme::open_session(saved);
@@ -903,7 +903,7 @@ impl Repl {
         }
         let agent = &self.agent;
         publish_mode(agent);
-        publish_commands(&all_slash_entries(agent));
+        offer_commands(agent);
         if crate::live::on() {
             if self.vocabulary_due && crate::dictate::settings().on {
                 self.vocabulary_due = false;

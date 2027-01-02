@@ -86,6 +86,10 @@ test('a bare "/" offers what this person uses, then what most do', async () => {
   const list = commandList(['mission', 'plan', 'review', 'doctor', 'memory', 'exit'].map((name) => ({ name })));
   assert.deepEqual(oftenUsed(list, ['doctor', 'exit', 'gone']).map((r) => r.command.name), ['doctor', 'mission', 'plan', 'review', 'memory']);
   assert.equal(oftenUsed(commandList([{ name: 'one' }, { name: 'two' }])).length, 2, 'an unknown list is shown as it is');
+  // Skills of their own stand there without being looked for, the newest first; those of a plugin wait to be typed.
+  const skill = (name, changed, plugin = null) => ({ name: `/${name}`, group: 'Skills', kind: 'skill', plugin, changed });
+  const more = [...['mission', 'plan', 'review'].map((name) => ({ name })), skill('old', 1), skill('vuln-report', 9), skill('film', 99, 'studio')];
+  assert.deepEqual(oftenUsed(commandList(more), ['plan']).map((r) => r.command.name), ['plan', 'vuln-report', 'old', 'mission', 'review']);
   assert.deepEqual(['/rewind', '/release-notes 2.1', '/constructor'].map(titleOfLine), ['Go back', 'Release notes', 'Constructor']);
 });
 
