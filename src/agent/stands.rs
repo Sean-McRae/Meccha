@@ -27,7 +27,7 @@ const CHECKS: &[&str] = &["Bash", "BashOutput", "Read", "Grep", "Glob", "Compare
 
 /// How many steps in a row only checked what was made before them: none when
 /// nothing was made, or when something else came after it.
-fn checked_only(messages: &[Message]) -> usize {
+pub(super) fn checked_only(messages: &[Message]) -> usize {
     let mut steps = 0;
     for message in messages.iter().rev().filter(|m| m.role == "assistant") {
         let calls: Vec<&str> = message.content.iter().filter_map(|b| if let Block::ToolUse { name, .. } = b { Some(name.as_str()) } else { None }).collect();
