@@ -674,6 +674,9 @@ impl Drive<'_> {
     /// again as the agent meant it: nothing has been done by then.
     async fn step(&self, call: Call, notes: &mut Vec<String>) -> Outcome {
         let (from, told) = (Instant::now(), notes.len());
+        if !crate::tools::browser::looks_only(&call) {
+            crate::tools::so_far::acts();
+        }
         self.judged.lock().unwrap().clear();
         let mut again = false;
         loop {

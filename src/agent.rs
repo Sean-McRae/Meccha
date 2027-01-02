@@ -500,6 +500,10 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
 
+/// Thoughts in a row that are gone on from because their line broke; then the
+/// reply is asked for again, each time after a longer wait.
+const MAX_THOUGHTS_KEPT: usize = 5;
+
 /// Opens what a model hears whose whole reply was thought.
 pub const ONLY_THOUGHT_OPEN: &str = "<only_thought>";
 
@@ -5131,6 +5135,7 @@ impl Agent {
         let mut no_answer = 0usize;
         // Replies in a row that were only thought, and whether the last went back.
         let mut only_thought = (0, false);
+        let mut thoughts_kept = 0usize;
         let mut overflow_recoveries = 0usize;
         let mut refused_afresh = false;
         // From where on the person was told that nothing new comes.
@@ -5462,7 +5467,7 @@ impl Agent {
             // Between two steps the next result says more than more thought.
             let after_a_result = crate::provider::after_a_result(&self.messages);
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
-            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
+            let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: thoughts_kept < MAX_THOUGHTS_KEPT, ..crate::models::CallOptions::lane(lane) };
             let options = match self.depth {
                 0 => crate::models::CallOptions { need: self.their_words.then_some(swarm::order::Need::Answer), ..options },
                 _ => crate::models::CallOptions { ticket: swarm::order::ticket(), firm: made_way, ..options },
@@ -5588,6 +5593,9 @@ impl Agent {
             let calls = &profile.profile.calls;
             let mut recovered = Recovered::None;
             let response = response.map(|mut r| {
+                if r.broke_in_thought() {
+                    return r;
+                }
                 recovered = Self::recover_tool_calls(&mut r, &request.tools, calls.recover_from_reasoning, std::mem::take(&mut told_to_call));
                 // Held text that was not a call after all is shown now.
                 if recovered == Recovered::None && !held.is_empty() {
@@ -5693,6 +5701,12 @@ impl Agent {
             }
             crate::daemon::journal::record_turn(&self.state, &self.session_dir, &response.model, &response.usage);
             self.observe_reply(tx, &request, &response, recovered, lane);
+            // What was thought when the line broke is not thought again.
+            if response.broke_in_thought() {
+                thoughts_kept += 1;
+                self.goes_on_from_thought(tx, &response);
+                continue;
+            }
             let has_actionable = response.content.iter().any(|block| match block {
                 Block::Text { text } => !text.trim().is_empty(),
                 Block::ToolUse { .. } => true,
@@ -5744,6 +5758,7 @@ impl Agent {
             empty_response_retries = 0;
             no_answer = 0;
             only_thought = (0, false);
+            thoughts_kept = 0;
 
             // A name slightly off (case, a namespace, a leaked template
             // token, a common alias) is the tool it plainly means; arguments

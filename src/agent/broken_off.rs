@@ -155,6 +155,27 @@ impl Agent {
         }
     }
 
+    /// The line broke before the reply came to more than a thought and the
+    /// beginning of a text.
+    pub(super) fn goes_on_from_thought(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, reply: &crate::provider::LlmResponse) {
+        self.emit_tx(tx, AgentEvent::Notice("Connection lost mid-reply · going on from what had arrived".to_string()));
+        self.streamed_reply.lock().unwrap().clear();
+        let text = reply.text();
+        let mut said = "";
+        if !text.trim().is_empty() {
+            let message = Message::assistant_text(text.trim_end().to_string());
+            self.messages.push(message.clone());
+            self.persist_message(&message);
+            self.emit_tx(tx, AgentEvent::AssistantMessage(message));
+            said = "Your text stands above up to its last word.\n";
+        }
+        let thought = reply.thought();
+        self.push_harness_message(
+            tx,
+            format!("{BROKEN_OFF_OPEN}\nThe connection broke during your last reply; nothing was done by it.\n{said}What you had thought by then:\n<thought>\n{}\n</thought>\nGo on from there: what it settles need not be thought again.\n</reply_broken_off>", thought.trim()),
+        );
+    }
+
     /// The reply ends here. `ahead` has come to rest. Whether anything had
     /// come of it, and whether anything of it was done.
     pub(super) fn break_off(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, ahead: Option<ahead::Ahead>, mut unsaid: Unsaid, held: &str, why: Why) -> (bool, bool) {

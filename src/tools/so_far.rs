@@ -41,6 +41,7 @@ struct Going {
     state: Arc<AppState>,
     tx: Option<UnboundedSender<AgentEvent>>,
     call: String,
+    session: String,
     said: Mutex<Option<Instant>>,
 }
 
@@ -52,7 +53,7 @@ tokio::task_local! {
 /// when it ends, and stays when it is dropped itself.
 pub async fn watched<T>(ctx: &ToolContext, work: impl Future<Output = T>) -> T {
     ctx.state.so_far.set(None);
-    let going = Going { state: ctx.state.clone(), tx: ctx.event_tx.clone(), call: ctx.call.clone(), said: Mutex::default() };
+    let going = Going { state: ctx.state.clone(), tx: ctx.event_tx.clone(), call: ctx.call.clone(), session: ctx.session_id.clone(), said: Mutex::default() };
     let out = GOING.scope(going, work).await;
     ctx.state.so_far.set(None);
     out
@@ -61,6 +62,12 @@ pub async fn watched<T>(ctx: &ToolContext, work: impl Future<Output = T>) -> T {
 /// From inside such a call: what it hands back if it is stopped from here on.
 pub fn hands_back(hand: impl FnOnce() -> Cut + Send + 'static) {
     let _ = GOING.try_with(|g| g.state.so_far.set(Some(Box::new(hand))));
+}
+
+/// From inside such a call: its next step is about to be done. A film shows
+/// what came of each.
+pub fn acts() {
+    let _ = GOING.try_with(|g| super::record::acts(&g.session));
 }
 
 /// From inside such a call: how far it is, for the person who waits.

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,12 @@ const GOES: f64 = 0.3;
 const GOES_FAR: f64 = 0.5;
 /// What came of an action is seen at least this long.
 const RESULT: f64 = 1.5;
+/// And this long before the next thing is done, however fast the hands are.
+const SEEN: f64 = 1.0;
+/// What goes on changing for so long, and so many times a second, moves by
+/// itself: nobody waits there for what came of a press.
+const MOVES_FOR: f64 = 3.0;
+const MOVES: f64 = 6.0;
 /// A page full of something new stands this much longer before the rest of
 /// its standstill is left out, one with less as much less.
 const READS: f64 = 3.0;
@@ -90,8 +96,10 @@ const AS_IT_IS: f32 = 0.92;
 /// Less than this is no going close, only a restless picture: then all of it
 /// stays to be seen.
 const CLOSE: f32 = 1.25;
-/// Pictures that wait to be written. The hands may be quicker for a moment.
+/// Pictures that wait to be looked at. The hands may be quicker for a moment.
 const WAITING: usize = 6;
+/// Bytes of pictures that wait to be written.
+const AHEAD: usize = 256 << 20;
 /// Around a picture that has another shape than the first.
 const EDGE: Rgb<u8> = Rgb([24, 24, 24]);
 
@@ -662,17 +670,19 @@ struct Making {
     path: PathBuf,
     /// Of the picture, without the strip under it.
     size: (u32, u32),
-    strip: Option<RgbImage>,
+    strip: Option<Arc<RgbImage>>,
     rate: u32,
     how: Encoder,
-    writer: Writer,
+    writer: Pen,
     still: Option<f64>,
     now: Now,
     view: Close,
     marks: Option<Laid>,
     /// The picture as it is written, until something in it is another.
-    ready: Option<RgbImage>,
+    ready: Option<Arc<RgbImage>>,
     pointer: Option<Pointer>,
+    /// The last one with the pointer in it, for as long as both are the same.
+    pointed: Option<Pointed>,
     /// How it was before the hands did something, and when that was.
     before: Option<(RgbImage, f64)>,
     lit: Option<Lit>,
@@ -683,6 +693,10 @@ struct Making {
     stood: f64,
     /// What was seen before the last standstill ended, and when it did.
     new_since: Option<(RgbImage, f64)>,
+    /// Something was done, and when what came of it changed last.
+    acted: bool,
+    came: Option<f64>,
+    run: Run,
     /// Pictures written, and time that is not one yet.
     written: u64,
     credit: f64,
@@ -708,18 +722,35 @@ struct Making {
     pictures: u64,
 }
 
+/// Changes that follow each other, in seconds of what was seen.
+#[derive(Default)]
+struct Run {
+    since: f64,
+    last: f64,
+    times: u32,
+}
+
+/// Where the pointer is, and its ring.
+type Points = ((f32, f32), Option<(f32, f32)>);
+
+struct Pointed {
+    of: Arc<RgbImage>,
+    is: Points,
+    with: Arc<RgbImage>,
+}
+
 impl Making {
     fn new(path: &Path, how: Encoder, first: &RgbImage, room: (u32, u32), still: Option<f64>, captions: bool) -> Result<Making, String> {
         // The usual way of a film to keep its colors wants even sides.
         let even = |side: u32| (side & !1).max(16);
         let size = (even(first.width().max(room.0)), even(first.height().max(room.1)));
-        let strip = if captions { Some(strip("", size.0, even(size.1 / 11).max(48))?) } else { None };
-        let whole = (size.0, size.1 + strip.as_ref().map_or(0, RgbImage::height));
+        let strip = if captions { Some(Arc::new(strip("", size.0, even(size.1 / 11).max(48))?)) } else { None };
+        let whole = (size.0, size.1 + strip.as_ref().map_or(0, |strip| strip.height()));
         let rate = rate(whole);
-        let writer = Writer::start(&part(path, "mkv"), how, whole, rate)?;
+        let writer = Pen::begins(Writer::start(&part(path, "mkv"), how, whole, rate)?)?;
         let now = Now::of(first.clone(), size);
         Ok(Making {
-            path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::rests(now.came, size), marks: None, ready: None, pointer: None, before: None, lit: None,
+            path: path.to_path_buf(), size, strip, rate, how, writer, still, view: Close::rests(now.came, size), marks: None, ready: None, pointer: None, pointed: None, before: None, lit: None, acted: false, came: None, run: Run::default(),
             mark: now.image.clone(), now, still_for: 0.0, stood: 0.0, new_since: None, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(), hearing: None, until: Instant::now(), rests: false,
             speaks_until: 0.0, acts_from: 0.0, seen_until: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
         })
@@ -727,7 +758,7 @@ impl Making {
 
     /// How large the film is.
     fn whole(&self) -> (u32, u32) {
-        (self.size.0, self.size.1 + self.strip.as_ref().map_or(0, RgbImage::height))
+        (self.size.0, self.size.1 + self.strip.as_ref().map_or(0, |strip| strip.height()))
     }
 
     /// The seconds the film has so far.
@@ -742,19 +773,21 @@ impl Making {
             let light = self.lit.as_ref().map_or(0.0, |lit| lit.strength(at));
             let picture = match self.ready.take() {
                 Some(ready) => ready,
-                None => self.drawn(at, moves, light),
+                None => Arc::new(self.drawn(at, moves, light)),
             };
-            match &self.pointer {
+            let with = match &self.pointer {
                 Some(pointer) => {
-                    let mut with = picture.clone();
-                    pointer.draw(&mut with, at, &self.view.at(at));
-                    self.writer.write(with.as_raw())?;
+                    let is = pointer.is(at);
+                    if self.pointed.as_ref().is_none_or(|p| p.is != is || !Arc::ptr_eq(&p.of, &picture)) {
+                        let mut with = (*picture).clone();
+                        pointer.draw(&mut with, at, &self.view.at(at));
+                        self.pointed = Some(Pointed { of: picture.clone(), is, with: Arc::new(with) });
+                    }
+                    self.pointed.as_ref().map_or_else(|| picture.clone(), |p| p.with.clone())
                 }
-                None => self.writer.write(picture.as_raw())?,
-            }
-            if let Some(strip) = &self.strip {
-                self.writer.write(strip.as_raw())?;
-            }
+                None => picture.clone(),
+            };
+            self.writer.gives(with, self.strip.clone())?;
             // The next one is the same unless something in it goes on.
             self.ready = (!moves && light == 0.0).then_some(picture);
             self.written += 1;
@@ -781,15 +814,24 @@ impl Making {
         self.still.is_some()
     }
 
-    /// Something is about to be done: first the sentence has begun, and the
-    /// picture is as close as it will be.
+    /// Something is about to be done: first the sentence has begun, the
+    /// picture is as close as it will be, and what came of the last thing
+    /// was seen.
     fn waits(&mut self) -> Result<(), String> {
+        self.acted = true;
+        let seen = self.came.take().filter(|_| !self.moves()).map_or(0.0, |at| at + SEEN);
         if self.puts_in() {
-            self.holds_until(self.acts_from)?;
+            self.holds_until(self.acts_from.max(seen))?;
         }
         self.still_for = 0.0;
         self.is_seen();
         Ok(())
+    }
+
+    /// Whether the picture goes on changing, whoever does something.
+    fn moves(&self) -> bool {
+        let long = self.run.last - self.run.since;
+        long >= MOVES_FOR && f64::from(self.run.times) >= MOVES * long && self.seen_for - self.run.last < STOOD
     }
 
     /// What is there now is to be seen for a moment, whatever comes next.
@@ -808,7 +850,12 @@ impl Making {
         // as the hand does.
         let dragged = pressed && far >= 2.0 && !first;
         self.pointer = Some(Pointer { ring: had, ..Pointer::there(from) });
+        if dragged {
+            self.came = None;
+        }
         self.waits()?;
+        // That the pointer is over something is no result.
+        self.acted = pressed;
         let at = self.at();
         let takes = if dragged || far < 2.0 { 0.0 } else { GOES + GOES_FAR * far / f64::from(self.size.0).hypot(f64::from(self.size.1)) };
         self.pointer = Some(Pointer { from, to, since: at, takes, ring: if pressed { Some((to, at + takes + RING_FOR)) } else { had } });
@@ -879,6 +926,13 @@ impl Making {
                 self.new_since = Some((before, at));
             }
             self.still_for = 0.0;
+            if self.seen_for - self.run.last >= STOOD {
+                self.run = Run { since: self.seen_for, ..Run::default() };
+            }
+            (self.run.last, self.run.times) = (self.seen_for, self.run.times + 1);
+            if self.acted {
+                self.came = Some(at);
+            }
             if let (Some(most), Some((before, _))) = (self.still, self.new_since.as_ref().filter(|(_, since)| at - since <= COMES)) {
                 let much = to_read(before, &self.mark);
                 if much > 0.0 {
@@ -980,10 +1034,10 @@ impl Making {
         let mut uncaptioned = None;
         if let Some(under) = &mut self.strip {
             let (w, h) = under.dimensions();
-            *under = strip(&title, w, h).or_else(|why| {
+            *under = Arc::new(strip(&title, w, h).or_else(|why| {
                 uncaptioned = Some(why);
                 strip("", w, h)
-            })?;
+            })?);
         }
         self.chapters.push(Chapter { at: begins, title });
         self.speaks_until = at + step.least.max(0.0);
@@ -1053,6 +1107,7 @@ impl Making {
 
     fn throw_away(self) {
         let part = part(&self.path, "mkv");
+        line_of(&self.writer.line.0).waiting.clear();
         drop(self.writer);
         let _ = std::fs::remove_file(part);
     }
@@ -1506,6 +1561,10 @@ impl Pointer {
         Pointer { from: at, to: at, since: 0.0, takes: 0.0, ring: None }
     }
 
+    fn is(&self, at: f64) -> Points {
+        (self.at(at), self.ring.filter(|(_, until)| at < *until).map(|(place, _)| place))
+    }
+
     fn at(&self, at: f64) -> (f32, f32) {
         let t = if self.takes > 0.0 { eased((at - self.since) / self.takes) } else { 1.0 };
         (self.from.0 + (self.to.0 - self.from.0) * t, self.from.1 + (self.to.1 - self.from.1) * t)
@@ -1711,6 +1770,113 @@ impl Drop for Writer {
         // Given no more, it closes its file by itself.
         drop(self.to.take());
         let _ = self.child.wait();
+    }
+}
+
+/// A picture on its way into the film, and how many times it is shown.
+struct Shown {
+    picture: Arc<RgbImage>,
+    strip: Option<Arc<RgbImage>>,
+    times: u64,
+}
+
+impl Shown {
+    fn bytes(&self) -> usize {
+        self.picture.as_raw().len()
+    }
+}
+
+#[derive(Default)]
+struct Line {
+    waiting: VecDeque<Shown>,
+    bytes: usize,
+    ended: bool,
+    broke: Option<String>,
+}
+
+/// Writes on a thread of its own. Ten seconds of a still take seconds to
+/// write, and whoever waited for that would not see what happens meanwhile.
+struct Pen {
+    line: Arc<(Mutex<Line>, Condvar)>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+}
+
+fn line_of(line: &Mutex<Line>) -> MutexGuard<'_, Line> {
+    line.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Pen {
+    fn begins(mut writer: Writer) -> Result<Pen, String> {
+        let line = Arc::<(Mutex<Line>, Condvar)>::default();
+        let its = line.clone();
+        let writes = move || loop {
+            let next = {
+                let mut line = line_of(&its.0);
+                loop {
+                    match line.waiting.pop_front() {
+                        Some(next) => break next,
+                        None if line.ended => return writer.end(),
+                        None => line = its.1.wait(line).unwrap_or_else(|p| p.into_inner()),
+                    }
+                }
+            };
+            let wrote = (0..next.times).try_for_each(|_| {
+                writer.write(next.picture.as_raw())?;
+                next.strip.as_ref().map_or(Ok(()), |strip| writer.write(strip.as_raw()))
+            });
+            let mut line = line_of(&its.0);
+            line.bytes -= next.bytes();
+            if let Err(why) = &wrote {
+                line.broke = Some(why.clone());
+                line.waiting.clear();
+            }
+            drop(line);
+            its.1.notify_all();
+            wrote?;
+        };
+        let thread = std::thread::Builder::new().name("record-writes".into()).spawn(writes).map_err(|e| format!("The film cannot be written: {e}."))?;
+        Ok(Pen { line, thread: Some(thread) })
+    }
+
+    /// The next picture. It waits only where too many do already.
+    fn gives(&mut self, picture: Arc<RgbImage>, strip: Option<Arc<RgbImage>>) -> Result<(), String> {
+        let next = Shown { picture, strip, times: 1 };
+        let mut line = line_of(&self.line.0);
+        loop {
+            if let Some(why) = &line.broke {
+                return Err(why.clone());
+            }
+            let same = |last: &&mut Shown| Arc::ptr_eq(&last.picture, &next.picture) && match (&last.strip, &next.strip) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if let Some(last) = line.waiting.back_mut().filter(same) {
+                last.times += 1;
+                return Ok(());
+            }
+            if line.bytes == 0 || line.bytes + next.bytes() <= AHEAD {
+                break;
+            }
+            line = self.line.1.wait(line).unwrap_or_else(|p| p.into_inner());
+        }
+        line.bytes += next.bytes();
+        line.waiting.push_back(next);
+        drop(line);
+        self.line.1.notify_all();
+        Ok(())
+    }
+
+    /// No picture comes any more; waits until all are written.
+    fn end(&mut self) -> Result<(), String> {
+        line_of(&self.line.0).ended = true;
+        self.line.1.notify_all();
+        self.thread.take().map_or(Ok(()), |thread| thread.join().unwrap_or_else(|_| Err("The film could not be written.".into())))
+    }
+}
+
+impl Drop for Pen {
+    fn drop(&mut self) {
+        let _ = self.end();
     }
 }
 
@@ -2305,6 +2471,78 @@ mod tests {
         let white = |second: f64, x: u32, y: u32| color(&path, second, x + 3, y + 8).iter().all(|c| *c > 200);
         assert!(white(next - 0.2, 520, 90) && !white(next - 0.2, 60, 300));
         assert!(white(done.seconds - 0.2, 60, 300) && !white(done.seconds - 0.2, 520, 90));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Five presses in one second, and each makes something else of it.
+    #[test]
+    fn what_comes_of_each_of_several_quick_presses_is_seen_and_what_moves_by_itself_waits_for_none() {
+        let Some(dir) = folder("quick") else { return };
+        let path = dir.join("quick.mp4");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let there = count.clone();
+        const SHADES: [[u8; 3]; 6] = [[200, 30, 30], [30, 160, 30], [30, 30, 200], [60, 60, 60], [20, 160, 180], [160, 30, 160]];
+        let film = Recording::begin(&path, drawn(move |_| Look::New(Instant::now(), page(640, 360, 100, SHADES[there.load(Ordering::SeqCst)]))), Some(STILL), false).unwrap();
+        let begun = film.chapter(step("Press")).unwrap().at;
+        for n in 1..SHADES.len() {
+            film.pointer(520, 90, true);
+            std::thread::sleep(Duration::from_millis(30));
+            count.store(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(170));
+        }
+        let done = film.end().unwrap();
+        println!("{begun} {done:?}");
+        // How long each of them stands.
+        let mut stood = [0.0; 6];
+        let mut at = begun;
+        while at < done.seconds - 0.05 {
+            let is = color(&path, at, 170, 50);
+            // It lights up at first, and is nearest to itself even then.
+            let far = |shade: &[u8; 3]| is.iter().zip(shade).map(|(a, b)| i32::from(a.abs_diff(*b)).pow(2)).sum::<i32>();
+            let n = (0..SHADES.len()).min_by_key(|n| far(&SHADES[*n])).unwrap();
+            stood[n] += 0.2;
+            at += 0.2;
+        }
+        println!("{stood:?}");
+        assert!(stood[1..].iter().all(|s| *s >= 0.5), "{stood:?}");
+        assert!(done.seconds < 15.0);
+
+        let (path, mut n) = (dir.join("moves.mp4"), 0);
+        let film = Recording::begin(&path, drawn(move |_| {
+            n += 1;
+            Look::New(Instant::now(), page(640, 360, n * 12 % 560, [200, 30, 30]))
+        }), Some(STILL), false).unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        for _ in 0..8 {
+            film.pointer(520, 90, true);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let done = film.end().unwrap();
+        println!("{done:?}");
+        assert!(done.held < 4.0, "{done:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The sentence before is long and a still: writing it takes its time, and
+    // what happens in the next chapter is where it happened all the same.
+    #[test]
+    fn a_film_looks_on_while_it_writes() {
+        let Some(dir) = folder("looks-on") else { return };
+        let path = dir.join("on.mp4");
+        let pressed = Arc::new(AtomicBool::new(false));
+        let there = pressed.clone();
+        let film = Recording::begin(&path, drawn(move |_| Look::New(Instant::now(), page(1920, 1080, 100, if there.load(Ordering::SeqCst) { [30, 160, 30] } else { [200, 30, 30] }))), Some(STILL), false).unwrap();
+        film.chapter(Step { least: 12.0, ..step("Long") }).unwrap();
+        let asked = Instant::now();
+        let next = film.chapter(Step { least: 5.0, ..step("Next") }).unwrap().at;
+        let waited = asked.elapsed();
+        std::thread::sleep(Duration::from_millis(1000));
+        pressed.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let done = film.end().unwrap();
+        println!("waited {waited:?}, next at {next}: {done:?}");
+        assert!(next >= 12.0 && waited < Duration::from_millis(1500), "{waited:?}");
+        assert!(near(color(&path, next + 0.5, 170, 50), [200, 30, 30]) && near(color(&path, next + 3.0, 170, 50), [30, 160, 30]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
