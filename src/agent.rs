@@ -5234,7 +5234,7 @@ impl Agent {
                     self.push_harness_message(tx, told);
                 }
             }
-            self.colleagues_join(tx, prompt, turn_start, turns).await;
+            self.colleagues_join(tx, prompt, turn_start, turns, started.elapsed()).await;
             if let Some(text) = self.it_stands(turn_start, turns) {
                 self.push_harness_message(tx, text);
             }

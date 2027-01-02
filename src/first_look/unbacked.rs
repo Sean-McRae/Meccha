@@ -155,13 +155,18 @@ fn visible(name: &str, text: &str) -> String {
     }
 }
 
+/// 0123456: the columns of a drawing, counted from nought.
+fn counts_up(digits: &str) -> bool {
+    digits.starts_with("0123456")
+}
+
 /// Telephone numbers, mail addresses and streets with a number.
 fn contacts(text: &str) -> Vec<(usize, usize, &str)> {
     let after = |end: usize| text[end..].chars().next();
     let free = |start: usize| !text[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || ".,/#_=-".contains(c));
     let mut out = each(re!(r"(?:\+\d{1,3}|\(?0\d|\(\d{3}\)|\d{3}[-.]\d{3}[-.])[\d ()/.\x{2011}–-]{3,18}\d"), text, |start, end| {
         let said = &text[start..end];
-        free(start) && (8..=15).contains(&digits(said).len()) && !re!(r"^\d\d?[./]\d\d?[./]\d{4}|^0\d*\.\d+$").is_match(said) && !after(end).is_some_and(|c| c.is_alphanumeric() || c == '_') && !re!(r"^[.,-]\d").is_match(&text[end..])
+        free(start) && (8..=15).contains(&digits(said).len()) && !counts_up(&digits(said)) && !re!(r"^\d\d?[./]\d\d?[./]\d{4}|^0\d*\.\d+$").is_match(said) && !after(end).is_some_and(|c| c.is_alphanumeric() || c == '_') && !re!(r"^[.,-]\d").is_match(&text[end..])
     });
     // Where it is an example it says so, and that a reader sees.
     out.extend(each(re!(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.\p{L}{2,}\b"), text, |start, end| {
@@ -700,6 +705,7 @@ mod tests {
         let known = "our number is +44 7700 900123, mail Hello@LeithSoles.co.uk, we are at Bonnington Road 12, open 7 to 17:30";
         assert_eq!(page(known, "index.html", "<p>07700 900123, hello@leithsoles.co.uk, 12 Bonnington Road, 7 am to 5:30 pm</p>"), "");
         assert_eq!(page("a letter to the neighbours", "letter.txt", "On 03.05.2026 the skip comes. [Your phone number] or name@example.com. Clone git@github.com:a/b. It took 0.123456789 s."), "");
+        assert_eq!(page("draw the board", "board.txt", "  0123456\n54 squares are left: 0123456 54"), "");
         assert_eq!(page("plan my day", "plan.md", "- 8:00 breakfast\n- 9:30 the letters"), "");
         assert_eq!(page("test the form", "form.test.js", "fill('07700 900123')"), "");
     }

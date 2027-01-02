@@ -14,7 +14,8 @@
 //! would bring what the first cannot: nobody, one, or as many as there are
 //! parts. It comes early, for what is closed to one stays closed, and again
 //! each time the work has gone on alone for as long as before: work of weeks
-//! is looked at anew, and seldom.
+//! is looked at anew, and seldom. What is done in a minute is never looked at:
+//! the look and whoever joins take half the server from it, and come too late.
 //!
 //! Nobody waits for one that only looks at the same work. Who has a share of
 //! it is waited for like any helper. Of one that was written to, the agent is
@@ -28,6 +29,8 @@ use super::*;
 /// Steps alone until the first look: the task has been read by then. The next
 /// comes after as many again.
 const STEPS: usize = 3;
+/// And so long at it.
+const LONG: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 90 });
 /// What was done first, where a task is read that stands in a file, and last:
 /// so many calls, and so much of each and of its result.
 const FIRST: usize = 3;
@@ -166,8 +169,8 @@ fn written_to(messages: &[Message]) -> std::collections::HashSet<String> {
 impl Agent {
     /// Let others join where this agent is at it alone and a look from outside
     /// says what they would bring. The work goes on during the look.
-    pub(super) async fn colleagues_join(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, task: &str, turn_start: usize, steps: usize) {
-        if self.depth > 0 || !self.takes_colleagues || steps < STEPS || crate::again::left_out("colleague") {
+    pub(super) async fn colleagues_join(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, task: &str, turn_start: usize, steps: usize, at_it: std::time::Duration) {
+        if self.depth > 0 || !self.takes_colleagues || steps < STEPS || at_it < LONG || crate::again::left_out("colleague") {
             return;
         }
         // A server that does one thing at a time has no place for a second,
