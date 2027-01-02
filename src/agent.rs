@@ -5036,6 +5036,8 @@ impl Agent {
         let mut reviewed_this_turn = false;
         let mut critiqued_this_turn = false;
         let mut visual_checks = 0usize;
+        // A second look gets the time that what was put right since the first is worth.
+        let mut critic_since = started;
         let turn_began = std::time::SystemTime::now();
         self.asked_at = Some(std::time::Instant::now());
         // The last reply before the run is ended from outside.
@@ -6038,7 +6040,7 @@ impl Agent {
                         }
                         if !files.is_empty() {
                             let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
-                            let job = visual_check::VisualJob::new(prompt, files, examples, self.state.clock.for_a_check(started.elapsed()));
+                            let job = visual_check::VisualJob::new(prompt, files, examples, self.state.clock.for_a_check(critic_since.elapsed()));
                             self.emit_tx(
                                 tx,
                                 AgentEvent::Checking(format!(
@@ -6055,6 +6057,7 @@ impl Agent {
                             }
                             if let Some(report) = checked.flatten() {
                                 visual_checks += 1;
+                                critic_since = Instant::now();
                                 let feedback = Message::from_meccha(format!(
                                     "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again. A finding is real once you see it yourself; one that rests on a measure, once that measure gives the right answer on something known to be genuine. If one is wrong, say what you saw that shows it. What the person gave you to work with stays as it is: a finding about that is a sentence in your answer, no change to their file. Only what you confirmed goes into a lasting note. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
                                     report.trim()
