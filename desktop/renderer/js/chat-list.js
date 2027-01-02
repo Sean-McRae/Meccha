@@ -74,7 +74,10 @@ export const nextLimit = (limit) => (limit < PAGE ? PAGE : limit * 2);
 
 export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Untitled chat';
 
-export const chatEntry = (chat) => ({ kind: 'chat', key: chat.id, id: chat.id, title: chat.title || 'New chat', at: chat.updatedAt || 0, path: chat.workspace, chat });
+/** What a chat is called on screen: one without words of its own yet says what it is. */
+export const shownTitle = (chat) => (chat.title && !(chat.incognito && chat.title === 'New chat') ? chat.title : chat.incognito ? 'Incognito chat' : 'New chat');
+
+export const chatEntry = (chat) => ({ kind: 'chat', key: chat.id, id: chat.id, title: shownTitle(chat), at: chat.updatedAt || 0, path: chat.workspace, chat });
 
 export const sessionEntry = (session, path) => ({ kind: 'session', key: `session:${session.id}`, id: session.id, title: sessionTitle(session), at: Date.parse(session.updated_at || '') || 0, path, session });
 

@@ -27,7 +27,7 @@ async function secret({ js, call, get, until, shot, check, wait, project, standI
   await call('createChat', { incognito: true });
   const start = `document.getElementById('incognito-start')`;
   check('an incognito chat says what it is', await until(`${start}.getClientRects().length && /nothing of it is kept/.test(${start}.innerText) && !document.getElementById('transcript').getClientRects().length`));
-  check('and is marked in the bar and in the list', await until(`document.querySelector('.incognito-chip').getClientRects().length && document.querySelector('.chat-row.selected .side-mark').dataset.mark === 'incognito'`));
+  check('and is marked in the bar and in the list', await until(`document.querySelector('.incognito-chip').getClientRects().length && document.querySelector('.chat-row.selected .side-mark').dataset.mark === 'incognito' && document.querySelector('.topbar-title').innerText.trim() === 'Incognito chat'`));
   await shot('incognito-1-start');
   if (!standIn) {
     await call('engine.send', `PLAY: hello ${word}`);

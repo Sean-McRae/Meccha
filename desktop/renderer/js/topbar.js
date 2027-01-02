@@ -1,6 +1,7 @@
 // The title bar: which chat is on screen and in which folder, and the
 // activity panel. Everything between the controls drags the window.
 import { state, currentChat } from './state.js';
+import { shownTitle } from './chat-list.js';
 import { on } from './bus.js';
 import { action, getAction, runAction } from './actions.js';
 import { tryAction, canRun, chatMenu, folderMenu, folderOf, folderName, deleteChat, renameChat, renameFolder, editInPlace } from './chat-actions.js';
@@ -30,8 +31,8 @@ function render() {
   if (had) focusHome(); // its chat was deleted
   ui.context.classList.toggle('hidden', home);
   ui.incognito.classList.toggle('hidden', !(chat && chat.incognito));
-  setText(ui.text, chat ? chat.title || 'New chat' : name);
-  ui.title.setAttribute('aria-label', `${chat ? chat.title || 'New chat' : name}: menu`);
+  setText(ui.text, chat ? shownTitle(chat) : name);
+  ui.title.setAttribute('aria-label', `${chat ? shownTitle(chat) : name}: menu`);
   ui.folder.classList.toggle('hidden', !chat);
   setText(ui.folderName, name);
   ui.branch.classList.toggle('hidden', !(info && info.branch));
