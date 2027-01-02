@@ -386,6 +386,8 @@ pub struct Agent {
     /// step of the last one.
     colleague_look: tokio::task::JoinSet<Option<String>>,
     looked_at: usize,
+    /// When it last heard from outside that the direct way is open.
+    directed: Option<std::time::Instant>,
     /// The steps after which it was last told that what it made stands.
     stood: usize,
     sent_init: bool,
@@ -1133,6 +1135,7 @@ impl Agent {
             takes_colleagues: !cfg!(test),
             colleague_look: Default::default(),
             looked_at: 0,
+            directed: None,
             stood: 0,
             sent_init: false,
             event_tx: None,
@@ -5060,6 +5063,7 @@ impl Agent {
         self.colleagues.clear();
         self.colleague_look = Default::default();
         self.looked_at = 0;
+        self.directed = None;
         self.stood = 0;
         // What has to be looked up on the way, and what goes on for it.
         let looks_on = crate::first_look::enabled(&self.runtime.app_config) && crate::first_look::may_search(&self.permissions);

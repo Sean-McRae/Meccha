@@ -305,6 +305,7 @@ impl Agent {
             takes_colleagues: false,
             colleague_look: Default::default(),
             looked_at: 0,
+            directed: None,
             stood: 0,
             sent_init: true,
             event_tx,

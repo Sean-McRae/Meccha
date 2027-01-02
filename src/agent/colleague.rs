@@ -55,6 +55,10 @@ Nobody should where the agent is soon done by itself, or where each step needs t
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
 Answer with JSON alone: {\"asked\": [{\"what\": \"each thing the task asks for, one by one, in a few words\", \"there\": true only where what came back shows that it is made or answered; a program that is to make it is not it}], \"lacks\": \"what the task asks for and is not there yet, or stands on a guess that nothing has shown; one more check of what was shown is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"makes\": \"which of the asked things that are not there yet they make, whole or a part; empty where they check, compare or look up something for it\", \"again\": true where that is to work out or check once more what it already has, else false, \"minutes\": how many minutes that takes one of them, \"count\": 1}], \"in_vain\": true where it has tried the same over and over and does not get on, else false, \"directly\": \"where it has been busy for several steps with a means (a program that is to play, choose or look in its place, a check that keeps breaking, something to install) while it could do the asked thing itself, or hand over what is there: in one sentence the next step on the asked thing itself with what it has in hand, never another program, calculation or check; empty where its steps already do the asked thing, however slowly (moves are made, pages are read, files grow), and where large work needs that means\"}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
 
+/// Who was told of the direct way has heard it: for so long it is not told
+/// again, whatever it made of it.
+const HEARD: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
 /// Less than this is sooner done than told, awaited and looked at.
 const A_PART: f64 = 5.0;
 
@@ -223,9 +227,11 @@ impl Agent {
             None => Default::default(),
             Some(said) => {
                 let said = said.ok().flatten().unwrap_or_default();
-                match (wanted(&said, most), directly(&said)) {
+                let way = directly(&said).filter(|_| self.directed.is_none_or(|at| at.elapsed() >= HEARD));
+                match (wanted(&said, most), way) {
                     // Somebody more would only help with the means.
                     ((closed, _), Some(way)) if closed.is_empty() && !all_there(&said) && !crate::again::left_out("directly") => {
+                        self.directed = Some(std::time::Instant::now());
                         self.push_harness_message(tx, format!("<seen_from_outside>\nSomebody who looked at your work from outside thinks that you have been busy with a means for a while, and that the direct way is open: {way}\nYou know more than they saw. If it holds, do that now and leave the rest.\n</seen_from_outside>"));
                         return;
                     }
@@ -515,7 +521,7 @@ mod tests {
         let look = json!({"lacks": "who did it", "closed": "", "join": [{"brings": "Ends the program that guesses.", "minutes": 20}], "directly": "Ask the cook yourself."});
         let (agent, _, asked) = works(14, look, "", Reply::Text("Nothing to add.".into())).await;
         let told = agent.messages.iter().filter(|m| m.text().contains("the direct way is open: Ask the cook yourself.")).count();
-        assert!(asked == 0 && joined(&agent) == 0 && told >= 1, "{asked} {told}");
+        assert!(asked == 0 && joined(&agent) == 0 && told == 1, "{asked} {told}");
     }
 
     /// The parts of one thing are shared out, and all shares are waited for.

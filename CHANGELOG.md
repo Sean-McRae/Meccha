@@ -17,6 +17,8 @@ All notable changes to Meccha, newest first.
 - A check is the simplest one that would show a mistake. One that breaks
   itself is replaced by a simpler one instead of being mended for longer than
   the work took.
+- What counts once (a booking, a payment, a message) is done once: the receipt
+  is the check, and nothing is booked or sent again to see whether it worked.
 - An agent that gets lost in a means (a program that is to play in its place,
   a check that keeps breaking) hears from outside that the direct way is open.
 - A helper that waits for a helper of its own hears what the others write to it
