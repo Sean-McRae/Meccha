@@ -480,7 +480,7 @@ function* endingEls(msg, chat, last) {
   // One that a terminal works on has not stopped: the line over the message box says so.
   if (msg.stopped && !(last && worksElsewhere(chat))) {
     // What was asked is in the session, also when nothing of the answer is yet.
-    const kept = msg.blocks.length || chat.sessionId;
+    const kept = msg.blocks.length || chat.sessionId || chat.ownSession;
     yield h(
       'div.reply-stopped',
       icon('circle-stop', 14),

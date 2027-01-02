@@ -24,6 +24,7 @@ const { feel } = require('./playtest-feel.js');
 const { first } = require('./playtest-first.js');
 const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
+const { secret } = require('./playtest-incognito.js');
 const { crew } = require('./playtest-crew.js');
 const { web } = require('./playtest-web.js');
 const { memory, clearing } = require('./playtest-memory.js');
@@ -274,6 +275,7 @@ async function run(win) {
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && part('incognito')) await secret({ ...t, standIn });
     if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && part('web')) await web({ ...t, standIn, configure: (more) => configure(scripted(), more) });
     if (!realModel && part('everly')) await everly(t);

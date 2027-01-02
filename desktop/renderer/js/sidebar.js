@@ -71,18 +71,19 @@ function markOf(entry, open) {
     const last = entry.chat.messages[entry.chat.messages.length - 1];
     return last && last.role === 'assistant' && last.error ? 'failed' : 'unread';
   }
-  return '';
+  return entry.chat.incognito ? 'incognito' : '';
 }
 
 const MARKS = {
   asks: () => icon('circle-help', 14, 2),
   session: () => icon('history', 14),
+  incognito: () => icon('hat-glasses', 14),
   running: () => icon('circle-dashed', 14, 2),
   here: () => icon('circle-dashed', 14, 2),
   unread: () => h('span.side-dot'),
   failed: () => icon('triangle-alert', 14, 2),
 };
-const MARK_WORDS = { asks: 'Meccha asks you something', session: 'Saved chat', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
+const MARK_WORDS = { asks: 'Meccha asks you something', session: 'Saved chat', incognito: 'Incognito', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
 
 function drawMark(el, mark) {
   el.dataset.mark = mark;
@@ -156,7 +157,7 @@ function drawFolder(part, currentId, now) {
   if (!folder) folders.set(ws.path, (folder = makeFolder(ws)));
   folder.ws = ws;
   const { row, seen } = folder;
-  const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session').sort()[0] || '';
+  const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session' && m !== 'incognito').sort()[0] || '';
   const current = folderKey(ws.path) === folderKey(state.activeWorkspace);
   if (seen.name !== ws.name) {
     row.title.textContent = ws.name;
@@ -707,7 +708,7 @@ function build() {
   const edge = h('div.side-edge', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Sidebar width', 'aria-valuemin': MIN, 'aria-valuemax': MAX });
   side.append(
     h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
-    h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
+    h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.incognito', 'hat-glasses', 'New incognito chat', 'mod+shift+p'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
     list,
     h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), topRow('memory.open', 'brain', 'Memory', 'mod+shift+g'), settings),
     edge

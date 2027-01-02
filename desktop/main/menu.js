@@ -38,7 +38,7 @@ function template() {
     },
     {
       label: 'File',
-      submenu: [act('New chat', 'chat.new', 'Cmd+N'), act('Open folder…', 'folder.open', 'Cmd+O'), line, act('Attach files…', 'composer.attach'), act('Export chat…', 'chat.export'), line, { role: 'close' }],
+      submenu: [act('New chat', 'chat.new', 'Cmd+N'), act('New incognito chat', 'chat.incognito', 'Shift+Cmd+P'), act('Open folder…', 'folder.open', 'Cmd+O'), line, act('Attach files…', 'composer.attach'), act('Export chat…', 'chat.export'), line, { role: 'close' }],
     },
     {
       label: 'Edit',

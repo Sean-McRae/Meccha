@@ -14,6 +14,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const { app } = require('electron');
 const cli = require('./cli.js');
+const incognito = require('./incognito.js');
 const provider = require('./provider.js');
 const { handle, send, text, errorText } = require('./ipc.js');
 
@@ -120,7 +121,9 @@ async function open(opts) {
 // While the person writes, the program starts already: out of sight, under this
 // name, for the one chat they write in. It does nothing until it is sent to.
 const AHEAD = 'the next one';
-const sameStart = (a, b) => ['cwd', 'sessionId', 'copy', 'mode', 'model', 'effort', 'autonomy'].every((name) => (a[name] || null) === (b[name] || null));
+/** The incognito chat that owns what a session keeps, or null for an ordinary one. Nothing started for one of them may serve another. */
+const secretOf = ({ secret, incognito: on, chat }) => secret || (on === true || incognito.known(chat) ? chatId(chat) : null);
+const sameStart = (a, b) => ['cwd', 'sessionId', 'copy', 'mode', 'model', 'effort', 'autonomy'].every((name) => (a[name] || null) === (b[name] || null)) && secretOf(a) === secretOf(b);
 
 /** The person begins to write (`typing` in docs/LIVE.md). What they write is not told. */
 const typing = (s) => s && s.full && !s.closing && write(s, { type: 'typing' });
@@ -174,7 +177,9 @@ async function takeOver(chat, opts) {
   return { session: s };
 }
 
-async function begin(chat, { cwd, sessionId, copy, mode, model, effort, autonomy }, { quiet = false } = {}) {
+async function begin(chat, opts, { quiet = false } = {}) {
+  const { cwd, sessionId, copy, mode, model, effort, autonomy } = opts;
+  const secret = secretOf(opts);
   if (!standIn && !cli.binaryFound().found) {
     return failed('A part of Meccha is missing', 'Security software may have removed it. Install Meccha again. Your chats stay.');
   }
@@ -185,17 +190,27 @@ async function begin(chat, { cwd, sessionId, copy, mode, model, effort, autonomy
     return failed('No model is connected yet', 'Meccha needs a model: one on this computer, or one from an online service. Connect it in Settings, then send your message again.', 'settings.open');
   }
   const { file, args, full, env = {} } = await program();
+  let own = {};
+  if (secret) {
+    // Without a folder that goes again it would be kept: then it is not started.
+    try {
+      if (!full) throw new Error('This version of the Meccha program does not have it. Update it first.');
+      own = (await incognito.folders(secret)).env;
+    } catch (err) {
+      return failed('The incognito chat could not be started', `${errorText(err)} Nothing was sent.`);
+    }
+  }
   if (ending) return { error: 'Meccha is closing.' };
   runs += 1;
   const s = {
-    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, copy: !!copy, mode, model, effort, autonomy: AUTONOMY.includes(autonomy) ? autonomy : null },
+    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, copy: !!copy, mode, model, effort, autonomy: AUTONOMY.includes(autonomy) ? autonomy : null, secret },
     turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [], taken: new Set(),
     connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], unheard: [], out: batch(chat, runs, quiet),
   };
   s.gone = new Promise((resolve) => { s.over = resolve; });
   if (full) {
     try {
-      s.proc = start(file, [...args, ...commonArgs(s.opts)], cwd, { ...cli.childEnv(), ...env });
+      s.proc = start(file, [...args, ...commonArgs(s.opts)], cwd, { ...cli.childEnv(), ...env, ...own });
     } catch (err) {
       return { error: errorText(err) };
     }
@@ -793,6 +808,18 @@ function stopAll() {
   for (const s of sessions.values()) close(s, 'stopped');
 }
 
+/** An incognito chat is closed: what it kept goes with its process. */
+async function forget({ chat }) {
+  const name = chatId(chat);
+  for (const one of [name, `${name}-aside`, AHEAD]) {
+    if (opening.has(one)) await opening.get(one);
+    const s = sessions.get(one);
+    if (s && (one !== AHEAD || s.opts.secret === name)) await close(s, 'stopped');
+  }
+  incognito.forget(name);
+  return { ok: true };
+}
+
 /** Resolves when no process is left, or after `ms`; then what is left is killed. */
 async function settled(ms = timing.grace) {
   const end = Date.now() + ms;
@@ -829,6 +856,7 @@ function installChat() {
     refresh(typeof cwd === 'string' && cwd ? cwd : null, chatId(except) || null);
     return { ok: true };
   });
+  handle('live:forget', forget);
   handle('live:close', ({ chat, force }) => {
     const s = sessions.get(chatId(chat)); // also one that is closing and takes its time
     if (s) close(s, 'stopped');

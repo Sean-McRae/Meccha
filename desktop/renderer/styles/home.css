@@ -216,3 +216,46 @@
     margin-top: 20px;
   }
 }
+
+/* An incognito chat before its first message: what it is, in its place. */
+#incognito-start {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 0;
+  width: min(480px, 100% - 40px);
+  margin: 0 auto;
+  padding: 16px 0;
+  overflow-y: auto;
+  color: var(--text-2);
+  text-align: center;
+  text-wrap: balance;
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+#incognito-start.hidden {
+  display: none;
+}
+
+#incognito-start > svg {
+  flex: none;
+  color: var(--text-3);
+}
+
+#incognito-start h1 {
+  color: var(--text);
+  font-size: var(--fs-heading);
+  font-weight: 500;
+}
+
+#incognito-start .quiet {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+#chat-view:has(> #incognito-start:not(.hidden)) > #transcript {
+  display: none;
+}

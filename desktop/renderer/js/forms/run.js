@@ -48,12 +48,13 @@ export async function runQuietly(line, { chat = currentChat(), alone = false, te
   listen();
   const folder = (chat && chat.workspace) || state.activeWorkspace;
   const own = chat && !alone;
+  const secret = !!chat && chat.incognito === true;
   const id = newId('f');
-  const answer = new Promise((done) => running.set(id, { chat: own ? chat.id : aside(folder), run: null, markdown: '', data: [], tell, done }));
+  const answer = new Promise((done) => running.set(id, { chat: own ? chat.id : secret ? `${chat.id}-aside` : aside(folder), run: null, markdown: '', data: [], tell, done }));
   const { mode, model, effort } = settingsOf(chat) || {};
   let res;
   try {
-    res = await window.meccha.liveCommand({ chat: running.get(id).chat, cwd: folder, sessionId: own ? chat.sessionId : null, mode, model, effort, id, line });
+    res = await window.meccha.liveCommand({ chat: running.get(id).chat, cwd: folder, sessionId: own ? chat.sessionId || chat.ownSession || null : null, incognito: secret, mode, model, effort, id, line });
   } catch (err) {
     res = { error: String((err && err.message) || err) };
   }

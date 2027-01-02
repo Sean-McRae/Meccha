@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld('meccha', {
   // Chats: one live session each
   liveOpen: call('live:open'),
   liveAhead: call('live:ahead'),
+  liveForget: call('live:forget'),
   liveSend: call('live:send'),
   liveUnqueue: call('live:unqueue'),
   liveTakeBack: call('live:takeBack'),

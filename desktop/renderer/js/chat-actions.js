@@ -133,9 +133,29 @@ function bringBack(id) {
 
 const WHERE = 'Chat removed from the list. Search finds it under “Removed chats”.';
 
+/** An incognito chat goes at once and for good: no list and no Undo has it. */
+async function closeIncognito(chat) {
+  if (isRunning(chat.id)) {
+    const yes = await confirmDialog({
+      title: 'Stop the reply and close this chat?',
+      body: 'Meccha is still working in this incognito chat. What it has changed in your folders so far stays changed.',
+      confirm: 'Stop and close',
+      danger: true,
+    });
+    if (!yes) return;
+    await stopped(chat.id);
+    if (state.chats[chat.id] !== chat) return;
+  }
+  removeChat(chat.id);
+  const res = await window.meccha.liveForget({ chat: chat.id }).catch((err) => ({ error: String((err && err.message) || err) }));
+  if (res && res.ok) toast('Incognito chat closed. Nothing of it is kept.');
+  else toast(`The chat is closed, but what it kept could not be deleted: ${(res && res.error) || 'nobody answered'}. It is deleted when Meccha closes.`, { tone: 'error' });
+}
+
 export async function deleteChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
+  if (chat.incognito) return closeIncognito(chat);
   if (isRunning(id)) {
     const yes = await confirmDialog({
       title: `Stop the reply and ${chat.sessionId ? 'remove this chat from the list' : 'delete this chat'}?`,
@@ -251,12 +271,12 @@ export function showDetails(id) {
 export function chatMenu(chat, { rename, remove = () => deleteChat(chat.id) }) {
   return [
     { label: 'Rename', icon: 'pencil', keys: 'F2', run: rename },
-    { label: chat.pinned ? 'Unpin' : 'Pin', icon: chat.pinned ? 'pin-off' : 'pin', run: () => togglePin(chat.id) },
+    !chat.incognito && { label: chat.pinned ? 'Unpin' : 'Pin', icon: chat.pinned ? 'pin-off' : 'pin', run: () => togglePin(chat.id) },
     { label: 'Export as Markdown', icon: 'download', disabled: !chat.messages.length, run: () => exportChat(chat.id) },
     chat.sessionId && { label: 'Copy command for the terminal', icon: 'square-terminal', run: () => copyCommand(chat.sessionId, chat.workspace) },
     { label: 'Details', icon: 'info', run: () => showDetails(chat.id) },
     { separator: true },
-    chat.sessionId ? { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove } : { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
+    chat.incognito ? { label: 'Close incognito chat', icon: 'x', keys: 'Del', run: remove } : chat.sessionId ? { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove } : { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
     chat.sessionId && { label: DELETE, icon: 'trash-2', danger: true, run: () => deleteChatForGood(chat.id) },
   ].filter(Boolean);
 }

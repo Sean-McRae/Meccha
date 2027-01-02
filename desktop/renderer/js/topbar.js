@@ -3,7 +3,7 @@
 import { state, currentChat } from './state.js';
 import { on } from './bus.js';
 import { action, getAction, runAction } from './actions.js';
-import { tryAction, canRun, chatMenu, folderMenu, folderOf, folderName, renameChat, renameFolder, editInPlace } from './chat-actions.js';
+import { tryAction, canRun, chatMenu, folderMenu, folderOf, folderName, deleteChat, renameChat, renameFolder, editInPlace } from './chat-actions.js';
 import { showMenu } from './ui/menu.js';
 import { icon } from './ui/icon.js';
 import { focusHome } from './ui/focus.js';
@@ -29,6 +29,7 @@ function render() {
   ui.title.classList.toggle('hidden', home);
   if (had) focusHome(); // its chat was deleted
   ui.context.classList.toggle('hidden', home);
+  ui.incognito.classList.toggle('hidden', !(chat && chat.incognito));
   setText(ui.text, chat ? chat.title || 'New chat' : name);
   ui.title.setAttribute('aria-label', `${chat ? chat.title || 'New chat' : name}: menu`);
   ui.folder.classList.toggle('hidden', !chat);
@@ -88,6 +89,7 @@ function build() {
   const branchLabel = h('span.truncate');
   const branch = h('span.topbar-fact', icon('git-branch', 14), branchLabel);
   const context = h('div.topbar-context', folder, branch);
+  const incognito = h('button.chip.incognito-chip.hidden', { type: 'button', 'aria-label': 'Incognito: close this chat', dataset: { tip: 'Close this chat. Nothing of it is kept.' }, onclick: () => deleteChat((currentChat() || {}).id) }, icon('hat-glasses', 14), h('span', 'Incognito'), icon('x', 12));
   const panel = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Activity', keys: 'mod+j' }, onclick: () => tryAction('panel.toggle') }, icon('panel-right'));
   $('topbar').append(
     h(
@@ -97,10 +99,10 @@ function build() {
       title,
       context
     ),
-    h('div.topbar-autonomy', autonomyChip(focusHome, 'bottom').el),
+    h('div.topbar-autonomy', incognito, autonomyChip(focusHome, 'bottom').el),
     panel
   );
-  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, panel };
+  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, panel, incognito };
 }
 
 export function installTopbar() {

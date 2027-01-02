@@ -12,6 +12,7 @@ const { parseRules, ignored } = require('./gitignore.js');
 const { otherShare } = require('./shares.js');
 const { best } = require('./fuzzy.js');
 const { configDir } = require('./paths.js');
+const incognito = require('./incognito.js');
 const { folders } = require('./store.js');
 const { getWindow, handle, text, errorText } = require('./ipc.js');
 
@@ -126,7 +127,7 @@ async function searchFiles({ cwd, query, limit }) {
 
 // ── Pictures ───────────────────────────────────────────────────────────────
 
-async function saveImage({ bytes, type }) {
+async function saveImage({ bytes, type, incognito: chat }) {
   const ext = IMAGES[type];
   if (!ext) return { ok: false, error: 'This kind of picture cannot be pasted. Save it as PNG or JPEG and attach the file.' };
   let data = null;
@@ -135,7 +136,7 @@ async function saveImage({ bytes, type }) {
   if (!data || !data.length) return { ok: false, error: 'The clipboard held an empty picture.' };
   if (data.length > MAX_IMAGE) return { ok: false, error: 'This picture is larger than 50 MB. Attach the file instead.' };
   try {
-    const dir = path.join(app.getPath('userData'), 'pasted');
+    const dir = chat ? await incognito.folderFor(chat, 'pasted') : path.join(app.getPath('userData'), 'pasted');
     await fs.promises.mkdir(dir, { recursive: true });
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
     const file = path.join(dir, `pasted-${stamp}-${Math.random().toString(36).slice(2, 6)}.${ext}`);

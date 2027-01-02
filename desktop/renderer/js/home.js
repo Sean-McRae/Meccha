@@ -97,7 +97,7 @@ export function installHome() {
   let drawnRecent = '';
   const drawRecent = () => {
     if (currentChat()) return;
-    const entries = mergeEntries(chatsIn(path()).filter((c) => c.messages.length), sessionsIn(path()), path(), hiddenSessions()).slice(0, 3);
+    const entries = mergeEntries(chatsIn(path()).filter((c) => c.messages.length && !c.incognito), sessionsIn(path()), path(), hiddenSessions()).slice(0, 3);
     const rows = entries.map((e) => {
       const { chat, session } = e;
       const works = !!chat && isRunning(chat.id);

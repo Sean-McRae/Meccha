@@ -1,6 +1,6 @@
 // Starts the window: loads what was saved, then lets each part build itself.
 import { foxesAway } from './fox.js';
-import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
+import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat, createChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
 import { h } from './ui/dom.js';
@@ -31,10 +31,12 @@ import { installAloud } from './aloud.js';
 import { installTalk } from './talk-view.js';
 import { installNotify } from './notify.js';
 import { catchUp, refreshSessions, refreshSessionsSoon } from './sessions.js';
+import { installIncognito } from './incognito.js';
 import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
   action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', run: () => { startNewChat(); focusComposer(); } });
+  action({ id: 'chat.incognito', title: 'New incognito chat', group: 'Chat', icon: 'hat-glasses', keys: 'mod+shift+p', run: () => { createChat({ incognito: true }); focusComposer(); } });
   action({ id: 'window.close', title: 'Close the window', group: 'App', icon: 'log-out', run: () => window.close() });
   action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
@@ -42,7 +44,8 @@ function installCoreActions() {
 let lastTitle = '';
 function windowTitle() {
   const chat = currentChat();
-  const title = `${(chat && chat.title) || baseName(state.activeWorkspace)} - Meccha`;
+  // Other programs can read the titles of windows.
+  const title = `${(chat && (chat.incognito ? 'Incognito chat' : chat.title)) || baseName(state.activeWorkspace)} - Meccha`;
   if (title === lastTitle) return;
   lastTitle = title;
   window.meccha.setTitle(title).catch(() => {});
@@ -76,6 +79,7 @@ async function init() {
   installTopbar();
   installSidebar();
   installHome();
+  installIncognito();
   installTranscript();
   installFind();
   installAutonomy();

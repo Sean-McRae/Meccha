@@ -63,8 +63,16 @@ export function titleOf(text) {
   return `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`;
 }
 
+// The session of an incognito chat is in no list of saved ones, and nothing
+// that looks there may look for it: it stands under a name of its own.
+const sessionIn = (chat) => (chat.incognito ? chat.ownSession : chat.sessionId);
+function keepSession(chat, id) {
+  if (chat.incognito) chat.ownSession = id;
+  else chat.sessionId = id;
+}
+
 /** A copy has no session of its own until its first message: it begins with what the other holds. */
-const sessionFor = (chat) => (chat && !chat.sessionId && chat.copyOf ? { sessionId: chat.copyOf, copy: true } : { sessionId: chat ? chat.sessionId : null, copy: false });
+const sessionFor = (chat) => (chat && chat.incognito ? { sessionId: chat.ownSession || null, copy: false, incognito: true } : chat && !chat.sessionId && chat.copyOf ? { sessionId: chat.copyOf, copy: true } : { sessionId: chat ? chat.sessionId : null, copy: false });
 
 /** What the main process needs to start the chat's session, or to start it again. */
 function startOf(chat) {
@@ -496,7 +504,7 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
     msg.error = true;
     if (!msg.failure) msg.failure = explainFailure('');
     // The CLI no longer knows this conversation: the next message starts one.
-    if (chat && /^session .*was not found/i.test(msg.failure.raw || '')) chat.sessionId = chat.copyOf = null;
+    if (chat && /^session .*was not found/i.test(msg.failure.raw || '')) chat.sessionId = chat.ownSession = chat.copyOf = null;
   }
   if (!chat) {
     // Deleted while it was writing.
@@ -593,7 +601,7 @@ const LIVE_LINES = {
   turn(chat, event) {
     wentFirst(chat, event.id);
     // Before anything was said there is nothing to go on with.
-    chat.sessionId = lifeOf(chat.id).session || chat.sessionId;
+    keepSession(chat, lifeOf(chat.id).session || sessionIn(chat));
     const now = turns.get(chat.id);
     const entry = event.id && chat.messages.find((m) => m.role === 'command' && m.id === event.id && !m.done);
     // What the command had to say is said: the rest is a reply, for hours perhaps.
@@ -846,7 +854,7 @@ function takeState(chat, event) {
   const life = lifeOf(chat.id);
   if (event.session_id && event.session_id !== life.session) {
     // /clear or /resume: another session, empty perhaps until something is said in it.
-    if (life.session) chat.sessionId = turns.has(chat.id) ? event.session_id : null;
+    if (life.session) keepSession(chat, turns.has(chat.id) ? event.session_id : null);
     life.session = event.session_id;
   }
   const has = (name) => event[name] !== undefined;
@@ -1036,7 +1044,7 @@ export function closeReply(msg) {
 function endTurn(chat, ctx, event) {
   const { msg } = ctx;
   takeResult(msg, event);
-  chat.sessionId = event.session_id || lifeOf(chat.id).session || chat.sessionId;
+  keepSession(chat, event.session_id || lifeOf(chat.id).session || sessionIn(chat));
   if (event.subtype === 'interrupted') ctx.stopping = true;
   finish(chat.id);
   if (event.subtype === 'not_sent') takeBack(chat, ctx);
@@ -1101,7 +1109,7 @@ function takeResult(msg, event) {
 
 function handleSystem(ctx, chat, msg, event) {
   if (event.subtype === 'init') {
-    if (event.session_id) chat.sessionId = event.session_id;
+    if (event.session_id) keepSession(chat, event.session_id);
     if (event.model) {
       chat.model = event.model;
       msg.model = event.model;
@@ -1150,7 +1158,7 @@ function closed(gone) {
       finish(chatId, { failed: true });
     } else finish(chatId, { stopped: true });
   }
-  if (/session .*was not found/i.test(said)) chat.sessionId = chat.copyOf = null;
+  if (/session .*was not found/i.test(said)) chat.sessionId = chat.ownSession = chat.copyOf = null;
   letGo(chat, { lost, text: crashed ? said || 'Meccha stopped unexpectedly.' : '' });
   emit('live', chatId);
 }

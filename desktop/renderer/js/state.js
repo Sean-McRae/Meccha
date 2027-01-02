@@ -136,6 +136,8 @@ function migrateChat(id, chat, workspace) {
 /** What a chat has only while its process runs, or asks the program for again. */
 const unsaved = () => ({ asks: [], live: noLive(), words: [] });
 export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, brain: null, trust: null, needs: 0, listening: [], watching: [], recording: [], camera: null });
+/** An incognito chat is nowhere but in this window: not in the file, and closed with the app. */
+export const keptChats = (chats) => Object.entries(chats).filter(([, chat]) => !chat.incognito);
 const saved = ({ asks, live, run, words, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
@@ -177,9 +179,13 @@ const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unr
 /** { base, ids, chats } with the chats that changed since the last call. */
 export function changes() {
   const { chats, ...rest } = state;
+  const kept = keptChats(chats);
+  const stays = ([, id]) => !(chats[id] || {}).incognito;
+  rest.activeChat = Object.fromEntries(Object.entries(rest.activeChat).filter(stays));
+  rest.places = Object.fromEntries(Object.entries(rest.places).filter(([id]) => stays([0, id])));
   const open = currentChat();
   const sent = {};
-  for (const [id, chat] of Object.entries(chats)) {
+  for (const [id, chat] of kept) {
     const stamp = stampOf(chat);
     if (stamps.get(id) === stamp && !touched.has(id) && (light || chat !== open)) continue;
     sent[id] = saved(chat);
@@ -188,7 +194,7 @@ export function changes() {
   touched.clear();
   light = true;
   for (const id of stamps.keys()) if (!chats[id]) stamps.delete(id);
-  return { base: JSON.stringify(rest), ids: Object.keys(chats), chats: sent };
+  return { base: JSON.stringify(rest), ids: kept.map(([id]) => id), chats: sent };
 }
 
 /** Save soon. Calls close together become one write. */
@@ -410,6 +416,9 @@ export function currentChat() {
   const id = state.activeChat[state.activeWorkspace];
   return (id && state.chats[id]) || null;
 }
+
+/** The id of the incognito chat on screen, or null. */
+export const incognitoHere = () => ((currentChat() || {}).incognito ? currentChat().id : null);
 
 export function chatsIn(path) {
   return Object.values(state.chats)

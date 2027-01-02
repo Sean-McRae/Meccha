@@ -35,6 +35,7 @@ main/playtest*.js     the real app led by a script (talk, walk, measure) with a 
 | File | What it holds |
 | --- | --- |
 | `chat.js` | the live sessions, one per chat; `cli.js` finds and starts the program |
+| `incognito.js` | the folders of incognito chats, each owned by a `meccha __incognito` that removes them when its pipe closes; such a chat (`chat.incognito`) is never in the saved state, and its session id stands in `ownSession`, so nothing looks for it among the saved ones |
 | | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same. The first content of an empty message box, whoever put it there, is told once (`typing` in docs/LIVE.md), nothing of the words with it |
 | `sign.js` | the sign of voice mode while another program is in front: a window of its own that never takes the focus. `sign-preload.js` is its only bridge |
 | `trust.js` | which folders the person trusted. Read from the program's own `trust.json` and never written; whoever would start something of a folder asks here first |

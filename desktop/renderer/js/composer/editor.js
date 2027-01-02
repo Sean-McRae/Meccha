@@ -1,6 +1,6 @@
 // A long draft in the person's own editor. The message box keeps showing it:
 // every time the file is saved there, the words come back here.
-import { state } from '../state.js';
+import { state, incognitoHere } from '../state.js';
 import { on } from '../bus.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
@@ -33,7 +33,7 @@ export function createEditor({ read, write, focus, changed }) {
     const before = drafts.get(key);
     if (before) await done(key); // opened anew with what stands here now
     const text = read(key);
-    const res = await window.meccha.draftEdit({ text }).catch(() => null);
+    const res = await window.meccha.draftEdit({ text, incognito: incognitoHere() }).catch(() => null);
     if (!res || !res.ok) return toast((res && res.error) || 'Your editor could not be opened.', { tone: 'error' });
     drafts.set(key, { id: res.id, text: text.replace(/\n+$/, '') });
     changed();

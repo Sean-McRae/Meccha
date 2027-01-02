@@ -1,5 +1,5 @@
 // Files that go with a message: from the button, dropped, or pasted.
-import { state } from '../state.js';
+import { state, incognitoHere } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { openDialog } from '../ui/dialog.js';
@@ -112,7 +112,7 @@ export function createFiles({ changed, say, intoMessage }) {
     const work = (async () => {
       let res;
       try {
-        res = await window.meccha.saveImage({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type });
+        res = await window.meccha.saveImage({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, incognito: incognitoHere() });
       } catch (err) {
         res = { ok: false, error: String((err && err.message) || err) };
       }

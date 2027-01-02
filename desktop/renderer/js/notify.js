@@ -24,6 +24,8 @@ export function plain(text, max = 160) {
 /** { title, body } for a reply that ended, or null when there is nothing to say. */
 export function noticeFor(chat, msg) {
   if (!chat || !msg || msg.stopped) return null;
+  // The system keeps a list of what it was told: nothing of an incognito chat.
+  if (chat.incognito) return { title: 'Incognito chat', body: msg.failure ? 'The reply ended with an error.' : 'The reply is ready.' };
   const title = chat.title || 'Meccha';
   if (msg.failure) return { title, body: `${msg.failure.title}. ${plain(msg.failure.detail, 120)}` };
   const denied = (msg.denials || []).filter((d) => !d.decided);
@@ -34,6 +36,7 @@ export function noticeFor(chat, msg) {
 
 /** { title, body } for a question that waits. */
 export function noticeForAsk(chat, ask) {
+  if (chat.incognito) return { title: 'Incognito chat', body: 'Has a question for you' };
   const title = chat.title || 'Meccha';
   if (ask.kind === 'question') return { title, body: plain((ask.questions[0] || {}).question) || 'Has a question for you' };
   if (ask.kind === 'plan') return { title, body: 'Has a plan for you to read' };

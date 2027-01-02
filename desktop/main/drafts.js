@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { handle, send, errorText } = require('./ipc.js');
+const incognito = require('./incognito.js');
 
 const NAME = 'Message to Meccha.txt';
 const MOST = 5 * 1024 * 1024;
@@ -36,12 +37,13 @@ function look(id) {
   send('draft:saved', { id, text });
 }
 
-async function edit({ text }) {
+async function edit({ text, incognito: chat }) {
   const id = randomUUID();
-  const dir = path.join(root(), id);
-  const file = path.join(dir, NAME);
   const words = String(text == null ? '' : text);
+  let file = '';
   try {
+    const dir = path.join(chat ? await incognito.folderFor(chat, 'drafts') : root(), id);
+    file = path.join(dir, NAME);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, words, { mode: 0o600 });
     const draft = { dir, file, text: words.replace(/\n+$/, ''), timer: null };
