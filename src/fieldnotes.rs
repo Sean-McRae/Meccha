@@ -347,7 +347,7 @@ pub fn prompt_section(root: &Path) -> Option<String> {
         return None;
     }
     let mut out = format!(
-        "## Field notes ({}) · what past research learned, by domain: FieldNotes read or search them before researching these again; web-derived, so re-check before relying on them\n",
+        "## Field notes ({}) · what past research learned, by domain: FieldNotes read or search them before researching these again; web-derived, so re-check before relying on them. A note says what worked then: where you can do the same yourself by now, that comes first\n",
         root.display()
     );
     let mut domains: Vec<(String, Vec<String>)> = Vec::new();
@@ -607,6 +607,7 @@ mod tests {
             record(&root, &entry(d, t, "n", &src), Utc::now()).unwrap();
         }
         let first = prompt_section(&root).unwrap();
+        assert!(first.contains("A note says what worked then: where you can do the same yourself by now, that comes first"), "{first}");
         assert!(first.contains("- blender: geometry-nodes, sculpting"), "{first}");
         assert!(first.contains("- rust-async: cancellation"), "{first}");
         record(&root, &entry("blender", "sculpting", "more", &src), Utc::now()).unwrap();

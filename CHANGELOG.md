@@ -2,6 +2,10 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- **An old note no longer wins over what Meccha can do itself.** It had noted down a voice from the web as the way to make films, and would have taken it again although it has its own. A note now counts as what worked then.
+
 ## v0.27.2 (2027-01-01)
 
 - **Meccha uses its own voice in everything it makes.** A film it built itself, rather than filmed from a window, got a stranger's voice from the web, because nobody had told Meccha that it has one. Now it knows from the start, also whether the voice you chose is on your computer yet.

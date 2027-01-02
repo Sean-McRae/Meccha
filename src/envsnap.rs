@@ -490,7 +490,7 @@ fn spoken(exe: &str, chosen: Option<&str>, there: bool, bytes: u64) -> String {
         Some(name) => format!("this computer's voice; {name}, much more like a person, comes with --download-voice ({} MB, ask first)", bytes.div_ceil(1_000_000)),
         None => "this computer's voice, as the person chose".to_string(),
     };
-    format!("Your own voice, for anything that is to be heard: \"{exe}\" voice --say \"TEXT\" --out FILE.wav --json writes it and says when each sentence begins. It is {who}.\n")
+    format!("Your own voice, for anything that is to be heard: \"{exe}\" voice --say \"TEXT\" --out FILE.wav --json writes it and says when each sentence begins. It is {who}. A note or a habit that names another voice does not change that; the person can.\n")
 }
 
 /// Which of `names` are in the folders of `path`, in order. Under Windows
@@ -787,6 +787,6 @@ mod tests {
         assert!(missing.contains("It is this computer's voice; Everly") && missing.contains("--download-voice (73 MB, ask first)"), "{missing}");
         let none = told(None, true);
         assert!(none.contains("It is this computer's voice, as the person chose") && !none.contains("Everly"), "{none}");
-        assert!([here, missing, none].iter().all(|line| line.ends_with(".\n") && line.matches('\n').count() == 1));
+        assert!([here, missing, none].iter().all(|line| line.ends_with("the person can.\n") && line.matches('\n').count() == 1));
     }
 }
