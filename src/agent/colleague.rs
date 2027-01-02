@@ -39,9 +39,9 @@ const OF_THE_TASK: usize = 30_000;
 /// What is closed to it is asked for first, so that it is weighed.
 const LOOK: &str = "One agent works on the task below, alone. You see the task, and what it did and what came back, not what it thinks. Where the task points to a file, a page or a folder, what came back from there is part of the task, its rules too. Others like it can join right now, each a separate person with a mind, a shell, a browser and hands of their own. They and the agent can write to each other. Say who should join, whoever brings the most first.\n\
 Somebody should where they bring what this agent cannot: a place, a rule or a check that lets one person do only a part takes somebody else for the rest; it tries the same in vain over and over; or the work has parts that do not need each other's results and are each worth a person's time, so that it is done much sooner or looked at much more closely by many at once.\n\
-Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it. Whether its result wants a second pair of eyes it decides itself.\n\
+Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it. What is there and was checked once stands: somebody who works it out again costs the person time and brings nothing. Whether its result wants a second pair of eyes it decides itself.\n\
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
-Answer with JSON alone: {\"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"count\": 1}]}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
+Answer with JSON alone: {\"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"count\": 1}]}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
 
 /// By this the agent is asked whether its answer needs them.
 const NEEDED: &str = "joined unasked and did not finish yet.";
@@ -65,7 +65,8 @@ fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
     };
     let one = |one: &Value| {
         let (brings, count) = (words(&one["brings"]), one["count"].as_u64().unwrap_or(1) as usize);
-        (!brings.is_empty() && count > 0).then(|| Wanted { brings, count })
+        // Whether its result wants a second pair of eyes the agent decides.
+        (!brings.is_empty() && count > 0 && one["again"] != true).then_some(Wanted { brings, count })
     };
     let closed = if said["open_to_another"] == true { words(&said["closed"]) } else { String::new() };
     let mut join: Vec<Wanted> = said["join"].as_array().into_iter().flatten().filter_map(one).collect();
@@ -290,6 +291,9 @@ mod tests {
         let few = "{\"join\": [{\"brings\": \"goes in at south\"}, {\"brings\": \"checks\", \"count\": 9}]}";
         assert_eq!(wanted(few, Some(4)).1, [one("goes in at south", 1), one("checks", 2)]);
         assert_eq!(wanted(many, None).1, [one("reads a part", 640), one("checks", 1)]);
+        // Nobody is called to work out once more what is there.
+        let twice = "{\"closed\": \"\", \"join\": [{\"brings\": \"adds it all up again\", \"again\": true}, {\"brings\": \"reads the letters\", \"again\": false}]}";
+        assert_eq!(wanted(twice, None).1, [one("reads the letters", 1)]);
         // Closed to everybody: another would only stand there too.
         for no in ["{\"closed\": \"each page comes once, one after the other\", \"open_to_another\": false, \"join\": []}", "{\"closed\": \"the rest comes later\", \"join\": []}", "{\"join\": []}", "{\"join\": [{\"brings\": \"\"}]}", "{\"join\": [{\"brings\": \"x\", \"count\": 0}]}", "yes", "}{"] {
             assert!(wanted(no, None).1.is_empty(), "{no}");

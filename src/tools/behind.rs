@@ -392,7 +392,7 @@ mod tests {
     async fn a_wait_takes_all_that_is_said_in_one_go() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path(), "goes-1");
-        for (command, last, ended) in [("for i in 1 2 3 4 5 6; do echo part $i/6; sleep 0.4; done", "part 6/6", true), ("echo ready; sleep 60", "ready", false)] {
+        for (command, last, ended) in [("for i in 1 2 3 4 5 6; do echo part $i/6; sleep 0.4; done", "part 6/6", true), ("sleep 3; echo $((6*7))00; sleep 60", "4200", false)] {
             let begun = execute_tool(&ctx, "Bash", &json!({"command": command, "run_in_background": true})).await;
             let id = ctx.state.background.lock().unwrap().values().find(|t| t.status.lock().unwrap().as_str() == "running").unwrap_or_else(|| panic!("{}", begun.output)).id.clone();
             let since = Instant::now();

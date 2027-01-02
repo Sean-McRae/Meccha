@@ -11,6 +11,7 @@ All notable changes to Meccha, newest first.
   as it goes takes one look instead of one for every line. What a check has
   shown is not checked again, and a check of something small takes no longer
   than a small thing is worth; large work is checked as thoroughly as before.
+  No helper joins only to work out once more what is there already.
 
 ## v0.27.3 (2027-01-01)
 
