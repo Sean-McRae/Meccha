@@ -1973,6 +1973,12 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let offset = task.read_offset.load(Ordering::SeqCst);
+    if task.status.lock().unwrap().as_str() == "running" && size(&task.output_path) <= offset {
+        if let Some(word) = behind::sits_again(&task.going, std::time::Duration::from_secs(wait_secs)) {
+            return ToolOutcome::ok(format!("Task {id} [running]\nCommand: {}\n\n{word}", task.command));
+        }
+    }
+    let sat = std::time::Instant::now();
     let watched = behind::Watched::begin(&task.going);
     // Wait (cheaply, without the model polling) for new output or the end.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
@@ -1998,6 +2004,11 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let total = size(&task.output_path);
     let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
     task.read_offset.store(total, Ordering::SeqCst);
+    if total > offset {
+        task.going.waited.store(0, Ordering::SeqCst);
+    } else {
+        task.going.waited.fetch_add(sat.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
     let elapsed = chrono::DateTime::parse_from_rfc3339(&task.started_at)
         .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
         .unwrap_or(0);
@@ -2022,7 +2033,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let hint = if status == "running" {
         let since = std::time::SystemTime::now() - elapsed_time;
         let known = behind::outlook(ctx, &task.going, &ctx.cwd, since, None);
-        format!("\n\nStill running. {known}Go on with whatever does not need it. Only when nothing else is left, wait for it (wait: 600, in seconds): that returns at its {}end.", if task.going.moved.load(Ordering::SeqCst) { "" } else { "next halt or its " })
+        format!("\n\nStill running. {known}Go on with whatever does not need it. If your answer stands without it, stop it and answer. Only when nothing else is left, wait for it (wait: 600, in seconds): that returns at its {}end.", if task.going.moved.load(Ordering::SeqCst) { "" } else { "next halt or its " })
     } else {
         String::new()
     };

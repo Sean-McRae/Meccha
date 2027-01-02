@@ -12,7 +12,10 @@ All notable changes to Meccha, newest first.
   shown is not checked again, and a check of something small takes no longer
   than a small thing is worth; large work is checked as thoroughly as before.
   No helper joins only to work out once more what is there already, and a
-  finished answer no longer waits for one who joined by itself.
+  finished answer no longer waits for one who joined by itself. Nor does it
+  wait for a check that says nothing for minutes unless the answer needs it.
+- Small jobs are done alone. Others join by themselves only once the work has
+  gone on for a while and has large parts to share.
 - The next step of the work no longer stands in line behind small questions
   that Meccha asks on the side: they take a free place and make way.
 - A reviewer's remark about a file you supplied is a sentence in the answer;

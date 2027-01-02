@@ -11,7 +11,7 @@ use super::shell::{file_tail, new_task};
 use super::{BackgroundTask, ToolContext, ToolOutcome};
 use crate::clock::{self, Progress};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,6 +29,10 @@ pub struct Going {
     pub progress: Mutex<Progress>,
     /// The agent that waited for it.
     pub owner: std::sync::OnceLock<String>,
+    /// How long it was waited for without a word of it, in milliseconds.
+    pub waited: AtomicU64,
+    /// Whether the answer needs it was asked.
+    pub asked: AtomicBool,
 }
 
 impl Going {
@@ -40,6 +44,22 @@ impl Going {
     fn left(&self) -> Option<Duration> {
         self.progress.lock().unwrap_or_else(|p| p.into_inner()).left()
     }
+}
+
+/// A wait shorter than this is no sitting down.
+const SITS: Duration = Duration::from_secs(30);
+
+/// What somebody hears, once for each command, who sits down again to wait
+/// for one that did not say a word while it was waited for. An agent sends off
+/// one more check of an answer it has, and then sits before it for minutes: it
+/// does not see that nobody needs it. One that shows how far it is is waited
+/// for as it is.
+pub fn sits_again(going: &Going, wait: Duration) -> Option<String> {
+    let waited = Duration::from_millis(going.waited.load(Ordering::SeqCst));
+    if wait < SITS || waited < SITS || going.left().is_some() || going.asked.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(format!("Not waited: you have waited {} for it, and it has not said a word. Does what was asked for need it? If the result is there and a check held that would have shown it if it were wrong, stop this (TaskStop) and give your answer now. If it takes far longer than it should, do it smaller or in another way. If it is needed and takes its time, make what does not need it meanwhile; where nothing is left, call this again: then it waits.", clock::say(waited)))
 }
 
 /// How long this call may be waited for. What is known to be done soon after
@@ -401,6 +421,28 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(30), "{:?}", since.elapsed());
             execute_tool(&ctx, "TaskStop", &json!({"task_id": id})).await;
         }
+    }
+
+    /// Who sits down again before one that says nothing is asked once whether
+    /// it is needed, and may go on waiting.
+    #[tokio::test]
+    async fn who_sits_before_a_silent_command_is_asked_once_whether_it_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "sits-1");
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 90", "run_in_background": true})).await;
+        let task = ctx.state.background.lock().unwrap().values().next().cloned().expect("it runs");
+        let first = execute_tool(&ctx, "BashOutput", &json!({"task_id": task.id, "wait": 2})).await;
+        assert!(!first.output.contains("Not waited") && task.going.waited.load(Ordering::SeqCst) >= 1_500, "{}", first.output);
+        task.going.waited.store(45_000, Ordering::SeqCst);
+        let since = Instant::now();
+        let again = execute_tool(&ctx, "BashOutput", &json!({"task_id": task.id, "wait": 300})).await;
+        assert!(again.output.contains("Not waited") && since.elapsed() < Duration::from_secs(20), "{}", again.output);
+        assert_eq!(sits_again(&task.going, Duration::from_secs(300)), None, "once");
+        execute_tool(&ctx, "TaskStop", &json!({"task_id": task.id})).await;
+        // A short look is none, and who shows how far it is is waited for.
+        let going = Going::default();
+        going.waited.store(45_000, Ordering::SeqCst);
+        assert!(sits_again(&going, Duration::from_secs(5)).is_none() && sits_again(&going, Duration::from_secs(60)).is_some());
     }
 
     /// Helpers share one list of commands. Each hears of its own, and of
