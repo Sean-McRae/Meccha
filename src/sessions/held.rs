@@ -241,7 +241,12 @@ mod tests {
             assert!(elsewhere(&log));
             assert!(Working::begin(&log).is_none());
         }
-        // A mark that a killed process left holds nobody up.
+        // A mark that a killed process left holds nobody up. A program that
+        // another test starts just now has the lock until it has begun.
+        let since = std::time::Instant::now();
+        while elsewhere(&log) && since.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(mark(&log).exists() && !elsewhere(&log));
         let working = Working::begin(&log).unwrap();
         assert!(!elsewhere(&log), "it is this one");
