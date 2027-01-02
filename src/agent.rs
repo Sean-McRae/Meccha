@@ -6056,7 +6056,7 @@ impl Agent {
                             if let Some(report) = checked.flatten() {
                                 visual_checks += 1;
                                 let feedback = Message::from_meccha(format!(
-                                    "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again. A finding is real once you see it yourself; one that rests on a measure, once that measure gives the right answer on something known to be genuine. If one is wrong, say what you saw that shows it. Only what you confirmed goes into a lasting note. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
+                                    "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again. A finding is real once you see it yourself; one that rests on a measure, once that measure gives the right answer on something known to be genuine. If one is wrong, say what you saw that shows it. What the person gave you to work with stays as it is: a finding about that is a sentence in your answer, no change to their file. Only what you confirmed goes into a lasting note. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",
                                     report.trim()
                                 ));
                                 self.messages.push(feedback.clone());
@@ -7877,6 +7877,9 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
     };
     if targets.is_empty() && !background.has_reports(&parent) {
         return "No background agents are running and no reports are waiting.".to_string();
+    }
+    if let Some(word) = colleague::waits_for_nothing(ctx, &targets) {
+        return word;
     }
     let timeout = input
         .get("timeout_s")

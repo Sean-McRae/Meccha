@@ -20,6 +20,8 @@
 //! it is waited for like any helper. Of one that was written to, the agent is
 //! asked whether its answer needs what they find: "I stand by for what h1
 //! finds" is no answer, and a word to h1 on the way is no reason to wait.
+//! Nor does an agent sit down to wait for one before it was asked once whether
+//! it has to ([`waits_for_nothing`]): mostly its answer is there already.
 
 use super::*;
 
@@ -41,7 +43,7 @@ const LOOK: &str = "One agent works on the task below, alone. You see the task, 
 Somebody should where they bring what this agent cannot: a place, a rule or a check that lets one person do only a part takes somebody else for the rest; it tries the same in vain over and over; or the work has parts that do not need each other's results and are each worth a person's time, so that it is done much sooner or looked at much more closely by many at once.\n\
 Nobody should where the agent is soon done by itself, or where each step needs the one before: another would only read and do the same again and slow it. What is there and was checked once stands: somebody who works it out again costs the person time and brings nothing. Whether its result wants a second pair of eyes it decides itself.\n\
 The server answers {room} at once; more than that take turns. Where the parts are many and alike, one entry stands for all of them: count says how many people share them.\n\
-Answer with JSON alone: {\"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"count\": 1}]}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
+Answer with JSON alone: {\"lacks\": \"what the task asks for and is not there yet; one more check of what is there is none of it; empty when all is there\", \"closed\": \"what the rules of the task or what came back keep this one agent from, however long it works; empty when nothing\", \"open_to_another\": true where somebody else may go or do just that, false where it is closed to everybody, comes only later, or has to be done one after the other, \"join\": [{\"brings\": \"what they do that the agent cannot or does not do meanwhile, in one or two sentences\", \"again\": true where that is to work out or check once more what it already has, else false, \"count\": 1}]}. What is closed to it and open to another needs somebody else. The list is empty when nobody should join.";
 
 /// By this the agent is asked whether its answer needs them.
 const NEEDED: &str = "joined unasked and did not finish yet.";
@@ -69,7 +71,9 @@ fn wanted(reply: &str, most: Option<usize>) -> (String, Vec<Wanted>) {
         (!brings.is_empty() && count > 0 && one["again"] != true).then_some(Wanted { brings, count })
     };
     let closed = if said["open_to_another"] == true { words(&said["closed"]) } else { String::new() };
-    let mut join: Vec<Wanted> = said["join"].as_array().into_iter().flatten().filter_map(one).collect();
+    // All is there: whoever comes now could only look at it again.
+    let all_there = closed.is_empty() && said["lacks"].as_str().is_some_and(|lacks| lacks.trim().is_empty());
+    let mut join: Vec<Wanted> = said["join"].as_array().filter(|_| !all_there).into_iter().flatten().filter_map(one).collect();
     if join.is_empty() && !closed.is_empty() {
         join.push(Wanted { brings: "goes where it is closed to main alone".into(), count: 1 });
     }
@@ -124,6 +128,20 @@ Tell main as soon as you know something that changes its work, with what shows i
 When the work is nearly done and nothing of this would help, say so in one line and end. That is a good report too.",
         crate::tools::truncate_text(task, OF_THE_TASK)
     )
+}
+
+/// What an agent hears that goes to wait for nobody but those who joined
+/// unasked, each time somebody new is among them. `None` where it waits.
+pub(super) fn waits_for_nothing(ctx: &ToolContext, targets: &[String]) -> Option<String> {
+    let mut unasked = ctx.state.joined_unasked.lock().unwrap();
+    if targets.is_empty() || ctx.state.background_agents.has_reports(&ctx.session_id) || !targets.iter().all(|id| unasked.contains(id)) {
+        return None;
+    }
+    targets.iter().for_each(|id| {
+        unasked.remove(id);
+    });
+    let names: Vec<String> = targets.iter().map(|id| crate::tools::tell::name_of(id).unwrap_or_else(|| id.clone())).collect();
+    Some(format!("Not waited. {} joined unasked and has no part of the work that you gave away; what comes of it reaches you by itself. Is what was asked for there, and did one real check hold? Then give your answer now: the person waits for it, and a second opinion on it is not worth that wait. Is a part still missing that nobody does? Do it meanwhile. Only if your answer cannot be given without what they bring, call AgentWait again: then it waits.", named(&names)))
 }
 
 /// The names as a person would say them: h1, h2 and h3; h1 to h40.
@@ -195,6 +213,9 @@ impl Agent {
                 let id = started.rsplit_once("[agent_id: ").and_then(|(_, id)| id.split(']').next()).unwrap_or_default().to_string();
                 names.push(crate::tools::tell::name_of(&id).unwrap_or_else(|| "A colleague".into()));
                 if share.is_none() {
+                    if closed.is_empty() {
+                        self.state.joined_unasked.lock().unwrap().insert(id.clone());
+                    }
                     self.colleagues.push(id);
                 }
             }
@@ -294,6 +315,11 @@ mod tests {
         // Nobody is called to work out once more what is there.
         let twice = "{\"closed\": \"\", \"join\": [{\"brings\": \"adds it all up again\", \"again\": true}, {\"brings\": \"reads the letters\", \"again\": false}]}";
         assert_eq!(wanted(twice, None).1, [one("reads the letters", 1)]);
+        // Nor where all is there, whatever it is called; what is closed to one goes before.
+        let whole = "{\"lacks\": \" \", \"closed\": \"\", \"join\": [{\"brings\": \"shows it in a fourth way\", \"again\": false}]}";
+        assert!(wanted(whole, None).1.is_empty());
+        assert_eq!(wanted(&whole.replace("\" \"", "\"the letters\""), None).1.len(), 1);
+        assert_eq!(wanted("{\"lacks\": \"\", \"closed\": \"south\", \"open_to_another\": true, \"join\": [{\"brings\": \"goes in\"}]}", None).1.len(), 1);
         // Closed to everybody: another would only stand there too.
         for no in ["{\"closed\": \"each page comes once, one after the other\", \"open_to_another\": false, \"join\": []}", "{\"closed\": \"the rest comes later\", \"join\": []}", "{\"join\": []}", "{\"join\": [{\"brings\": \"\"}]}", "{\"join\": [{\"brings\": \"x\", \"count\": 0}]}", "yes", "}{"] {
             assert!(wanted(no, None).1.is_empty(), "{no}");
@@ -315,7 +341,7 @@ mod tests {
             let all = body.to_string();
             if body["messages"][0].to_string().contains("You join work that main") {
                 let n = counts.fetch_add(1, Ordering::SeqCst);
-                return Some(if writes == "waits" && n > 0 { Reply::Text("SOUTH SAYS: the cook had it.".into()) } else { colleague.clone() });
+                return Some(if matches!(writes, "waits" | "sits on") && n > 0 { Reply::Text("SOUTH SAYS: the cook had it.".into()) } else { colleague.clone() });
             }
             if all.contains("works on the task below, alone") {
                 return Some(Reply::Text(json!({"closed": "", "join": join}).to_string()));
@@ -323,6 +349,14 @@ mod tests {
             if !writes.is_empty() && all.contains("<others_join>") {
                 wrote += 1;
                 let name = all.split("what each can bring:\\n- ").nth(1).and_then(|t| t.split(':').next()).unwrap_or("h1").to_string();
+                if writes.starts_with("sits") {
+                    let told = all.contains("Not waited. ");
+                    return Some(match (told, writes) {
+                        (true, "sits") => Reply::Text("It was the cook.".into()),
+                        _ if all.contains("SOUTH SAYS") => Reply::Text("It was the cook, h1 found it.".into()),
+                        _ => Reply::Tool { name: "AgentWait".into(), input: json!({"timeout_s": 240}) },
+                    });
+                }
                 return Some(match wrote {
                     1 => Reply::Tool { name: "Tell".into(), input: json!({"to": name, "text": "Ask at south for number 7."}) },
                     _ if writes == "answers" => Reply::Text(if all.contains(NEEDED) { "OK" } else { "It was the cook." }.into()),
@@ -381,6 +415,17 @@ mod tests {
         let id = agent.colleagues.first().cloned().expect("somebody joined");
         assert!(answer.trim() == "It was the cook." && asked >= 1, "{answer} {asked}");
         assert!(!agent.state.background_agents.is_running(&id), "{id}");
+    }
+
+    /// Who sits down to wait is asked once whether it has to, and may.
+    #[tokio::test]
+    async fn nobody_sits_and_waits_for_a_second_opinion_unasked() {
+        let south = json!([{"brings": "goes in at south"}]);
+        let (agent, answer, _) = works(12, south.clone(), "sits", Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 300"}) }).await;
+        assert!(answer.trim() == "It was the cook.", "{answer}");
+        assert!(agent.colleagues.iter().all(|id| !agent.state.background_agents.is_running(id)));
+        let (_, answer, _) = works(12, south, "sits on", Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 2; echo in"}) }).await;
+        assert!(answer.contains("h1 found it"), "{answer}");
     }
 
     /// The parts of one thing are shared out, and all shares are waited for.

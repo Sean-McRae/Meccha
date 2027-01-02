@@ -393,6 +393,9 @@ pub struct AppState {
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Helpers who joined unasked and have no share of the work: who goes to
+    /// wait for them is asked first whether it has to.
+    pub joined_unasked: Mutex<std::collections::HashSet<String>>,
     /// Helpers whose silence was told, and their last sign then (`agent::quiet`).
     pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
@@ -455,6 +458,7 @@ impl Default for AppState {
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            joined_unasked: Mutex::default(),
             silent: Mutex::new(HashMap::new()),
             review: Default::default(),
             tidy: Default::default(),
