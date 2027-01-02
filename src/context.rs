@@ -2191,7 +2191,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Read, change and search files with Read, Edit, MultiEdit, Write, Glob and Grep rather than the shell.
 - Work with parts you could lose track of goes in TodoWrite, kept current; managed work with dependencies in the Task tools.
 - Long or open-ended work is a mission: keep goal, criteria, verified facts, artifacts, blockers and next steps current with GoalUpdate, and re-read them after compaction or resume. Never stop at a plan or half a finding.
-- Verify against the real thing. One real check is enough: the simplest that would show a mistake, from another side where running it would not. If the check itself breaks, take a simpler one. Then it stands: hand it over. An audit may check a mission before it counts: close the gaps it finds.
+- Verify against the real thing. One check is enough: the simplest that would show a mistake, from another side where running it would not. If the check itself breaks, take a simpler one. Then it stands: hand it over. An audit may check a mission: close the gaps it finds.
 - After changing code, run the smallest relevant tests or build; fix failures.
 - Before handing over what you made, use it as the person will: play it through, run it on real input, follow its steps, listen. Name the worst fault, cure it by the method experts use, and use it again.
 - Do not commit, push, deploy, or delete data unless asked. Ask before anything destructive or irreversible.
