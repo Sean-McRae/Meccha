@@ -9,6 +9,8 @@
 //! - what the person waits for never waits: when all places are taken, the
 //!   least of what is out is given up for it;
 //! - a helper waits for a place;
+//! - so does a question asked beside the work, which is small and makes way
+//!   for the work's next step, once: the second time it is let finish;
 //! - what nobody waits for takes one only where one is left over, is given
 //!   up for anything else, and is asked again later.
 //!
@@ -35,6 +37,8 @@ use tokio::sync::watch;
 pub enum Need {
     /// Nobody does.
     Quiet,
+    /// The work goes on meanwhile: a question asked beside it.
+    Aside,
     Helper,
     /// The main agent, for its next step.
     Step,
@@ -126,10 +130,12 @@ impl Inner {
 
     /// The least of what may be given up for `need`, the oldest first.
     fn least(&mut self, need: Need) -> Option<&mut Out> {
+        let keeps = self.keeps();
         let gives_way = |o: &Out| {
             !o.given_up
                 && match (o.need, need) {
                     (Need::Quiet, _) => need > Need::Quiet,
+                    (Need::Aside, _) => need >= Need::Step && !o.firm && !keeps,
                     // A newer look says more than an older one.
                     (Need::Look | Need::Ahead, Need::Look | Need::Answer) => true,
                     (Need::Helper, Need::Answer) => !o.firm,
@@ -139,8 +145,9 @@ impl Inner {
         // A look is done again in a moment; what a helper wrote is not.
         let cost = |o: &Out| match o.need {
             Need::Quiet => 0,
-            Need::Look | Need::Ahead => 1,
-            _ => 2,
+            Need::Aside => 1,
+            Need::Look | Need::Ahead => 2,
+            _ => 3,
         };
         self.out.iter_mut().filter(|o| gives_way(o)).min_by_key(|o| (cost(o), o.ticket))
     }
@@ -154,8 +161,8 @@ impl Inner {
         let place = match need {
             Need::Quiet | Need::Ahead if self.keeps() && (need == Need::Ahead || room.spare || !self.out.is_empty()) => false,
             Need::Quiet => self.busy() + others < room.shared() && before == 0 && !self.waiting.iter().any(|(_, n)| *n > Need::Quiet),
-            Need::Helper => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared().saturating_sub(others).max(1) && !self.waiting[..before].iter().any(|(_, n)| *n == Need::Helper),
-            Need::Ahead => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() + others < room.streams,
+            Need::Helper | Need::Aside => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared().saturating_sub(others).max(1) && !self.waiting[..before].iter().any(|(_, n)| matches!(n, Need::Helper | Need::Aside)),
+            Need::Ahead => self.out.iter().filter(|o| !o.given_up && (o.need > Need::Aside || o.need == Need::Aside && o.firm)).count() + others < room.streams,
             _ => true,
         };
         if !place {
@@ -264,7 +271,7 @@ impl Order {
             let room = room();
             let counted = room.streams != usize::MAX && self.others.is_some();
             // Whoever the person waits for goes in any case.
-            let others = if counted && matches!(need, Need::Quiet | Need::Helper | Need::Ahead) { self.others() } else { 0 };
+            let others = if counted && matches!(need, Need::Quiet | Need::Aside | Need::Helper | Need::Ahead) { self.others() } else { 0 };
             if let Some(place) = self.takes(ticket, firm, room, others, counted) {
                 return place;
             }
@@ -444,6 +451,27 @@ mod tests {
         let quiet = now(&order, Need::Quiet, TWO).unwrap();
         let _answer = now(&order, Need::Answer, TWO).unwrap();
         assert!(!ends(&order, &quiet));
+    }
+
+    #[test]
+    fn a_question_beside_the_work_never_makes_its_next_step_wait() {
+        let order = Order::new(None);
+        let helper = now(&order, Need::Helper, TWO).unwrap();
+        let aside = now(&order, Need::Aside, TWO).unwrap();
+        assert!(now(&order, Need::Aside, TWO).is_none() && now(&order, Need::Helper, TWO).is_none(), "both wait for a place");
+        assert!(!ends(&order, &aside));
+        let step = now(&order, Need::Step, TWO).unwrap();
+        assert!(ends(&order, &aside) && !ends(&order, &helper));
+        drop((aside, step));
+        // The second time it is let finish: it would never come to its end.
+        let again = order.enter(ticket(), Need::Aside, true, || TWO).now_or_never().unwrap();
+        let _step = now(&order, Need::Step, TWO).unwrap();
+        assert!(!ends(&order, &again) && !ends(&order, &helper));
+        // Where there is a place for both, both go on.
+        let order = Order::new(None);
+        let aside = now(&order, Need::Aside, TWO).unwrap();
+        let _step = now(&order, Need::Step, TWO).unwrap();
+        assert!(!ends(&order, &aside));
     }
 
     #[test]

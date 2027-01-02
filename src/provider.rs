@@ -1317,9 +1317,10 @@ impl ProviderClient {
                 return self.stream_with_options_unboxed(req, opts, on_delta, on_retry).await;
             }
             let (order, need) = (order::at(&self.config.base_url), opts.need());
+            let mut firm = opts.firm;
             loop {
                 let ticket = if opts.ticket == 0 { order::ticket() } else { opts.ticket };
-                let place = order.enter(ticket, need, opts.firm, || room().unwrap_or(order::Room::MANY)).await;
+                let place = order.enter(ticket, need, firm, || room().unwrap_or(order::Room::MANY)).await;
                 tokio::select! {
                     biased;
                     reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => {
@@ -1333,6 +1334,7 @@ impl ProviderClient {
                 if matches!(need, Need::Look | Need::Ahead) {
                     return Err(anyhow::Error::new(order::MadeWay));
                 }
+                firm |= need == Need::Aside;
             }
         })
     }

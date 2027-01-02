@@ -362,7 +362,7 @@ fn briefly(ctx: &ToolContext, model: &str) -> CallOptions {
     let effort = &ctx.runtime.provider.profile(model).profile.effort;
     let known = [Effort::Low, Effort::Off].into_iter().find(|e| effort.patch(*e).is_some());
     let effort = if effort.default == Some(Effort::Off) { Effort::Off } else { known.unwrap_or(Effort::Low) };
-    CallOptions { effort: Some(effort), ..CallOptions::default() }
+    CallOptions { effort: Some(effort), need: Some(crate::swarm::order::Need::Aside), ..CallOptions::default() }
 }
 
 /// A reply that holds an answer. No answer is not the answer "nothing": a
@@ -377,7 +377,7 @@ pub(crate) async fn answered(ctx: &ToolContext, request: ChatRequest, heard: Opt
 /// [`answered`] for a question that takes no thought. Where the work stands
 /// still for it, it gets none.
 pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<String> {
-    let mut options = briefly(ctx, &request.model);
+    let mut options = CallOptions { need: None, ..briefly(ctx, &request.model) };
     if !ctx.runtime.provider.at_once(&request.model) {
         let off = ctx.runtime.provider.profile(&request.model).profile.effort.patch(Effort::Off).is_some();
         options = CallOptions { no_thought: true, effort: if off { Some(Effort::Off) } else { options.effort }, ..options };
@@ -445,7 +445,7 @@ async fn asked_in(in_line: bool, ctx: &ToolContext, mut request: ChatRequest, mu
             }
         }
         request.max_tokens *= 2;
-        options = CallOptions::lane(options.lane);
+        options = CallOptions { need: options.need, ..CallOptions::lane(options.lane) };
     }
     last
 }
