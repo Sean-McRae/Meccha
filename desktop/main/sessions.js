@@ -43,12 +43,74 @@ function learnNames(folders, patience = PATIENCE) {
   return Promise.race([all, new Promise((done) => { timer = setTimeout(done, patience); })]).finally(() => clearTimeout(timer));
 }
 
-/** The sessions of every folder; each says its folder (`cwd`). `folders`: those the window has; the answer names the real ones. */
-async function list({ folders } = {}) {
+// To list the sessions the program reads every one of them from its first line
+// to its last, and there may be tens of thousands. So what it said is kept, and
+// only the folders are read again in which something was written since.
+
+const FEW = 4; // so many folders are read one by one; for more, all at once
+const WHOLE = 15 * 60000; // now and then all are read, whatever was heard of them
+
+let known = null; // { n, at, dirs: a folder under projects/ -> its sessions }
+let readings = 0;
+const written = new Set(); // the folders where something was written since
+let unsure = true; // something may have been written that nobody heard of
+
+const dirOf = (s) => String((s && s.path) || '').split(/[\\/]/).at(-2) || '';
+const sameSession = (a, b) => Object.keys({ ...a, ...b }).every((name) => a[name] === b[name]);
+
+/** Only what was written in: folder -> its sessions. Null when all have to be read. */
+async function readWritten() {
+  if (!known || !watcher || unsure || Date.now() - known.at > WHOLE) return null;
+  const dirs = new Set(written);
+  // One that worked may have ended without a word.
+  for (const [dir, sessions] of known.dirs) if (sessions.some((s) => s.working)) dirs.add(dir);
+  if (dirs.size > FEW || [...dirs].some((dir) => !known.dirs.has(dir))) return null;
+  written.clear();
+  const read = await Promise.all([...dirs].map(async (dir) => {
+    const res = await cli.cliJson(['sessions', 'list', '--json', '--cwd', known.dirs.get(dir)[0].cwd], 30000);
+    return res.ok && Array.isArray(res.data) && res.data.length && res.data.every((s) => dirOf(s) === dir) ? [dir, res.data] : null;
+  }));
+  return read.every(Boolean) ? new Map(read) : null;
+}
+
+/** { dirs } or { error }. */
+async function readAll() {
+  // What is written from now on is read the next time.
+  written.clear();
+  unsure = !watcher;
+  const res = await cli.cliJson(['sessions', 'list', '--all', '--json'], 30000);
+  if (res.ok) return { dirs: Map.groupBy(Array.isArray(res.data) ? res.data : [], dirOf) };
+  unsure = true;
+  return { error: res.error };
+}
+
+/** `since`: the reading the window has. When that is the last one, it gets what is other now. */
+async function readList(since) {
   watch();
-  const [res] = await Promise.all([cli.cliJson(['sessions', 'list', '--all', '--json'], 30000), learnNames(folders)]);
-  if (!res.ok) return { ok: false, sessions: [], error: res.error };
-  return { ok: true, sessions: Array.isArray(res.data) ? res.data : [], names: [...realNames] };
+  const before = known;
+  const few = await readWritten();
+  const all = few ? null : await readAll();
+  if (all && !all.dirs) return { ok: false, sessions: [], error: all.error };
+  known = { n: (readings += 1), at: few ? before.at : Date.now(), dirs: few ? new Map([...before.dirs, ...few]) : all.dirs };
+  if (!before || before.n !== since) return { ok: true, n: known.n, sessions: [...known.dirs.values()].flat() };
+  const had = new Map([...(few ? few.keys() : before.dirs.keys())].flatMap((dir) => before.dirs.get(dir)).map((s) => [s.id, s]));
+  const sessions = [];
+  for (const s of [...(few || known.dirs).values()].flat()) {
+    const was = had.get(s.id);
+    if (!was || !sameSession(was, s)) sessions.push(s);
+    had.delete(s.id);
+  }
+  return { ok: true, n: known.n, part: true, sessions, gone: [...had.keys()] };
+}
+
+let last = Promise.resolve();
+
+/** The sessions of every folder; each says its folder (`cwd`). `folders`: those the window has; the answer names the real ones. */
+async function list({ folders, since = null } = {}) {
+  const mine = last.then(() => readList(since));
+  last = mine.catch(() => {});
+  const [res] = await Promise.all([mine, learnNames(folders)]);
+  return res.ok ? { ...res, names: [...realNames] } : res;
 }
 
 async function show({ id, cwd }) {
@@ -83,9 +145,13 @@ function watch() {
   if (watcher) return;
   const projects = path.join(configDir(), 'projects');
   const first = !fs.existsSync(projects); // no session was ever saved: wait for the folder
+  unsure = true;
   try {
     watcher = fs.watch(first ? configDir() : projects, { recursive: !first, persistent: false }, (_kind, name) => {
+      if (!name) unsure = true; // more happened at once than the system could say
       const file = path.parse(String(name || ''));
+      // What a helper writes lies deeper, and is in no list.
+      if (!first && /[\\/]/.test(file.dir)) return;
       // A turn begins or ends (`.working`), or something was said.
       if (first ? file.base !== 'projects' : !['.jsonl', '.working'].includes(file.ext)) return;
       soon = soon || file.ext === '.working';
@@ -94,6 +160,7 @@ function watch() {
         watcher = null;
         watch();
       }
+      written.add(file.dir);
       changed.add(file.name);
       const now = Date.now();
       since = since || now;
@@ -130,4 +197,11 @@ function installSessions() {
   handle('folder:trust', trust);
 }
 
-module.exports = { learnNames, installSessions, withoutPictures };
+module.exports = {
+  learnNames,
+  list,
+  installSessions,
+  withoutPictures,
+  /** For the tests. */
+  unwatch: () => watcher && watcher.close(),
+};

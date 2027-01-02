@@ -56,6 +56,8 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Browser", "script", "code"),
     ("Browser", "js", "code"),
     ("Browser", "expression", "code"),
+    ("Browser", "function", ""),
+    ("Browser", "shot", ""),
     ("Browser", "ms", "seconds"),
     ("Browser", "milliseconds", "seconds"),
     ("Browser", "duration_ms", "seconds"),

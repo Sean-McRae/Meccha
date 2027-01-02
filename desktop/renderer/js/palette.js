@@ -25,15 +25,23 @@ let palette = null; // the open one
 
 const chatItems = () => Object.values(state.chats).map(chatEntry);
 
+// Made once: they are asked for at every letter, and there may be tens of
+// thousands. A session that changed is another object.
+const made = new WeakMap();
+const itemOf = (s) => {
+  if (!made.has(s)) made.set(s, sessionEntry(s, s.cwd));
+  return made.get(s);
+};
+
 const sessionItems = () => {
   const hidden = new Set(hiddenSessions());
-  return sessionsEverywhere().filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, s.cwd));
+  return sessionsEverywhere().filter((s) => !hidden.has(s.id)).map(itemOf);
 };
 
 /** Those that were taken off the list: to choose one brings it back. */
 const removedItems = () => {
   const hidden = new Set(hiddenSessions());
-  return sessionsEverywhere().filter((s) => hidden.has(s.id)).map((s) => ({ ...sessionEntry(s, s.cwd), byId: true, removed: true }));
+  return sessionsEverywhere().filter((s) => hidden.has(s.id)).map((s) => ({ ...itemOf(s), byId: true, removed: true }));
 };
 
 const actionItems = () =>

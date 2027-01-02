@@ -153,10 +153,11 @@ const replyText = (msg) => (msg.blocks || []).filter((b, i, all) => b.type === '
 /** How the person wants to see what the model thinks: not at all, behind a line, or open. */
 export const thoughts = () => ({ thinking: prefs().showThinking, open: prefs().openThoughts });
 
-/** Blocks → runs: a text on its own, something the person put in, a thought that is shown open, or everything done between them. */
-export function segments(blocks, { thinking = true, open = false } = {}) {
+/** Blocks → runs: a text on its own, something the person put in, a thought that is shown open, or everything done between them. `from`: the first block that counts. */
+export function segments(blocks, { thinking = true, open = false } = {}, from = 0) {
   const out = [];
-  for (const [i, block] of (blocks || []).entries()) {
+  for (let i = from; i < (blocks || []).length; i += 1) {
+    const block = blocks[i];
     if (block.type === 'text') {
       if (block.text && block.text.trim() && !isEcho(blocks, i)) out.push({ type: 'text', block });
     } else if (block.type === 'user') out.push({ type: 'said', block });
@@ -299,6 +300,7 @@ function replyView(msg, chat) {
   const foot = h('div.reply-foot');
   const el = h('article.msg.reply', { 'aria-label': 'Meccha' }, msg.why ? h('p.reply-why', msg.why) : null, body, extras, foot);
   let parts = [];
+  let list = []; // what the parts show
   let endKey = '';
   let footKey = '';
   let changedAt = Date.now();
@@ -331,11 +333,22 @@ function replyView(msg, chat) {
       el.style.removeProperty('height');
       this.update(0);
     },
-    /** Returns true when it wants the next frame too. */
-    update(dt = 0, { whole = false } = {}) {
+    /**
+     * Returns true when it wants the next frame too. `tail`: only words were
+     * added at the end since the last time, so only there is looked. A reply
+     * may have thousands of steps.
+     */
+    update(dt = 0, { whole = false, tail = false } = {}) {
       const live = !msg.done;
-      nameWords(chat, msg);
-      const list = segments(msg.blocks, thoughts());
+      const was = tail && live && list[list.length - 1];
+      const from = was ? msg.blocks.lastIndexOf(was.block || was.blocks[0]) : -1;
+      const at = from < 0 ? 0 : list.length - 1; // the first part that may be other
+      if (from >= 0) list = [...list.slice(0, at), ...segments(msg.blocks, thoughts(), from)];
+      else {
+        nameWords(chat, msg);
+        list = segments(msg.blocks, thoughts());
+      }
+      const crowd = live && !chat.helper ? atWork(chat.live).helpers : 0;
       let more = false;
       const end = list[list.length - 1];
       const inLine = !!end && end.type === 'work';
@@ -344,7 +357,8 @@ function replyView(msg, chat) {
       const runs = live && !!foxAt && place !== foxAt;
       if (runs) fox.leaves();
       foxAt = place;
-      list.forEach((part, i) => {
+      for (let i = at; i < list.length; i += 1) {
+        const part = list[i];
         const last = i === list.length - 1;
         if (parts[i] && (parts[i].type !== part.type || (['said', 'summary', 'thought'].includes(part.type) && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
@@ -353,8 +367,8 @@ function replyView(msg, chat) {
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last || whole, dt }) || more;
         else if (part.type === 'thought') parts[i].update(part, { live: live && last && !!part.block.live });
-        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents, crew: live && !chat.helper ? atWork(chat.live).helpers : 0 });
-      });
+        else if (part.type === 'work') parts[i].update(part, live && last ? { live: true, waits, agents: msg.agents, crew: crowd } : { live: false });
+      }
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
 
@@ -712,7 +726,9 @@ function frame(now) {
       dirty.delete(view);
       continue;
     }
-    if (!view.update(dt)) dirty.delete(view);
+    const tail = !view.changed;
+    view.changed = false;
+    if (!view.update(dt, { tail })) dirty.delete(view);
   }
   if (wanted) {
     wanted = false;
@@ -724,8 +740,10 @@ function frame(now) {
   else lastFrame = 0;
 }
 
-const touch = (view) => {
+/** Draw it in the next frame. `tail`: nothing but words at its end is new. */
+const touch = (view, tail = false) => {
   if (!view) return;
+  if (!tail) view.changed = true;
   dirty.add(view);
   ask();
 };
@@ -968,7 +986,7 @@ function sync() {
   tidySoon();
 }
 
-function onMessage({ chatId, msg, added }) {
+function onMessage({ chatId, msg, added, tail }) {
   if (!shown || shown.id !== chatId) return;
   if (added || views.length !== shown.messages.length) {
     sync();
@@ -981,7 +999,7 @@ function onMessage({ chatId, msg, added }) {
   }
   for (let i = views.length - 1; i >= 0; i -= 1) {
     if (views[i].msg !== msg) continue;
-    touch(views[i]);
+    touch(views[i], tail);
     break;
   }
 }

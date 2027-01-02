@@ -1,5 +1,5 @@
-// Makes everything that carries the fox outside the window, from the drawings
-// in renderer/js/brand.js:
+// Makes everything that carries the logo or the fox outside the window, from
+// renderer/js/logo.js and the drawings in renderer/js/brand.js:
 //
 //   npx electron scripts/build-brand.js
 //
@@ -32,40 +32,44 @@ function night(w, h, shape, facets) {
   );
 }
 
-// The head on a tile. `box` is [left, top, side, corner] on a 256 grid.
-function tile(head, [x, y, side, corner], { scale, shadow = '' }) {
-  const rect = `<rect x="${x}" y="${y}" width="${side}" height="${side}" rx="${corner}"/>`;
-  const facets = `<path d="M${x} ${y}H${x + side * 0.6}L${x} ${y + side * 0.68}Z" fill="#fff" opacity=".045"/><path d="M${x + side} ${y + side}V${y + side * 0.46}L${x + side * 0.36} ${y + side}Z" fill="#000" opacity=".09"/>`;
-  // The head's own middle is at 15.9; a touch lower looks centred, ears are light.
-  const at = `translate(${128 - 16 * scale} ${y + side / 2 - 15.5 * scale}) scale(${scale})`;
-  return `${shadow}${night(256, 256, rect, facets)}<g transform="${at}">${head}</g>`;
+// The logo on its tile, in a square of `side` at [x, y]. Its tile is 144 wide.
+const TILE = '#0c7a6f';
+function tile(shapes, x, y, side, inner = .98) {
+  const from = 72 - 50 * inner;
+  return `<g transform="translate(${x} ${y}) scale(${side / 144})"><rect width="144" height="144" rx="33" fill="${TILE}"/><g transform="translate(${from} ${from}) scale(${inner})">${shapes}</g></g>`;
 }
 
 async function drawings() {
   const { DRAWINGS } = await import(pathToFileURL(path.join(root, 'renderer', 'js', 'brand.js')).href);
+  const { LOGO, logoShapes } = await import(pathToFileURL(path.join(root, 'renderer', 'js', 'logo.js')).href);
   const mark = still(DRAWINGS.mark);
   const small = still(DRAWINGS.small);
-  const FULL = [8, 8, 240, 54];
-  const macBox = [25, 25, 206, 46.4];
-  const macShadow = `<filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="3.4"/></filter><rect x="25" y="28.5" width="206" height="206" rx="46.4" fill="#000" opacity=".32" filter="url(#soft)"/>`;
+  const white = (drawing) => logoShapes(drawing, '#ffffff', '#ffcf70');
+  const logo = (drawing, colour, point) => svg(512, 512, logoShapes(drawing, colour, point), '0 0 100 100');
+  // A Mac leaves room around the tile, for its shadow.
+  const macShadow = `<filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="3.4"/></filter><rect x="25" y="28.5" width="206" height="206" rx="47.2" fill="#000" opacity=".32" filter="url(#soft)"/>`;
   const side = (sitting) =>
     svg(
       164,
       314,
       night(164, 314, '<rect width="164" height="314"/>', '<path d="M0 0H118L0 176Z" fill="#fff" opacity=".045"/><path d="M164 314V96L38 314Z" fill="#000" opacity=".1"/>') +
-        `<ellipse cx="83" cy="283" rx="58" ry="5" fill="#000" opacity=".28"/><g transform="translate(9 129) scale(1.62)">${sitting}</g>`
+        `<ellipse cx="83" cy="283" rx="58" ry="5" fill="#000" opacity=".28"/><g transform="translate(9 129) scale(1.62)">${sitting}</g><g transform="translate(57 28) scale(.5)">${logoShapes(LOGO.full, '#62d2c8', '#f0b954')}</g>`
     );
   return {
     fox: svg(512, 512, mark, '0 0 32 32'),
     'fox-small': svg(24, 24, small, '0 0 32 32'),
     'fox-mono': svg(512, 512, DRAWINGS.mono, '0 0 32 32'),
     'fox-sitting': svg(768, 768, still(DRAWINGS.hero), '-3 0 96 96'),
-    icon: svg(1024, 1024, tile(mark, FULL, { scale: 6.2 }), '0 0 256 256'),
-    'icon-small': svg(48, 48, tile(small, [0, 0, 256, 56], { scale: 7 }), '0 0 256 256'),
-    'icon-mac': svg(1024, 1024, tile(mark, macBox, { scale: 5.35, shadow: macShadow }), '0 0 256 256'),
+    logo: logo(LOGO.full, '#0c7a6f', '#e0a63a'),
+    'logo-dark': logo(LOGO.full, '#62d2c8', '#f0b954'),
+    'logo-mono': logo(LOGO.full, '#1b2020', '#1b2020'),
+    'logo-small': logo(LOGO.small, '#0c7a6f', '#e0a63a'),
+    icon: svg(1024, 1024, tile(white(LOGO.full), 0, 0, 144), '0 0 144 144'),
+    'icon-small': svg(48, 48, tile(white(LOGO.small), 0, 0, 144, 1.24), '0 0 144 144'),
+    'icon-mac': svg(1024, 1024, `${macShadow}${tile(white(LOGO.full), 25, 25, 206)}`, '0 0 256 256'),
     'installer-sidebar': side(still(DRAWINGS.hero)),
     'uninstaller-sidebar': side(still(DRAWINGS.hero, { asleep: true })),
-    'installer-header': svg(150, 57, `<rect width="150" height="57" fill="#fff"/><g transform="translate(98 7.5) scale(1.3125)">${mark}</g>`),
+    'installer-header': svg(150, 57, `<rect width="150" height="57" fill="#fff"/><g transform="translate(98 7.5) scale(.42)">${logoShapes(LOGO.full, '#0c7a6f', '#e0a63a')}</g>`),
   };
 }
 
@@ -97,8 +101,8 @@ app.whenReady().then(async () => {
   const art = await drawings();
   for (const [name, source] of Object.entries(art)) write(path.join(BRAND, `${name}.svg`), Buffer.from(source));
 
-  // At 24px and below a tile would leave the head too few pixels.
-  const iconAt = (size) => paint(size <= 24 ? art['fox-small'] : size <= 48 ? art['icon-small'] : art.icon, size);
+  // Six bars need some pixels: small ones have four, a larger point, and fill more of the tile.
+  const iconAt = (size) => paint(size <= 32 ? art['icon-small'] : art.icon, size);
   const at = (sizes) => sizes.reduce(async (all, size) => [...(await all), await iconAt(size)], []);
   write(path.join(BUILD, 'icon.png'), (await iconAt(1024)).png);
   write(path.join(BUILD, 'icon-mac.png'), (await paint(art['icon-mac'], 1024)).png);

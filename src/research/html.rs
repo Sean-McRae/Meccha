@@ -65,9 +65,21 @@ fn named_entity(name: &str) -> Option<&'static str> {
         "para" => "¶",
         "sect" => "§",
         "zwj" | "zwnj" | "shy" => "",
-        _ => return None,
+        _ => return OTHER_ENTITIES.split_whitespace().find_map(|e| e.strip_prefix(name).filter(|c| c.chars().count() == 1)),
     })
 }
+
+/// The other names of HTML 4, each with its character behind it: pages in most
+/// languages but English write their letters so.
+const OTHER_ENTITIES: &str = "iexcl¡ cent¢ pound£ curren¤ yen¥ brvbar¦ uml¨ ordfª not¬ macr¯ plusmn± sup2² sup3³ acute´ microµ cedil¸ sup1¹ ordmº frac14¼ frac12½ frac34¾ iquest¿ AgraveÀ AacuteÁ AcircÂ \
+    AtildeÃ AumlÄ AringÅ AEligÆ CcedilÇ EgraveÈ EacuteÉ EcircÊ EumlË IgraveÌ IacuteÍ IcircÎ IumlÏ ETHÐ NtildeÑ OgraveÒ OacuteÓ OcircÔ OtildeÕ OumlÖ OslashØ UgraveÙ UacuteÚ \
+    UcircÛ UumlÜ YacuteÝ THORNÞ szligß agraveà aacuteá acircâ atildeã aumlä aringå aeligæ ccedilç egraveè eacuteé ecircê eumlë igraveì iacuteí icircî iumlï ethð ntildeñ \
+    ograveò oacuteó ocircô otildeõ oumlö oslashø ugraveù uacuteú ucircû uumlü yacuteý thornþ yumlÿ OEligŒ oeligœ ScaronŠ scaronš YumlŸ fnofƒ circˆ tilde˜ AlphaΑ BetaΒ GammaΓ \
+    DeltaΔ EpsilonΕ ZetaΖ EtaΗ ThetaΘ IotaΙ KappaΚ LambdaΛ MuΜ NuΝ XiΞ OmicronΟ PiΠ RhoΡ SigmaΣ TauΤ UpsilonΥ PhiΦ ChiΧ PsiΨ OmegaΩ alphaα betaβ gammaγ deltaδ epsilonε zetaζ \
+    etaη thetaθ iotaι kappaκ lambdaλ muμ nuν xiξ omicronο piπ rhoρ sigmafς sigmaσ tauτ upsilonυ phiφ chiχ psiψ omegaω thetasymϑ upsihϒ pivϖ sbquo‚ bdquo„ dagger† Dagger‡ \
+    permil‰ prime′ Prime″ lsaquo‹ rsaquo› oline‾ frasl⁄ euro€ imageℑ weierp℘ realℜ alefsymℵ crarr↵ lArr⇐ uArr⇑ dArr⇓ hArr⇔ forall∀ part∂ exist∃ empty∅ nabla∇ isin∈ notin∉ ni∋ \
+    prod∏ sum∑ minus− lowast∗ radic√ prop∝ infin∞ ang∠ and∧ or∨ cap∩ cup∪ int∫ there4∴ sim∼ cong≅ asymp≈ equiv≡ sub⊂ sup⊃ nsub⊄ sube⊆ supe⊇ oplus⊕ otimes⊗ perp⊥ sdot⋅ lceil⌈ \
+    rceil⌉ lfloor⌊ rfloor⌋ lang〈 rang〉 loz◊ spades♠ clubs♣ hearts♥ diams♦";
 
 // ── DOM ──────────────────────────────────────────────────────────────────
 
@@ -367,25 +379,30 @@ fn is_hidden(node: &Node) -> bool {
             .unwrap_or(false)
 }
 
-/// Elements removed from the chosen content: chrome by tag, hidden
-/// elements, and boilerplate by class/id.
-fn is_boilerplate(dom: &Dom, id: usize) -> bool {
+/// Elements removed from the chosen content, which has `whole` chars: chrome
+/// by tag, hidden elements, and boilerplate by class/id. What holds most of
+/// the content is the content, whatever its class says (`has-sidebar`).
+fn is_boilerplate(dom: &Dom, id: usize, whole: usize) -> bool {
     let node = &dom.nodes[id];
     if node.is_text() {
         return false;
     }
-    if matches!(node.tag.as_str(), "nav" | "aside" | "footer" | "form") || is_hidden(node) {
+    if matches!(node.tag.as_str(), "nav" | "aside" | "footer") || is_hidden(node) {
         return true;
     }
     if matches!(node.attr("role"), Some("navigation" | "banner" | "contentinfo" | "complementary" | "search")) {
         return true;
+    }
+    let most = || dom.text_len(id) * 2 > whole;
+    if node.tag == "form" {
+        return !most();
     }
     let ci = class_id(node);
     if ci.trim().is_empty() || matches!(node.tag.as_str(), "body" | "html" | "main" | "article" | "pre" | "code") {
         return false;
     }
     if strong_negative().is_match(&ci) {
-        return true;
+        return !most();
     }
     if weak_negative().is_match(&ci) && !positive().is_match(&ci) {
         // Only when it looks like chrome: short or mostly links.
@@ -854,7 +871,8 @@ pub fn extract(html: &str, base: Option<&reqwest::Url>, raw: bool) -> Extracted 
     let full_len = dom.text_len(body);
     let root = if raw { body } else { main_content(&dom) };
     let mut w = Writer { out: String::new(), chars: 0, headings: Vec::new(), base, pending_space: false };
-    let skip = |id: usize| !raw && id != root && is_boilerplate(&dom, id);
+    let whole = dom.text_len(root);
+    let skip = |id: usize| !raw && id != root && is_boilerplate(&dom, id, whole);
     render(&dom, root, &mut w, 0, &skip);
     // Heading offsets were counted in the raw writer; `finish` only drops
     // blank-line runs and trailing spaces, so recompute them on the result.
@@ -995,6 +1013,21 @@ mod tests {
         let raw = extract(&html, None, true);
         assert!(raw.text.contains("About us") && raw.text.contains("Three"));
         assert!(raw.full_len >= page.text.len() / 2);
+    }
+
+    #[test]
+    fn what_holds_the_page_is_kept_whatever_its_class_says() {
+        let text = "The months of the year in their order, each with its days. ".repeat(6);
+        let page = |open: &str, close: &str| extract(&format!("<html><body><article class=layout>{open}<h2>Months</h2><p>{text}</p>{close}<div class=\"sidebar\">Other calendars</div></article></body></html>"), None, false).text;
+        for (open, close) in [("<div class=\"content has-sidebar-right\">", "</div>"), ("<form action=\"/x\">", "</form>")] {
+            let got = page(open, close);
+            assert!(got.contains("## Months") && got.contains("in their order") && !got.contains("Other calendars"), "{open}: {got}");
+        }
+    }
+
+    #[test]
+    fn letters_written_by_name_are_read_in_every_language() {
+        assert_eq!(unescape("Versi&oacute;n fran&ccedil;aise f&uuml;r &Aring;se, 5&nbsp;&euro; &sup2; &alpha;&ang;"), "Versión française für Åse, 5 € ² α∠");
     }
 
     #[test]

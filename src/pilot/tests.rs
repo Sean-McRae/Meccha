@@ -52,6 +52,20 @@ fn a_description_picks_the_control_it_names() {
     // Two equal matches are never guessed between.
     assert!(matches!(v.pick("Delete", Want::Any), Picked::Many(ls) if ls.len() == 2));
     assert_eq!(v.pick("Archive", Want::Any), Picked::None);
+    // A drawing by what it is.
+    let v = view(vec![line(3, "canvas", "c"), line(4, "button", "New game")]);
+    assert_eq!(v.pick("canvas", Want::Any), Picked::One(3));
+}
+
+#[test]
+fn a_line_of_the_view_names_its_control() {
+    use super::aim::as_index;
+    for said in [json!(4), json!("4"), json!("[4]"), json!("[4] button \"Oak\""), json!("[4] date \"Day\" field in the panel")] {
+        assert_eq!(as_index(&said), Some(4), "{said}");
+    }
+    for said in [json!("[4] new messages"), json!("[data-id] \"x\""), json!("Oak")] {
+        assert_eq!(as_index(&said), None, "{said}");
+    }
 }
 
 #[test]
@@ -403,6 +417,65 @@ async fn steps_end_where_the_page_surprises() {
     a.call("navigate", json!({"url": there})).await;
     a.ok("resolve_dialog", json!({"accept": true})).await;
     assert!(a.ok("state", json!({})).await.contains("Other"));
+    a.stop().await;
+}
+
+// A page that says it is at work is looked at again when it is done: the
+// answer to the press is what came of it. What only ends in dots is no work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_answers_with_what_the_page_comes_to() {
+    let page = "<p id=s>Your move</p><canvas id=c width=300 height=200 onclick=\"s.textContent='Thinking...';setTimeout(()=>{s.textContent='My move was 4'},900)\"></canvas>\
+        <button id=b onclick=\"b.disabled=true;b.textContent='Saving…';setTimeout(()=>{b.disabled=false;b.textContent='Saved'},900)\">Save</button>\
+        <button onclick=\"s.textContent='Working…'\">Hang</button><button onclick=\"m.innerHTML='<button>Save as…</button><button>Print…</button>'\">File</button><div id=m></div>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    let out = a.go("/").await;
+    assert!(out.contains("a canvas, 300 wide and 200 high, its left top at x "), "{out}");
+    let out = a.ok("click", json!({"target": "canvas"})).await;
+    assert!(out.contains("My move was 4") && out.contains("Thinking..., then"), "{out}");
+    let out = a.ok("click", json!({"target": "Save"})).await;
+    assert!(out.contains("button \"Saved\"") && out.contains("Saving…"), "{out}");
+    let from = std::time::Instant::now();
+    let out = a.ok("click", json!({"target": "File"})).await;
+    assert!(out.contains("Print…") && !out.contains("still there") && from.elapsed() < std::time::Duration::from_secs(3), "{out}");
+    let out = a.ok("click", json!({"target": "Hang"})).await;
+    assert!(out.contains("Working…") && out.contains("still there after 3 s"), "{out}");
+    a.stop().await;
+}
+
+// Words that only say once more what an index is do not stand in its way; an
+// index that is another control than the words name is not pressed for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_and_its_description_go_together() {
+    let page = "<label>Day <input id=a></label><label>Night <input id=b></label><button onclick=\"this.textContent='Done'\">Go</button>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    let out = a.go("/").await;
+    let index = |name: &str| -> u64 {
+        let line = out.lines().find(|l| l.contains(&format!("textbox \"{name}\""))).unwrap_or_else(|| panic!("{out}"));
+        line.trim().trim_start_matches('[').split(']').next().unwrap().parse().unwrap()
+    };
+    a.ok("input", json!({"target": "Day date field in the panel", "index": index("Day"), "text": "x"})).await;
+    let held = a.js("a.value + '|' + b.value").await;
+    assert!(held.contains("x|") && !held.contains("x|y"), "{held}");
+    a.ok("input", json!({"target": "Night", "index": index("Day"), "text": "y"})).await;
+    assert!(a.js("a.value + '|' + b.value").await.contains("x|y"));
+    a.stop().await;
+}
+
+// The picture a drawing needs comes with the answer, where it is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_brings_its_picture_when_asked() {
+    let page = "<canvas id=c width=300 height=200 onclick=\"c.getContext('2d').fillRect(0,0,99,99)\"></canvas>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    let r = a.call("mouse_click", json!({"x": 50, "y": 50})).await;
+    assert!(!r.is_error && r.image_path.is_none() && r.output.contains("shot"), "{}", r.output);
+    let r = a.call("mouse_click", json!({"x": 50, "y": 50, "shot": true})).await;
+    assert!(!r.is_error && r.image_path.as_ref().is_some_and(|p| p.is_file()), "{}", r.output);
+    let r = a.call("mouse_click", json!({"x": 50, "y": 50, "shot": "10,10,40,30"})).await;
+    assert!(r.image_path.is_some() && r.output.contains("viewport x = 10"), "{}", r.output);
+    let steps = json!([{"action": "mouse_click", "x": 50, "y": 50, "shot": true}, {"action": "wait", "params": {"seconds": 0.1, "shot": true}}]);
+    let r = a.call("batch", json!({"steps": steps})).await;
+    assert!(!r.is_error && r.image_path.is_some(), "{}", r.output);
     a.stop().await;
 }
 
@@ -807,6 +880,18 @@ async fn a_call_is_shown_with_the_pages_own_names() {
     // Which of several it is stays readable.
     let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Delete Invoice 47"})).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Delete\" (\"Delete Invoice 47\")");
+    a.stop().await;
+}
+
+// The browser opens while the call that needs it is still being written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_is_wanted_soon_is_there_for_the_first_call() {
+    let Some(a) = Agent::on(&[("/", "<h1>Here</h1>")]).await else { return };
+    a.hub.begin(&a.me).expect("it has no window").await.unwrap();
+    let pid = a.hub.state().instance().expect("it is open").pid();
+    assert!(a.go("/").await.contains("# Here"));
+    assert_eq!(a.hub.state().instance().map(|i| i.pid()), Some(pid));
+    assert!(a.hub.begin(&a.me).is_none(), "it is open already");
     a.stop().await;
 }
 
@@ -1641,7 +1726,8 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
         wrong.push(format!("a square travels: {}", r.output));
     }
     // An element is watched whole, not at its middle.
-    a.js("setTimeout(()=>t.textContent='Total: 17',600);1").await;
+    // Five times, as the watching may begin late on a busy machine.
+    a.js("let n=0;const k=setInterval(()=>{t.textContent='Total: 1'+(++n);if(n>5)clearInterval(k)},600);1").await;
     let r = a.call("wait_for_visual_change", json!({"target": "Total", "timeout_seconds": 4})).await;
     println!("an element: {}", r.output);
     if report(&r)["changed"] != json!(true) {

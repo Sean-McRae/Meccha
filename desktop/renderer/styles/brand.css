@@ -7,6 +7,12 @@
   overflow: visible;
 }
 
+/* The logo (js/logo.js). */
+.logo-mark {
+  display: block;
+  flex: none;
+}
+
 .fox-blink {
   transform: scaleY(0);
   transform-origin: 16px 15.4px;

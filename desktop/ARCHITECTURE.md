@@ -73,7 +73,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | --- | --- | --- |
 | `chats` | | the list changed: added, removed, renamed, pinned, unread, reordered |
 | `chat` | chat or null | another chat is on screen (null: home) |
-| `message` | `{ chatId, msg, added? }` | a message was added or its content changed |
+| `message` | `{ chatId, msg, added?, tail? }` | a message was added or its content changed; `tail`: only words were added at its end |
 | `busy` | chatId | a reply started or ended in that chat |
 | `finished` | `{ chatId, msg }` | a reply ended |
 | `queue` | chatId | messages waiting for that chat changed |
@@ -252,7 +252,13 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
-## The fox (`brand.js`, `fox.js`)
+## The logo (`logo.js`) and the fox (`brand.js`, `fox.js`)
+
+`logoMark(size)` is the logo, in the colours of the theme: the product itself, in
+the sidebar and under About. `npm run brand` makes the app icon and the installer
+art from the same drawing, and `brand/logo*.svg` for use elsewhere. The fox is the
+mascot: it greets on New chat, works, listens and speaks.
+
 
 `brand.js` draws it, `fox.js` moves it. A reply has one `workingFox()`: it goes
 from line to line, and `does('think' | 'use' | 'listen' | 'wait' | 'done')` changes
@@ -378,6 +384,7 @@ something that can happen in normal use.
 | `liveUnqueue({ chat, id })`, `liveInterrupt({ chat })`, `liveSet({ chat, mode, model, effort })`, `liveStopTask({ chat, id })`, `liveClose({ chat, force })` | `{ ok }` or `{ error }` |
 | `liveShowWindow({ chat, window })` | brings a window forward that Meccha works in: a line `{"type":"show_window","id","window"}`, answered by a `got`. Only a click of the person calls it |
 | `liveRefresh({ cwd?, except? })` | what a session reads at its start has changed: idle ones begin anew with their next message, busy ones when they are done. `except`: the session that made the change |
+| `sessionsList({ folders, since })` | `{ ok, n, sessions, names }`: every saved session. `since` is the `n` of the answer the page has: then `part: true`, `sessions` only those that are new or changed, and `gone` their ids. The program reads each file whole for a list, so only folders are read again in which something was written |
 | `folderTrusted()`, `folderRevoke(dir)` | `{ ok, folders: [{ folder, at }] }`, `{ ok, error? }`: out of `meccha trust` |
 | `auditLog({ lines })` | `{ ok, events: [{ ts, kind, subject, target, detail }], whole, problem }`, newest first; `whole` is null when nobody could check |
 | `checkUp({ cwd, full })` | `meccha doctor` as `{ ok, server, model, chat, tools, connectors, counts, warnings }`; `full` also asks the model something |

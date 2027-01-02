@@ -19,9 +19,10 @@
 use super::episodes::{episodes_dir, Event};
 use super::methods::subject;
 use super::SessionMemory;
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 /// No request waits longer for it.
 const LOOK: Duration = Duration::from_millis(400);
@@ -48,25 +49,49 @@ fn alike(a: &BTreeSet<String>, b: &BTreeSet<String>, least: usize) -> bool {
     shared >= least && shared * 5 >= a.len().min(b.len()) * 3 && shared * 9 >= a.len().max(b.len()) * 4
 }
 
+/// What the person said in one chat, and what was offered there.
+type Said = (Vec<Event>, Vec<Event>);
+
+/// When a log was changed last and how long it was, as it was read.
+type Known = (SystemTime, u64, Arc<Said>);
+static READ: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
+
+/// What is said in this log; read again only when it changed. Every request
+/// asks for all of them, and but for its own chat they stay as they are.
+fn said_in(log: &Path, when: SystemTime, long: u64) -> Option<Arc<Said>> {
+    let lock = || READ.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, _, said)) = lock().as_ref().and_then(|all| all.get(log)).filter(|known| (known.0, known.1) == (when, long)) {
+        return Some(said.clone());
+    }
+    let text = std::fs::read_to_string(log).ok()?;
+    // Most lines are commands and their output: those are not parsed.
+    let events = text.lines().filter(|l| ["\"kind\":\"user\"", "\"kind\":\"steer\"", "\"kind\":\"offer\""].iter().any(|k| l.contains(k))).filter_map(|l| serde_json::from_str::<Event>(l).ok());
+    let (offers, said): (Vec<Event>, Vec<Event>) = events.partition(|e| e.kind == "offer");
+    let said = Arc::new((said, offers));
+    lock().get_or_insert_with(HashMap::new).insert(log.to_path_buf(), (when, long, said.clone()));
+    Some(said)
+}
+
 /// What the person said in the chats of this project before `session`, one
 /// list for each chat, the oldest first; and what was offered.
 fn chats(root: &Path, session: &str) -> (Vec<Vec<Event>>, Vec<Event>) {
     let until = Instant::now() + LOOK;
-    let mut files: Vec<_> = walkdir::WalkDir::new(episodes_dir(root)).into_iter().flatten().filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "jsonl")).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.into_path()))).collect();
+    let mut files: Vec<_> = walkdir::WalkDir::new(episodes_dir(root)).into_iter().flatten().filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "jsonl")).filter_map(|e| {
+        let meta = e.metadata().ok()?;
+        Some((meta.modified().ok()?, meta.len(), e.into_path()))
+    }).collect();
     // The newest first, for time may run out.
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let (mut all, mut offers) = (Vec::new(), Vec::new());
-    for (_, file) in files {
+    for (when, long, file) in files {
         if Instant::now() > until {
             break;
         }
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        // Most lines are commands and their output: those are not parsed.
-        let events = text.lines().filter(|l| ["\"kind\":\"user\"", "\"kind\":\"steer\"", "\"kind\":\"offer\""].iter().any(|k| l.contains(k))).filter_map(|l| serde_json::from_str::<Event>(l).ok());
-        let (offered, said): (Vec<Event>, Vec<Event>) = events.partition(|e| e.kind == "offer");
-        offers.extend(offered);
+        let Some(there) = said_in(&file, when, long) else { continue };
+        let (said, offered) = &*there;
+        offers.extend(offered.iter().cloned());
         if said.first().is_some_and(|e| e.session != session) {
-            all.push(said);
+            all.push(said.clone());
         }
     }
     all.sort_by(|a, b| a[0].ts.cmp(&b[0].ts));

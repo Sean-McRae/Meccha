@@ -12,22 +12,34 @@ pub struct Chunk {
     pub text: String,
     /// The nearest heading above the chunk.
     pub heading: Option<String>,
+    /// It begins within a table, a list or a paragraph that was too long for
+    /// one chunk; its first part is the chunk before.
+    pub goes_on: bool,
 }
 
-/// Split text into chunks of whole paragraphs, about `target` chars each.
-/// A paragraph longer than `target` is its own chunk (cut at `2 * target`).
+/// Whether what comes next belongs to the end of `text`: that is a heading, or
+/// words such as "The twenty names are:".
+fn announces(text: &str) -> bool {
+    let last = text.trim_end().lines().last().unwrap_or("");
+    last.starts_with('#') || last.ends_with([':', '：'])
+}
+
+/// Split text into chunks of whole paragraphs, about `target` chars each. One
+/// longer than twice that is cut where a line ends, and within a line only
+/// when that alone is too long.
 pub fn chunk_text(text: &str, headings: &[Heading], target: usize) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     let mut cur_start = 0usize;
+    let mut goes_on = false;
     let mut pos = 0usize; // char offset of the next paragraph
     let heading_at = |offset: usize| {
         headings.iter().filter(|h| h.offset <= offset).last().map(|h| h.text.clone())
     };
-    let flush = |cur: &mut String, start: usize, chunks: &mut Vec<Chunk>| {
+    let flush = |cur: &mut String, start: usize, goes_on: bool, chunks: &mut Vec<Chunk>| {
         if !cur.trim().is_empty() {
             let len = cur.chars().count();
-            chunks.push(Chunk { start, end: start + len, text: std::mem::take(cur), heading: heading_at(start) });
+            chunks.push(Chunk { start, end: start + len, text: std::mem::take(cur), heading: heading_at(start), goes_on });
         }
         cur.clear();
     };
@@ -35,8 +47,9 @@ pub fn chunk_text(text: &str, headings: &[Heading], target: usize) -> Vec<Chunk>
     for (i, para) in paragraphs.iter().enumerate() {
         let para_len = para.chars().count();
         let starts_section = para.starts_with('#');
-        if !cur.is_empty() && (cur.chars().count() + para_len > target || starts_section) {
-            flush(&mut cur, cur_start, &mut chunks);
+        if !cur.is_empty() && (starts_section || cur.chars().count() + para_len > target && !announces(&cur)) {
+            flush(&mut cur, cur_start, goes_on, &mut chunks);
+            goes_on = false;
         }
         if cur.is_empty() {
             cur_start = pos;
@@ -44,24 +57,31 @@ pub fn chunk_text(text: &str, headings: &[Heading], target: usize) -> Vec<Chunk>
             cur.push_str("\n\n");
         }
         if para_len > target * 2 {
-            // Hard-wrap one huge paragraph.
-            let chars: Vec<char> = para.chars().collect();
-            let mut offset = 0;
-            while offset < chars.len() {
-                let end = (offset + target * 2).min(chars.len());
-                if !cur.is_empty() {
-                    flush(&mut cur, cur_start, &mut chunks);
+            let mut at = pos; // char offset of the rest of the line
+            for line in para.split_inclusive('\n') {
+                if !cur.is_empty() && !announces(&cur) && cur.chars().count() + line.chars().count() > target * 2 {
+                    flush(&mut cur, cur_start, goes_on, &mut chunks);
+                    goes_on = true;
+                    cur_start = at;
                 }
-                cur_start = pos + offset;
-                cur.extend(&chars[offset..end]);
-                offset = end;
+                let mut rest = line;
+                while let Some((cut, _)) = rest.char_indices().nth(target * 2) {
+                    cur.push_str(&rest[..cut]);
+                    flush(&mut cur, cur_start, goes_on, &mut chunks);
+                    goes_on = true;
+                    at += target * 2;
+                    cur_start = at;
+                    rest = &rest[cut..];
+                }
+                cur.push_str(rest);
+                at += rest.chars().count();
             }
         } else {
             cur.push_str(para);
         }
         pos += para_len + if i + 1 < paragraphs.len() { 2 } else { 0 };
     }
-    flush(&mut cur, cur_start, &mut chunks);
+    flush(&mut cur, cur_start, goes_on, &mut chunks);
     chunks
 }
 
@@ -124,7 +144,9 @@ pub fn bm25(docs: &[String], query: &str) -> Vec<f64> {
         .collect()
 }
 
-/// The best chunks for `query` within `budget` chars, in document order.
+/// The best chunks for `query` within `budget` chars, in document order. Of a
+/// table or list that was cut the other parts come along, as one chunk, unless
+/// they would take most of the room: half a list answers nothing.
 pub fn best_chunks(chunks: &[Chunk], query: &str, budget: usize) -> Vec<Chunk> {
     let docs: Vec<String> = chunks
         .iter()
@@ -135,23 +157,44 @@ pub fn best_chunks(chunks: &[Chunk], query: &str, budget: usize) -> Vec<Chunk> {
         })
         .collect();
     let scores = bm25(&docs, query);
-    let mut order: Vec<usize> = (0..chunks.len()).filter(|&i| scores[i] > 0.0).collect();
+    // A heading alone says nothing that the outline does not.
+    let bare = |c: &Chunk| c.text.lines().all(|l| l.trim().is_empty() || l.starts_with('#'));
+    let mut order: Vec<usize> = (0..chunks.len()).filter(|&i| scores[i] > 0.0 && !bare(&chunks[i])).collect();
     order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-    let mut picked = Vec::new();
+    let len = |i: usize| chunks[i].end - chunks[i].start;
+    let mut picked: Vec<usize> = Vec::new();
     let mut used = 0usize;
     for i in order {
-        let len = chunks[i].end - chunks[i].start;
-        if used + len > budget && !picked.is_empty() {
+        if picked.contains(&i) {
             continue;
         }
-        used += len;
-        picked.push(i);
+        let first = (0..=i).rev().find(|&k| !chunks[k].goes_on).unwrap_or(0);
+        let after = (i + 1..chunks.len()).find(|&k| !chunks[k].goes_on).unwrap_or(chunks.len());
+        let whole: usize = (first..after).map(len).sum();
+        let parts = if whole <= budget / 3 { first..after } else { i..i + 1 };
+        let parts: Vec<usize> = parts.filter(|k| !picked.contains(k)).collect();
+        let size: usize = parts.iter().map(|&k| len(k)).sum();
+        if used + size > budget && !picked.is_empty() {
+            continue;
+        }
+        used += size;
+        picked.extend(parts);
         if used >= budget {
             break;
         }
     }
     picked.sort();
-    picked.into_iter().map(|i| chunks[i].clone()).collect()
+    let mut out: Vec<Chunk> = Vec::new();
+    for i in picked {
+        match out.last_mut() {
+            Some(last) if chunks[i].goes_on && last.end == chunks[i].start => {
+                last.text.push_str(&chunks[i].text);
+                last.end = chunks[i].end;
+            }
+            _ => out.push(chunks[i].clone()),
+        }
+    }
+    out
 }
 
 /// An outline of the headings with their offsets, at most `max` lines.
@@ -280,6 +323,27 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].level, found[0].text.as_str()), (3, "Real"));
         assert!(slice_chars(fenced, found[0].offset, 8).starts_with("### Real"));
+    }
+
+    #[test]
+    fn a_table_stays_with_the_words_that_announce_it_and_is_given_to_its_end() {
+        let rows: String = (1..=40).map(|i| format!("| {i:02} | Sign{i:02} | a thing of nature |\n")).collect();
+        let table = format!("| No | Name | Meaning |\n| --- | --- | --- |\n{}", rows.trim_end());
+        let other = "The count was kept by priests, and it is older than the stones that show it.\n\n".repeat(30);
+        let text = format!("# Signs\n\n{other}## The names\n\nThe forty named days are the following:\n\n{table}\n\n## Origins\n\n{other}");
+        let all = chunk_text(&text, &headings_from_markdown(&text), 400);
+        for c in &all {
+            assert_eq!(slice_chars(&text, c.start, c.end - c.start), c.text, "offsets must address the text");
+        }
+        let cut: Vec<&Chunk> = all.iter().filter(|c| c.text.contains("| Sign")).collect();
+        assert!(cut.len() > 1 && !cut[0].goes_on && cut[1..].iter().all(|c| c.goes_on && c.text.starts_with("| ")), "cut between rows");
+        assert!(cut[0].text.contains("following:\n\n| No |"), "{}", cut[0].text);
+        let best = best_chunks(&all, "list the named days in order", 6_000);
+        let names = best.iter().find(|c| c.text.contains("following:")).unwrap();
+        assert!(names.text.contains("Sign01") && names.text.contains("Sign40"), "{}", names.text);
+        assert_eq!(slice_chars(&text, names.start, names.end - names.start), names.text);
+        // With little room it is the part that fits best.
+        assert!(best_chunks(&all, "list the named days in order", 900).iter().all(|c| !c.text.contains("Sign40")));
     }
 
     #[test]

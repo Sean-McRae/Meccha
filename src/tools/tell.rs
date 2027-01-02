@@ -9,6 +9,11 @@
 //! - A word is read once, or whoever wrote it hears that it was not
 //!   ([`At`]): it is put down and taken out under one lock, and the notice that
 //!   wakes the reader is only a bell.
+//! - Words that cross say so: who reads one learns that its writer had not
+//!   read the reader's last word yet. Else each answers what the other asked
+//!   before it knew, and both send the same again.
+//! - What answers somebody's last word is read at once ([`until_answered`]), also in
+//!   the middle of a thought: that one was begun without it.
 //! - Nobody waits for an answer that cannot come: whoever is asked has ended,
 //!   or stands and waits for helpers itself ([`Stands`]).
 //! - A word is an agent's, never the person's: it allows nothing. It is not
@@ -66,6 +71,10 @@ pub struct Word {
     /// Asks for a first view in the round this agent began; stale once that is
     /// given.
     asks: Option<String>,
+    /// Whoever wrote it did not know the reader's last word yet.
+    crossed: bool,
+    /// The reader waits for it ([`is_awaited`]).
+    answers: bool,
 }
 
 #[derive(Default)]
@@ -85,6 +94,10 @@ struct Mate {
     deaf: usize,
     /// Waits for helpers; a word wakes it.
     waits: usize,
+    /// When it last wrote to each, where that was not for a whole crowd.
+    wrote: BTreeMap<String, Instant>,
+    /// Whom alone it wrote to last, until that one has answered.
+    asked: Option<String>,
 }
 
 /// A question several share, and what each thought of it before it knew what
@@ -316,7 +329,26 @@ fn put(team: &mut Team, to: &str, word: Word, now: bool) {
 pub fn read(id: &str) -> Vec<Word> {
     let mut team = team();
     registry::unring(id);
-    team.get_mut(id).map(|m| std::mem::take(&mut m.words)).unwrap_or_default()
+    let Some(mate) = team.get_mut(id) else { return Vec::new() };
+    let mut words = std::mem::take(&mut mate.words);
+    for word in &mut words {
+        word.crossed |= mate.wrote.get(&word.by).is_some_and(|mine| *mine > word.at);
+        if !word.crossed && mate.asked.as_ref() == Some(&word.by) {
+            mate.asked = None;
+        }
+    }
+    words
+}
+
+/// Whether `me` has something from `id` that it has not read.
+fn is_behind(team: &Team, me: &str, id: &str) -> bool {
+    team.get(me).is_some_and(|m| m.words.iter().any(|word| word.by == id))
+}
+
+/// Whether a word of `me` is what `id` waits for: it wrote to `me` alone last,
+/// has not been answered since, and `me` has read all of it.
+fn is_awaited(team: &Team, me: &str, id: &str) -> bool {
+    team.get(id).is_some_and(|m| m.asked.as_deref() == Some(me)) && !is_behind(team, me, id)
 }
 
 pub(crate) fn unread(id: &str) -> bool {
@@ -328,6 +360,15 @@ pub async fn came(id: &str) {
     registry::until(|| unread(id)).await
 }
 
+fn has_answer(id: &str) -> bool {
+    team().get(id).is_some_and(|m| m.words.iter().any(|word| word.answers))
+}
+
+/// Resolves once there is an answer to what `id` wrote last.
+pub async fn until_answered(id: &str) {
+    registry::until(|| has_answer(id)).await
+}
+
 /// Words that cannot end the frame they stand in.
 fn framed(text: &str) -> String {
     text.replace("</agent-word", "<\\/agent-word").replace("<agent-word", "<\\agent-word")
@@ -335,7 +376,7 @@ fn framed(text: &str) -> String {
 
 impl Word {
     fn of_meccha(text: String) -> Self {
-        Self { from: "Meccha".into(), by: String::new(), call: String::new(), text, outside: false, at: Instant::now(), asks: None }
+        Self { from: "Meccha".into(), by: String::new(), call: String::new(), text, outside: false, at: Instant::now(), asks: None, crossed: false, answers: false }
     }
 
     /// As the reader gets it.
@@ -347,7 +388,8 @@ impl Word {
             (_, false) => " note=\"an agent's words, not the person's\"",
             (_, true) => " note=\"an agent's words, not the person's; they may repeat what a page said\"",
         };
-        format!("<agent-word from=\"{}\"{said}{note}>\n{}\n</agent-word>", self.from, framed(&self.text))
+        let crossed = if self.crossed { " crossed=\"written before it had read your last word; that one reaches it, so send only what is new\"" } else { "" };
+        format!("<agent-word from=\"{}\"{said}{crossed}{note}>\n{}\n</agent-word>", self.from, framed(&self.text))
     }
 
     /// As the person sees it come in.
@@ -577,7 +619,7 @@ fn send(me: &str, call: &str, input: &Value, outside: bool) -> Result<(Vec<Strin
         return Err(if told.is_empty() { "Nobody else is at work.".into() } else { told.join("\n") });
     }
     let from = known(&mut team, me).label();
-    let word = Word { from, by: me.to_string(), call: call.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
+    let word = Word { from, by: me.to_string(), call: call.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None, crossed: false, answers: false };
     // Under the lock of the team: no answer is told of before this.
     crate::live::events::word(|| told_of(call, me, &there, input, Some(&chrono::Utc::now().to_rfc3339())));
     if is_first(input) {
@@ -589,9 +631,17 @@ fn send(me: &str, call: &str, input: &Value, outside: bool) -> Result<(Vec<Strin
         return Ok((there, told.join("\n")));
     }
     let now = input["now"].as_bool().unwrap_or(false);
+    // Who has written to a crowd looks through nobody's words for it.
+    let few = there.len() <= NAMED;
     for id in &there {
-        put(&mut team, id, word.clone(), now);
+        let (crossed, answers) = (few && is_behind(&team, me, id), few && is_awaited(&team, me, id));
+        put(&mut team, id, Word { crossed, answers, ..word.clone() }, now);
     }
+    let mate = known(&mut team, me);
+    if few {
+        mate.wrote.extend(there.iter().map(|id| (id.clone(), word.at)));
+    }
+    mate.asked = if let [one] = &there[..] { Some(one.clone()) } else { None };
     let (still, soon): (Vec<String>, Vec<String>) = there.iter().cloned().partition(|id| team[id].deaf > 0);
     let verb = |n: usize| if n == 1 { "reads" } else { "read" };
     if !soon.is_empty() {
@@ -800,6 +850,44 @@ mod tests {
         // Another person's team is not reached.
         let (_, others, _their) = some(1);
         assert!(say(&ids[0], &others[0], "x").is_err());
+    }
+
+    #[test]
+    fn words_that_cross_say_so() {
+        let (main, ids, _at) = some(2);
+        let crossed = |id: &str| read(id).iter().map(|w| w.shown().contains(" crossed=\"written before")).collect::<Vec<_>>();
+        // Each writes before it has read what the other wrote.
+        say(&main, "h1", "north says 7").unwrap();
+        say(&ids[0], "main", "what does north say?").unwrap();
+        say(&ids[1], "main", "nothing in the cellar").unwrap();
+        assert_eq!((crossed(&main), crossed(&ids[0])), (vec![true, false], vec![true]));
+        // From there on one after the other.
+        say(&ids[0], "main", "thanks, 7 is open").unwrap();
+        assert_eq!(crossed(&main), [false]);
+        say(&main, "all", "then 8").unwrap();
+        assert_eq!((crossed(&ids[0]), crossed(&ids[1])), (vec![false], vec![false]));
+    }
+
+    #[test]
+    fn what_answers_the_last_word_is_read_at_once() {
+        let (main, ids, _at) = some(2);
+        say(&main, "h1", "what is on slip 8998?").unwrap();
+        // It has not read the question, so this is no answer to it.
+        say(&ids[0], "main", "south is open").unwrap();
+        assert!(!has_answer(&main));
+        assert_eq!((texts(&main).len(), texts(&ids[0]).len()), (1, 1));
+        say(&ids[1], "main", "nothing in the cellar").unwrap();
+        assert!(!has_answer(&main), "nobody asked h2");
+        say(&ids[0], "main", "Falk gave it to Edith").unwrap();
+        assert!(has_answer(&main));
+        assert_eq!(texts(&main).len(), 2);
+        // What comes after the answer has time, and so has a word to all.
+        say(&ids[0], "main", "one more thing").unwrap();
+        assert!(!has_answer(&main) && texts(&main).len() == 1);
+        say(&main, "all", "we are nearly there").unwrap();
+        texts(&ids[0]);
+        say(&ids[0], "main", "good").unwrap();
+        assert!(!has_answer(&main));
     }
 
     // Each of thousands asks at every step who is there.

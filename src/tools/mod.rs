@@ -356,6 +356,8 @@ pub struct AppState {
     /// and what the agent settled by itself (`TurnResult::account`).
     pub account: crate::account::Book,
     pub read_files: Mutex<HashSet<PathBuf>>,
+    /// What commands showed: a file may have been read that way too.
+    pub shown: Mutex<fs_tools::Shown>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
     pub subagents: Mutex<Vec<SubagentRecord>>,
@@ -437,6 +439,7 @@ impl Default for AppState {
             checkpoints: Mutex::new(Vec::new()),
             checkpoint_index: Mutex::new(None),
             read_files: Mutex::new(HashSet::new()),
+            shown: Mutex::default(),
             edited_files: Mutex::new(HashSet::new()),
             edited_this_turn: Mutex::new(HashSet::new()),
             subagents: Mutex::new(Vec::new()),
@@ -1342,6 +1345,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
         outcome.output.push_str(&text);
     }
     outcome.output.extend(crate::reason::after(ctx, taken.filter(|_| !outcome.is_error)).await);
+    if matches!(name, "Bash" | "BashOutput") {
+        ctx.state.shown.lock().unwrap().note(format!("{}\n{}", value["command"].as_str().unwrap_or(""), outcome.output));
+    }
     outcome
 }
 
@@ -2001,6 +2007,10 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let status = watched.end(&task);
+    // Ended before it was asked for: what would be told of it is in here.
+    if status != "running" && task.going.moved.load(Ordering::SeqCst) {
+        registry::drop_notices(&ctx.state.hears(&ctx.session_id), &format!("<background-task id=\"{id}\""));
+    }
     let total = size(&task.output_path);
     let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
     task.read_offset.store(total, Ordering::SeqCst);

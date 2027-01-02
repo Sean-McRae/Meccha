@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/mascot.png" alt="The Meccha fox" width="128" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <img src="assets/logo.svg" alt="The Meccha logo" width="112" />
+  </picture>
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -84,6 +87,10 @@ has them.
 
 If something does not work, `meccha doctor --full` checks the connection, the
 model and the tools.
+
+<p align="center">
+  <img src="assets/mascot.png" alt="The Meccha fox, who greets you in every new chat" width="96" />
+</p>
 
 <p align="center">
   <img src="assets/terminal.svg" alt="The terminal: Meccha searches the code, shows its change as a diff, runs the tests and says what was wrong" width="820" />

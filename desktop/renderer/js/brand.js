@@ -1,4 +1,4 @@
-// The fox: Meccha's mark, drawn as flat facets on a 32 grid so it is sharp at
+// The fox: who one talks to (the logo is js/logo.js), drawn as flat facets on a 32 grid so it is sharp at
 // every size. The light comes from the top left, so the right half is the
 // left one mirrored in darker shades.
 //
@@ -7,7 +7,7 @@
 //   foxDrawing(name, size)   a drawing whose parts js/fox.js moves: `busy`, the
 //                            small head with its tail, and `hero`, all of it, sitting
 //
-// scripts/build-brand.js makes the app icon and the installer art from DRAWINGS.
+// scripts/build-brand.js puts the sitting one on the installer.
 
 const NS = 'http://www.w3.org/2000/svg';
 

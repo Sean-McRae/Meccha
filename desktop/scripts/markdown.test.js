@@ -164,3 +164,43 @@ test('very deep nesting becomes words, not a crash', () => {
 test('plain words for screen readers', () => {
   assert.equal(md.plainText('# Done\n\n**All** 12 `tests` pass.\n\n- a\n- b'), 'Done All 12 tests pass. a b');
 });
+
+test('a piece more of a long reply touches only its end', () => {
+  let touched = 0;
+  // As much of a page as the view needs; it counts whose children are looked at.
+  class Part {
+    constructor(tag) { Object.assign(this, { tag, list: [], dataset: {}, classList: { add() {} } }); }
+    get childNodes() { touched += 1; return this.list; }
+    get lastChild() { return this.list.at(-1); }
+    appendChild(child) { this.list.push(Object.assign(child, { parent: this })); return child; }
+    append(child) { this.appendChild(child); }
+    remove() { this.parent.list.splice(this.parent.list.indexOf(this), 1); }
+    replaceWith(child) { this.parent.list[this.parent.list.indexOf(this)] = Object.assign(child, { parent: this.parent }); }
+    setAttribute() {}
+    addEventListener() {}
+    get textContent() { return this.list.map((c) => c.data ?? c.textContent).join(''); }
+  }
+  class Words extends Part {
+    constructor(data) { super('#text'); this.data = data; }
+    appendData(more) { this.data += more; }
+  }
+  const before = [globalThis.document, globalThis.Node];
+  Object.assign(globalThis, { Node: Part, document: { createElement: (tag) => new Part(tag), createTextNode: (data) => new Words(data) } });
+  try {
+    const view = md.markdownView();
+    let text = '';
+    const costs = [];
+    for (let i = 0; i < 400; i += 1) {
+      touched = 0;
+      text += `Paragraph ${i} with **bold** words.\n\n- one\n- two ${i}\n\n`;
+      view.update(text, true);
+      costs.push(touched);
+    }
+    assert.ok(costs[399] <= costs[9], `${costs[9]} at first, ${costs[399]} at the end`);
+    // What was said before may still change: then it is drawn as it is now.
+    view.update(text.replace('Paragraph 0', 'Chapter 0'), false);
+    assert.equal(view.el.textContent, Array.from({ length: 400 }, (_, i) => `${i ? 'Paragraph' : 'Chapter'} ${i} with bold words.onetwo ${i}`).join(''));
+  } finally {
+    [globalThis.document, globalThis.Node] = before;
+  }
+});

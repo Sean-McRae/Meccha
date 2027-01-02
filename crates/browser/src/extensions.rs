@@ -105,34 +105,12 @@ pub async fn ensure_default_extensions(cache: &Path, banners: bool) -> Vec<PathB
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .ok();
-    let mut out = Vec::new();
-    for ext in DEFAULT_EXTENSIONS.iter().filter(|ext| banners || ext.id != BANNERS) {
-        let dir = cache.join(ext.id);
-        let crx = cache.join(format!("{}.crx", ext.id));
-        let ready = if dir.join("manifest.json").exists() {
-            true
-        } else {
-            let fetched = if crx.exists() {
-                true
-            } else {
-                match &http {
-                    Some(h) => download(h, &crx_url(ext.id), &crx).await,
-                    None => false,
-                }
-            };
-            fetched && {
-                let crx = crx.clone();
-                let dir2 = dir.clone();
-                tokio::task::spawn_blocking(move || extract_crx(&crx, &dir2))
-                    .await
-                    .map(|r| r.map_err(|e| log::warn!("browser: extracting {}: {e}", ext.name)).is_ok())
-                    .unwrap_or(false)
-            }
-        };
-        if ready && manifest_v3(&dir, ext.name) {
-            out.push(dir);
-        }
-    }
+    // One after the other for whoever asks, all at once for the one who does:
+    // the first start on a machine waits for them.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let all: Vec<_> = DEFAULT_EXTENSIONS.iter().filter(|ext| banners || ext.id != BANNERS).map(|ext| unpacked(ext, cache, http.as_ref())).collect();
+    let out: Vec<PathBuf> = futures_util::future::join_all(all).await.into_iter().flatten().collect();
     for dir in &out {
         if dir.ends_with(BANNERS) {
             patch_cookie_extension(dir, COOKIE_WHITELIST_DOMAINS);
@@ -142,6 +120,24 @@ pub async fn ensure_default_extensions(cache: &Path, banners: bool) -> Vec<PathB
         log::warn!("browser: no default extensions could be loaded");
     }
     out
+}
+
+/// The directory of one of them, fetched and unpacked where it is missing.
+async fn unpacked(ext: &DefaultExtension, cache: &Path, http: Option<&reqwest::Client>) -> Option<PathBuf> {
+    let dir = cache.join(ext.id);
+    if !dir.join("manifest.json").exists() {
+        let crx = cache.join(format!("{}.crx", ext.id));
+        if !crx.exists() && !download(http?, &crx_url(ext.id), &crx).await {
+            return None;
+        }
+        let to = dir.clone();
+        let done = tokio::task::spawn_blocking(move || extract_crx(&crx, &to)).await.ok()?;
+        if let Err(e) = done {
+            log::warn!("browser: extracting {}: {e}", ext.name);
+            return None;
+        }
+    }
+    manifest_v3(&dir, ext.name).then_some(dir)
 }
 
 async fn download(http: &reqwest::Client, url: &str, to: &Path) -> bool {

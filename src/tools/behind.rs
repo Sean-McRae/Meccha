@@ -404,6 +404,20 @@ mod tests {
         assert!(seen.output.contains("exited 0") && seen.output.contains("done"), "{}", seen.output);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(take_notices("long-1"), Vec::<String>::new());
+        // Nor when it was over, and waiting to be told, before somebody looked.
+        known(&ctx, "sleep 3; echo late");
+        let out = execute_tool(&ctx, "Bash", &json!({"command": "sleep 3; echo late"})).await;
+        let task = ctx.state.background.lock().unwrap().values().find(|t| t.status.lock().unwrap().as_str() == "running").unwrap().clone();
+        assert!(out.output.contains(&task.id) && task.output_path.is_file(), "its log is there from the start: {}", out.output);
+        for _ in 0..100 {
+            if crate::tools::registry::has_notices("long-1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let seen = execute_tool(&ctx, "BashOutput", &json!({"task_id": task.id, "wait": 20})).await;
+        assert!(seen.output.contains("exited 0") && seen.output.contains("late"), "{}", seen.output);
+        assert_eq!(take_notices("long-1"), Vec::<String>::new());
     }
 
     /// One that reports as it goes costs one look, not one for every line,

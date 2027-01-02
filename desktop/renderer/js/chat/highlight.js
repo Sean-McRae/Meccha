@@ -183,7 +183,7 @@ export function codeBlock() {
     update(next) {
       if (next.text === state.text && next.lang === state.lang && !!next.open === state.open) return;
       if (next.lang !== state.lang || state.text === null) label.textContent = languageName(next.lang);
-      if (state.text !== null && !next.text.startsWith(state.text)) coloured = 0;
+      if (state.text !== null && next.text.slice(0, state.text.length) !== state.text) coloured = 0;
       state = { text: next.text, lang: next.lang, open: !!next.open };
       paint();
     },

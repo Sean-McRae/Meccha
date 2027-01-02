@@ -15,9 +15,9 @@ use super::registers;
 use crate::tools::{ToolContext, ToolOutcome};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signature {
@@ -93,55 +93,101 @@ struct Failure {
     text: String,
 }
 
+/// How far a log was read, and the end of what was read: once it was cleared
+/// it may be as long again with other things in it.
+#[derive(Default, Clone)]
+struct Mark {
+    upto: u64,
+    end: Vec<u8>,
+}
+
+/// So much of the end is kept, more than an event has in common with others.
+const END: usize = 512;
+
 #[derive(Default, Clone)]
 struct Index {
-    fingerprint: Vec<(PathBuf, u64)>,
+    read: HashMap<PathBuf, Mark>,
     failures: Vec<Failure>,
     /// failed event id → (fail_to_pass event id, passing event id, command)
     fixed: HashMap<String, (String, String, String)>,
 }
 
-static INDEX: Mutex<Option<HashMap<PathBuf, Index>>> = Mutex::new(None);
+static INDEX: Mutex<Option<HashMap<PathBuf, Arc<Index>>>> = Mutex::new(None);
 
-fn fingerprint(root: &Path) -> Vec<(PathBuf, u64)> {
-    let mut out: Vec<(PathBuf, u64)> = episodes::episodes_dirs(root)
-        .into_iter()
-        .flat_map(walkdir::WalkDir::new)
-        .flatten()
-        .filter(|e| e.file_type().is_file())
-        .map(|e| (e.path().to_path_buf(), e.metadata().map(|m| m.len()).unwrap_or(0)))
-        .collect();
-    out.sort();
-    out
+/// The whole lines that came to a log since; `None` when what was read of it
+/// is no longer there.
+fn since(path: &Path, mark: &Mark) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(mark.upto - mark.end.len() as u64)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let new = bytes.strip_prefix(mark.end.as_slice())?;
+    let whole = new.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+    Some(new[..whole].to_vec())
 }
 
-fn index(root: &Path) -> Index {
-    let print = fingerprint(root);
-    let mut guard = INDEX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(found) = map.get(root).filter(|i| i.fingerprint == print) {
-        return found.clone();
+impl Index {
+    /// Take in what the logs have that was not read yet. False when something
+    /// that was read is gone.
+    fn catch_up(&mut self, logs: &[PathBuf]) -> bool {
+        let there: HashSet<&PathBuf> = logs.iter().collect();
+        if self.read.keys().any(|path| !there.contains(path)) {
+            return false;
+        }
+        for path in logs {
+            let mark = self.read.get(path).cloned().unwrap_or_default();
+            let long = std::fs::metadata(path).map_or(0, |meta| meta.len());
+            if long == mark.upto {
+                continue;
+            }
+            let Some(new) = (long > mark.upto).then(|| since(path, &mark)).flatten() else {
+                if mark.upto == 0 {
+                    continue;
+                }
+                return false;
+            };
+            for event in new.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Event>(line).ok()) {
+                self.note(event);
+            }
+            let upto = mark.upto + new.len() as u64;
+            let mut end = mark.end;
+            end.extend_from_slice(&new[new.len().saturating_sub(END)..]);
+            end.drain(..end.len().saturating_sub(END));
+            self.read.insert(path.clone(), Mark { upto, end });
+        }
+        true
     }
-    let mut built = Index { fingerprint: print, ..Default::default() };
-    for event in episodes::read_all(root) {
+
+    fn note(&mut self, event: Event) {
+        let field = |name: &str| event.data.get(name).and_then(Value::as_str);
         match event.kind.as_str() {
             "command" => {
-                let (Some(hash), Some(text)) = (event.data.get("sig").and_then(Value::as_str), event.data.get("sig_text").and_then(Value::as_str)) else { continue };
-                built.failures.push(Failure { id: event.id.clone(), ts: event.ts.clone(), hash: hash.to_string(), text: text.to_string() });
+                let (Some(hash), Some(text)) = (field("sig"), field("sig_text")) else { return };
+                self.failures.push(Failure { id: event.id.clone(), ts: event.ts.clone(), hash: hash.to_string(), text: text.to_string() });
             }
             "fail_to_pass" => {
-                let failed = event.data.get("failed").and_then(Value::as_str).unwrap_or("");
-                let passed = event.data.get("passed").and_then(Value::as_str).unwrap_or("");
-                let command = event.data.get("command").and_then(Value::as_str).unwrap_or("");
+                let failed = field("failed").unwrap_or("");
                 if !failed.is_empty() {
-                    built.fixed.insert(failed.to_string(), (event.id.clone(), passed.to_string(), command.to_string()));
+                    self.fixed.insert(failed.to_string(), (event.id.clone(), field("passed").unwrap_or("").to_string(), field("command").unwrap_or("").to_string()));
                 }
             }
             _ => {}
         }
     }
-    map.insert(root.to_path_buf(), built.clone());
-    built
+}
+
+/// The logs only grow, and every command that fails asks: what was read once
+/// is not read again, however long the project has gone on.
+fn index(root: &Path) -> Arc<Index> {
+    let logs = episodes::logs(root);
+    let mut guard = INDEX.lock().unwrap();
+    let known = guard.get_or_insert_with(HashMap::new).entry(root.to_path_buf()).or_default();
+    if !Arc::make_mut(known).catch_up(&logs) {
+        *known = Arc::default();
+        Arc::make_mut(known).catch_up(&logs);
+    }
+    known.clone()
 }
 
 fn similar(a: &str, b: &str) -> f64 {
@@ -250,6 +296,37 @@ mod tests {
         // An unrelated failure recalls nothing.
         let other = execute_tool(&later, "Bash", &json!({"command": "printf 'error: disk quota exceeded\\n'; exit 1"})).await;
         assert!(!other.output.contains("[Meccha: seen before:"));
+    }
+
+    #[test]
+    fn only_what_came_to_the_logs_is_read_and_what_was_cleared_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".meccha/memory");
+        let mem = crate::memory::SessionMemory::default();
+        let fails = |what: &str| {
+            let sig = signature(&format!("error: {what} went wrong")).unwrap();
+            let mut event = Event::new("command", format!("$ {what}"));
+            event.data = json!({"command": what, "ok": false, "sig": sig.hash, "sig_text": sig.text});
+            episodes::append_at(&root, "s1", &mem, event).unwrap()
+        };
+        let known = || index(&root).failures.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
+        assert!(known().is_empty());
+        let first = fails("alpha");
+        assert_eq!(known(), [first.clone()]);
+        let second = fails("beta");
+        assert_eq!(known(), [first, second], "each once");
+        let log = episodes::logs(&root).pop().unwrap();
+        let read = index(&root).read[&log].upto;
+        assert_eq!(read, std::fs::metadata(&log).unwrap().len());
+        // A line that is still being written waits for its end.
+        use std::io::Write as _;
+        std::fs::File::options().append(true).open(&log).unwrap().write_all(b"{\"kind\":\"comm").unwrap();
+        assert_eq!((known().len(), index(&root).read[&log].upto), (2, read));
+        // Cleared, and longer again than before with other things in it.
+        std::fs::remove_file(&log).unwrap();
+        let after: Vec<String> = ["gamma", "delta", "epsilon", "zeta"].iter().map(|what| fails(what)).collect();
+        assert!(std::fs::metadata(&log).unwrap().len() > read);
+        assert_eq!(known(), after);
     }
 
     #[test]

@@ -138,6 +138,10 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
             });
         }
         let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before, expected).await + metadata.as_mut().and_then(|m| m.shift_remove("answered")).filter(|a| a == false).map_or("", |_| UNANSWERED);
+        let memory = match metadata.as_ref().filter(|m| m.contains_key("pdf_generated")).and_then(|m| m.get("path")) {
+            Some(path) => format!("Not pressed, as that opens a print dialog: the page as it prints is saved at {} ({element_desc})", py_str(path)),
+            None => memory,
+        };
         Ok(ActionResult {
             extracted_content: Some(memory),
             metadata: metadata.map(Value::Object),
@@ -160,9 +164,12 @@ pub fn is_file_input(node: &EnhancedNode) -> bool {
     node.tag.eq_ignore_ascii_case("input") && node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file"))
 }
 
-/// browser-use: DefaultActionWatchdog._is_print_related_element
-fn is_print_related(node: &EnhancedNode) -> bool {
-    node.attr("onclick").is_some_and(|o| o.to_lowercase().contains("print"))
+/// Whether a press on it opens the print dialog, which would hold the page:
+/// its handler calls `print()` itself. A word with "print" in it is no such call.
+fn opens_print_dialog(onclick: &str) -> bool {
+    static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let call = CALL.get_or_init(|| regex::Regex::new(r"(?:^|[^\w$.])(?:(?:window|self|top|parent|globalThis)\s*\.\s*)?print\s*\(\s*\)").unwrap());
+    call.is_match(onclick)
 }
 
 /// browser-use: DefaultActionWatchdog.on_ClickElementEvent
@@ -181,7 +188,7 @@ pub async fn on_click_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<
         );
         return Ok(Some(m));
     }
-    if is_print_related(node) {
+    if node.attr("onclick").is_some_and(opens_print_dialog) {
         if let Some(m) = handle_print_button_click(ctx).await {
             return Ok(Some(m));
         }
@@ -785,6 +792,17 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A button is only kept from being pressed when its press prints.
+    #[test]
+    fn only_a_call_of_print_opens_the_print_dialog() {
+        for yes in ["window.print()", "print();return false", "show(); window . print ( )", "if(ok)print()"] {
+            assert!(opens_print_dialog(yes), "{yes}");
+        }
+        for no in ["startSprint()", "fingerprint()", "open('blueprint')", "m.innerHTML='<button>Print…</button>'", "printReport()", "doc.print()", "print(3)", "go('/print')"] {
+            assert!(!opens_print_dialog(no), "{no}");
+        }
+    }
 
     #[test]
     fn filename_helpers() {

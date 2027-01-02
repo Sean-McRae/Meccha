@@ -197,6 +197,10 @@ impl Mending {
             if name == "Edit" && input["edits"].is_array() && input.get("old_string").is_none() {
                 *name = "MultiEdit".to_string();
             }
+            // And the other way round.
+            if name == "MultiEdit" && input.get("edits").is_none() && input["old_string"].is_string() {
+                *name = "Edit".to_string();
+            }
             if let Some(kinds) = crate::models::repair::take_marker(input) {
                 repairs.extend(kinds.split(',').map(str::to_string));
             }
@@ -321,6 +325,7 @@ impl Agent {
             room: self.room.clone(),
             shown: self.shown.clone(),
             outputs_go_soon: false,
+            summed_ahead: None,
             carried: 0.0,
             put_away: Default::default(),
             wanted_again: 1.0,

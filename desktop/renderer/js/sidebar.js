@@ -7,14 +7,14 @@ import { action, runAction } from './actions.js';
 import { needsCount } from './activity.js';
 import { crewOfChat } from './crew.js';
 import { isRunning } from './chat/engine.js';
-import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
+import { allSessionsIn, linkedSessions, reading, sessionFolders, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, folderKey, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
+import { listModel, chatEntry, chatOrder, folderKey, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
   tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, goOnInCopy, hiddenSessions, hideFromList, deleteChatForGood, chatMenu, sessionMenu,
   newChatIn, openFolder, folderOf, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
 } from './chat-actions.js';
-import { foxMark } from './brand.js';
+import { logoMark } from './logo.js';
 import { showMenu } from './ui/menu.js';
 import { openDialog } from './ui/dialog.js';
 import { keysEl } from './ui/keys.js';
@@ -152,12 +152,12 @@ function makeFolder(ws) {
 const breakable = (path) => path.replace(/([\\/])/g, '$1\u200b');
 
 function drawFolder(part, currentId, now) {
-  const { ws, entries, shown, more, open } = part;
+  const { ws, chats, count, shown, more, open } = part;
   let folder = folders.get(ws.path);
   if (!folder) folders.set(ws.path, (folder = makeFolder(ws)));
   folder.ws = ws;
   const { row, seen } = folder;
-  const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session' && m !== 'incognito').sort()[0] || '';
+  const mark = open ? '' : chats.map((c) => markOf(chatEntry(c), false)).filter((m) => m && m !== 'incognito').sort()[0] || '';
   const current = folderKey(ws.path) === folderKey(state.activeWorkspace);
   if (seen.name !== ws.name) {
     row.title.textContent = ws.name;
@@ -179,7 +179,7 @@ function drawFolder(part, currentId, now) {
   if (open) {
     // Nothing is said to be missing before it was looked for.
     const list = shown.map((e) => rowFor(e, currentId, now));
-    if (!entries.length && reading.done) {
+    if (!count && reading.done) {
       const gone = allSessionsIn(ws.path).some((s) => hiddenSessions().includes(s.id));
       if (seen.gone !== gone || !folder.empty.hasChildNodes()) folder.empty.replaceChildren(gone ? h('button', { type: 'button', onclick: () => runAction('chat.removed') }, 'Show removed chats') : 'No chats yet');
       folder.seen.gone = gone;
@@ -223,7 +223,7 @@ function draw() {
   const now = Date.now();
   const chat = currentChat();
   const currentId = chat ? chat.id : null;
-  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, sessionFolders: sessionFolders(), removed: state.removedFolders, workspaceOf, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
+  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn: allSessionsIn, sessionFolders: sessionFolders(), removed: state.removedFolders, workspaceOf, hidden: [...hiddenSessions(), ...linkedSessions()], limits, currentId: chat && chat.id });
 
   const waits = needsCount(Object.values(state.chats));
   ui.needs.classList.toggle('hidden', !waits);
@@ -707,7 +707,7 @@ function build() {
   const settings = h('button.side-row.top-row', { type: 'button', onclick: () => { closeOverlay(); tryAction('settings.open'); } }, h('span.side-mark', icon('settings')), h('span.side-title', 'Settings'), h('span.side-keys', keysEl('mod+comma')));
   const edge = h('div.side-edge', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Sidebar width', 'aria-valuemin': MIN, 'aria-valuemax': MAX });
   side.append(
-    h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
+    h('div.side-top.drag', h('span.side-brand', logoMark(20), h('span', 'Meccha')), hide),
     h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.incognito', 'hat-glasses', 'New incognito chat', 'mod+shift+p'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
     list,
     h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), topRow('memory.open', 'brain', 'Memory', 'mod+shift+g'), settings),

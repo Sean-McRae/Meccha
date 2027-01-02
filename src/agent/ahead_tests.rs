@@ -458,6 +458,52 @@ async fn words_end_a_thought_at_once_and_it_is_handed_back() {
     assert!(result.result.contains("Done.") && took < Duration::from_secs(5), "{took:?} {result:?}");
 }
 
+/// What another agent answers to its last word ends a thought as well, and the
+/// thought is handed back; a word it did not ask for waits for the next step.
+#[tokio::test]
+async fn an_answer_from_another_agent_ends_the_thought_begun_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let main = save(&mut agent, dir.path());
+    let helper = |n: usize| format!("{main}-sub-{n}");
+    let _at = [1, 2].map(|n| crate::tools::tell::join(&helper(n), &main, &format!("look {n}")));
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let asked = seen.clone();
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        let mut asked = asked.lock().unwrap();
+        asked.push(body["messages"].to_string());
+        Some(match asked.len() {
+            1 => Reply::Tool { name: "Tell".into(), input: json!({"to": "h1", "text": "Who has the lantern?"}) },
+            2 => never_ends(vec![head(), thinks("It may have been Falk.")]),
+            _ => Reply::Text("Done.".into()),
+        })
+    }));
+    let ctx = agent.tool_context();
+    let writes = |n: usize, words: &'static str| {
+        let ctx = crate::tools::ToolContext { session_id: helper(n), ..ctx.clone() };
+        async move { crate::tools::tell::tell(&ctx, &json!({"to": "main", "text": words})).await }
+    };
+    let others = async {
+        until(|| seen.lock().unwrap().len() == 2).await;
+        assert!(!writes(2, "The cellar is empty.").await.is_error);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(crate::tools::tell::read(&helper(1)).len(), 1);
+        assert!(!writes(1, "Edith has it.").await.is_error);
+    };
+    let (result, _) = tokio::time::timeout(LONG, async { tokio::join!(agent.run_turn("do it", &None), others) }).await.expect("the thought never ends by itself");
+    assert!(result.result.contains("Done."), "{result:?}");
+    let seen = seen.lock().unwrap();
+    assert!(seen[2].contains("The cellar is empty.") && seen[2].contains("Edith has it."), "{}", seen[2]);
+    // Either nothing had come of it yet, or what had is there.
+    assert!(seen[2].contains("It may have been Falk.") || !seen[2].contains(BROKEN_OFF_OPEN), "{}", seen[2]);
+    whole(&agent.messages);
+}
+
 /// After a thought in circles the next one chooses a step: one that broods on
 /// in other words is ended too, and both are there for what comes then.
 #[tokio::test]
@@ -632,4 +678,21 @@ fn thousands_of_helpers_in_one_reply_are_not_kept_thousands_of_times() {
         }
     }
     assert_eq!(kept, [1, 2], "the one that looks, and the first that waits for the end");
+}
+
+/// The two kinds of edit are told apart by what stands in the call.
+#[tokio::test]
+async fn an_edit_under_the_name_of_the_other_kind_is_the_one_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = mock_agent(dir.path(), "http://127.0.0.1:1", 100_000);
+    let mending = agent.mending(&["Edit".to_string(), "MultiEdit".to_string()]);
+    for (called, input, meant) in [
+        ("MultiEdit", json!({"file_path": "a", "old_string": "x", "new_string": "y"}), "Edit"),
+        ("Edit", json!({"file_path": "a", "edits": [{"old_string": "x", "new_string": "y"}]}), "MultiEdit"),
+        ("MultiEdit", json!({"file_path": "a", "edits": [{"old_string": "x", "new_string": "y"}]}), "MultiEdit"),
+    ] {
+        let mut block = Block::ToolUse { id: "1".into(), name: called.into(), input };
+        mending.mend(&mut block);
+        assert!(matches!(&block, Block::ToolUse { name, .. } if name == meant), "{block:?}");
+    }
 }

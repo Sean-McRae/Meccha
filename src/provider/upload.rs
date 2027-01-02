@@ -40,14 +40,14 @@ struct Upload {
 }
 
 /// `body`, and `reach` hears when it has gone out.
-pub fn told(body: Vec<u8>, reach: Arc<super::reach::Reach>) -> reqwest::Body {
-    reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: Pace::default(), tell: Some(reach) })
+pub fn told(body: Bytes, reach: Arc<super::reach::Reach>) -> reqwest::Body {
+    reqwest::Body::wrap(Upload { left: body, gone: 0, from: None, pace: Pace::default(), tell: Some(reach) })
 }
 
 /// `body`, with its length known to the server as usual, and its pace.
-pub fn measured(body: Vec<u8>) -> (reqwest::Body, Pace) {
+pub fn measured(body: Bytes) -> (reqwest::Body, Pace) {
     let pace = Pace::default();
-    (reqwest::Body::wrap(Upload { left: body.into(), gone: 0, from: None, pace: pace.clone(), tell: None }), pace)
+    (reqwest::Body::wrap(Upload { left: body, gone: 0, from: None, pace: pace.clone(), tell: None }), pace)
 }
 
 impl http_body::Body for Upload {
@@ -115,7 +115,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
             (String::from_utf8(head).unwrap().to_lowercase(), got)
         });
-        let (body, pace) = measured(vec![b'x'; size]);
+        let (body, pace) = measured(vec![b'x'; size].into());
         assert!(reqwest::Client::builder().no_proxy().build().unwrap().post(url).body(body).send().await.unwrap().status().is_success());
         let (head, got) = server.await.unwrap();
         (pace.get(), head, got)

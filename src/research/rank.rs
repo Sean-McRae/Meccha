@@ -266,8 +266,19 @@ pub fn source_weight(url: &str, query: &str, cfg: &ResearchConfig) -> f64 {
     1.0
 }
 
-/// Chars of a result's text the model sees.
+/// Chars of the passage a result is judged by.
 const SNIPPET: usize = 320;
+
+/// Chars of a result's text the model sees: most of what the services send of
+/// the first pages, for a list that ends after two thirds costs another search
+/// or a fetch, and that is a whole step.
+fn shown_of(place: usize) -> usize {
+    match place {
+        0..=2 => 1_500,
+        3..=7 => 700,
+        _ => SNIPPET,
+    }
+}
 
 /// The position of a result that does not fit: behind every one that does,
 /// whatever its site is worth.
@@ -325,11 +336,13 @@ pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -
             let last = fused * (K + LAST as f64) < 5.0;
             let score = if last { fused * relevance } else { fused * source_weight(&item.url, query, cfg) * relevance + 0.02 * if terms.is_empty() { 0.0 } else { in_title } };
             item.score = (score * 1e6).round() / 1e6;
-            item.snippet = best_passage(&item.snippet, &terms, SNIPPET);
             item
         })
         .collect();
     out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.url.cmp(&b.url)));
+    for (place, item) in out.iter_mut().enumerate() {
+        item.snippet = best_passage(&item.snippet, &terms, shown_of(place));
+    }
     out
 }
 
@@ -472,6 +485,16 @@ mod tests {
         assert!(shown.starts_with("…Bake the loaf at 230 C for forty minutes."), "{shown}");
         assert!(shown.chars().count() <= 120, "{}", shown.chars().count());
         assert_eq!(best_passage("short", &content_terms("x"), 120), "short");
+    }
+
+    #[test]
+    fn the_first_results_bring_what_their_pages_say() {
+        let names: String = (1..=60).map(|i| format!("| {i} | sign{i:02} | ")).collect();
+        let list: Vec<SearchHit> = (1..=9).map(|n| SearchHit { snippet: format!("The day signs in order: {names}"), ..hit(&format!("https://a{n}.example/day-signs"), "x", n) }).collect();
+        let ranked = merge_rank(&[list], "day signs order", &ResearchConfig::default());
+        assert!(ranked[0].snippet.ends_with("sign60 |"), "the list is there to its end: {}", ranked[0].snippet);
+        let long = |place: usize| ranked[place].snippet.chars().count();
+        assert!(long(2) > long(3) && long(3) > long(8) && long(8) <= SNIPPET);
     }
 
     #[test]

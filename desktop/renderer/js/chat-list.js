@@ -46,14 +46,20 @@ export function fullTime(at) {
 }
 
 let realKeys = new Map();
+const keys = new Map(); // what folderKey said: it is asked for every chat and folder, whenever the list is drawn
 
 /** `names`: folders and what the system calls them, [[path, real], …]. */
 export function nameFolders(names) {
   realKeys = new Map((names || []).map(([path, real]) => [plainKey(path), plainKey(real)]));
+  keys.clear();
 }
 
 /** One name for a folder however it is written: C:\\Code\\ and c:/code are the same, and so is a link to it. */
-export const folderKey = (path) => realKeys.get(plainKey(path)) || plainKey(path);
+export function folderKey(path) {
+  let key = keys.get(path);
+  if (key === undefined) keys.set(path, (key = realKeys.get(plainKey(path)) || plainKey(path)));
+  return key;
+}
 
 /** Folders by their real names, each once: the first of those that are the same. */
 export function eachOnce(workspaces) {
@@ -83,10 +89,41 @@ export const sessionEntry = (session, path) => ({ kind: 'session', key: `session
 
 const newestFirst = (a, b) => b.at - a.at || (a.key < b.key ? -1 : 1);
 
-/** Chats and saved sessions of one folder as one list, newest first. */
-export function mergeEntries(chats, sessions, path, hidden = []) {
-  const gone = new Set(hidden);
-  return [...chats.map(chatEntry), ...sessions.filter((s) => s && !gone.has(s.id)).map((s) => sessionEntry(s, path))].sort(newestFirst);
+// Lists of saved sessions as entries, newest first. There may be tens of
+// thousands and the list is drawn often, so each list is sorted once; whoever
+// has other sessions gives another list.
+const sorted = new WeakMap();
+
+function savedEntries(sessions, path) {
+  const had = sorted.get(sessions);
+  if (had && had.path === path) return had;
+  const entries = sessions.filter(Boolean).map((s) => sessionEntry(s, path)).sort(newestFirst);
+  const now = { path, entries, ids: new Set(entries.map((e) => e.id)) };
+  sorted.set(sessions, now);
+  return now;
+}
+
+/** How many of them are not among `gone`. */
+function countLeft({ entries, ids }, gone) {
+  if (gone.size > entries.length) return entries.filter((e) => !gone.has(e.id)).length;
+  let left = entries.length;
+  for (const id of gone) if (ids.has(id)) left -= 1;
+  return left;
+}
+
+/** Chats and saved sessions of one folder as one list, newest first; the first `limit` of it. */
+export function mergeEntries(chats, sessions, path, hidden = [], limit = Infinity) {
+  const gone = hidden instanceof Set ? hidden : new Set(hidden);
+  const own = chats.map(chatEntry).sort(newestFirst);
+  const saved = savedEntries(sessions, path).entries;
+  const out = [];
+  for (let c = 0, s = 0; out.length < limit; ) {
+    while (s < saved.length && gone.has(saved[s].id)) s += 1;
+    if (c >= own.length && s >= saved.length) break;
+    if (s >= saved.length || (c < own.length && newestFirst(own[c], saved[s]) < 0)) out.push(own[c++]);
+    else out.push(saved[s++]);
+  }
+  return out;
 }
 
 /**
@@ -101,10 +138,12 @@ export function cutEntries(entries, limit, keepKey = null) {
 }
 
 /**
- * Everything the list shows: { pinned: [entry], folders: [{ ws, entries,
- * shown, more, open }], others: [the same] }. Pinned chats are only under
+ * Everything the list shows: { pinned: [entry], folders: [{ ws, chats,
+ * count, shown, more, open }], others: [the same] }. Pinned chats are only under
  * "Pinned". `others`: folders nobody opened here that have chats, the last
  * used one first; not those that were taken off the list (`removed`).
+ * `count`: how many a folder has, its `chats` among them. `hidden`: ids of
+ * sessions that are not listed.
  * `workspaceOf` gives such a folder its lasting object.
  */
 export function listModel({ workspaces, chats, sessionsIn, sessionFolders = [], removed = [], workspaceOf = (path) => ({ path, collapsed: true }), hidden = [], limits = new Map(), currentId = null }) {
@@ -127,15 +166,21 @@ export function listModel({ workspaces, chats, sessionsIn, sessionFolders = [], 
     else folder.push(chat);
   }
   sessionFolders.forEach(meet);
+  const gone = new Set(hidden);
   pinned.sort((a, b) => (b.chat.pinnedAt || 0) - (a.chat.pinnedAt || 0) || newestFirst(a, b));
   const part = (ws) => {
-    const entries = mergeEntries(byFolder.get(folderKey(ws.path)), sessionsIn(ws.path), ws.path, hidden);
-    return { ws, entries, open: !ws.collapsed, ...cutEntries(entries, limits.get(ws.path) || PAGE, currentId) };
+    const own = byFolder.get(folderKey(ws.path));
+    const sessions = sessionsIn(ws.path);
+    const shown = mergeEntries(own, sessions, ws.path, gone, limits.get(ws.path) || PAGE);
+    const kept = currentId && !shown.some((e) => e.key === currentId) && own.find((c) => c.id === currentId);
+    if (kept) shown.push(chatEntry(kept));
+    const count = own.length + countLeft(savedEntries(sessions, ws.path), gone);
+    return { ws, chats: own, count, open: !ws.collapsed, shown, more: count - shown.length };
   };
   return {
     pinned,
     folders: eachOnce(workspaces).map(part),
-    others: [...others.values()].map((path) => part(workspaceOf(path))).filter((f) => f.entries.length).sort((a, b) => newestFirst(a.entries[0], b.entries[0])),
+    others: [...others.values()].map((path) => part(workspaceOf(path))).filter((f) => f.count).sort((a, b) => newestFirst(a.shown[0], b.shown[0])),
   };
 }
 

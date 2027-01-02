@@ -755,6 +755,8 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
                 output_tail(&bytes, 40).join("\n")
             };
             let mut follow = vec![Follow { from: stdout_path, at: 0 }, Follow { from: stderr_path, at: 0 }];
+            // Its place is told now, so it is there before the first word.
+            let _ = fs::File::create(&log);
             follow.iter_mut().for_each(|stream| stream.copy(&log));
             let task = watch_task(ctx, id.clone(), command, description, child, running, log.clone(), started_at, follow, prepared.before);
             task.read_offset.store(fs::metadata(&log).map(|m| m.len()).unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
@@ -844,6 +846,14 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     }
     if let Some(left) = left {
         out.output.push_str(&format!("\n\n{left}"));
+    }
+    // What it drew is looked at next: that comes with it.
+    if !out.is_error && ctx.long_goes_on && [command, stdout.as_str(), stderr.as_str()].into_iter().any(crate::look::names_a_picture) {
+        let (own, command, said, dir) = (ctx.clone(), command.to_string(), format!("{stdout}\n{stderr}"), dir.to_path_buf());
+        if let Ok(Some(seen)) = tokio::task::spawn_blocking(move || crate::look::made(&own, &command, &said, &dir, since)).await {
+            out.output.push_str(&format!("\n\n{}", seen.output));
+            out.image = seen.image;
+        }
     }
     out
 }

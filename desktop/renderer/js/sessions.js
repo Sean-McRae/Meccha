@@ -14,19 +14,16 @@ let byId = new Map();
 /** What is known of the reading: `done` once it worked, `error` while it does not. */
 export const reading = { done: false, error: '' };
 
-const linked = () => new Set(Object.values(state.chats).filter((c) => c.sessionId).map((c) => c.sessionId));
+/** Ids of the sessions that are a chat here. */
+export const linkedSessions = () => new Set(Object.values(state.chats).filter((c) => c.sessionId).map((c) => c.sessionId));
 
-export const allSessionsIn = (path) => byFolder.get(folderKey(path)) || [];
+const NONE = [];
+/** The sessions of a folder: the same list until one of them changes. */
+export const allSessionsIn = (path) => byFolder.get(folderKey(path)) || NONE;
 
-/** Sessions of a folder that are not a chat here. */
-export function sessionsIn(path) {
-  const here = linked();
-  return allSessionsIn(path).filter((s) => !here.has(s.id));
-}
-
-/** The same of every folder. */
+/** Sessions of every folder that are not a chat here. */
 export function sessionsEverywhere() {
-  const here = linked();
+  const here = linkedSessions();
   return [...byId.values()].filter((s) => !here.has(s.id));
 }
 
@@ -34,7 +31,7 @@ export function sessionsEverywhere() {
 export const sessionFolders = () => [...byFolder.values()].map((list) => list[0].cwd);
 
 /** Every id a chat has, here or in the program's keeping. */
-export const knownIds = () => [...new Set([...linked(), ...byId.keys()])];
+export const knownIds = () => [...new Set([...linkedSessions(), ...byId.keys()])];
 
 /** The chat with this id, or with one that begins so: { id, title, cwd }, or null. */
 export function findById(id) {
@@ -50,18 +47,32 @@ export const worksElsewhere = (chat) => !!chat && !isRunning(chat.id) && !!(sess
 
 export const sessionOf = (chat) => (chat && chat.sessionId && byId.get(chat.sessionId)) || null;
 
-/** `ours`: sessions this window worked in while they were read; the program cannot tell them from others. */
-function take(list, ours) {
-  byFolder = new Map();
-  byId = new Map();
-  for (const s of list) {
-    if (!s || !s.id || !s.cwd) continue;
-    s.elsewhere = !!s.working && !ours.has(s.id);
-    const key = folderKey(s.cwd);
-    if (!byFolder.has(key)) byFolder.set(key, []);
-    byFolder.get(key).push(s);
-    byId.set(s.id, s);
+const group = (list) => Map.groupBy(list, (s) => folderKey(s.cwd));
+
+/**
+ * What a reading brought: all sessions, or (`part`) those that are new or other
+ * than before, and the ids of those that are `gone`. A folder where nothing
+ * changed keeps its list. `ours`: sessions this window worked in while they
+ * were read; the program cannot tell them from others.
+ */
+function take({ sessions, gone = [], part = false }, ours) {
+  const list = sessions.filter((s) => s && s.id && s.cwd);
+  if (part) {
+    const other = new Set([...gone, ...list.map((s) => s.id)]);
+    const fresh = group(list);
+    const touched = new Set([...fresh.keys(), ...[...other].map((id) => byId.get(id)).filter(Boolean).map((s) => folderKey(s.cwd))]);
+    for (const key of touched) {
+      const now = [...(byFolder.get(key) || []).filter((s) => !other.has(s.id)), ...(fresh.get(key) || [])];
+      if (now.length) byFolder.set(key, now);
+      else byFolder.delete(key);
+    }
+    for (const id of gone) byId.delete(id);
+  } else {
+    byFolder = group(list);
+    byId = new Map();
   }
+  for (const s of list) byId.set(s.id, s);
+  for (const s of byId.values()) s.elsewhere = !!s.working && !ours.has(s.id);
 }
 
 const ourFolders = () => [...new Set([...state.workspaces.map((w) => w.path), ...Object.values(state.chats).map((c) => c.workspace)])].filter(Boolean);
@@ -69,6 +80,8 @@ const working = () => runningChats().map((id) => (state.chats[id] || {}).session
 
 let now = null; // the reading that runs
 let again = false;
+let seen = null; // which reading is here: the next one brings only what is other since
+let names = '';
 const named = new Set(); // folders whose real names were asked for
 
 // One opened under a name nobody has seen: whether it has chats is known with its real one.
@@ -85,11 +98,17 @@ export function refreshSessions() {
       again = false;
       ourFolders().forEach((path) => named.add(path));
       const ours = new Set(working());
-      const res = await window.meccha.sessionsList({ folders: ourFolders() }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+      const res = await window.meccha.sessionsList({ folders: ourFolders(), since: seen }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
       const ok = !!(res && res.ok);
       if (ok) {
-        nameFolders(res.names);
-        take(res.sessions, new Set([...ours, ...working()]));
+        const other = JSON.stringify(res.names || []);
+        if (other !== names) {
+          names = other;
+          nameFolders(res.names);
+          byFolder = group([...byId.values()]);
+        }
+        take(res, new Set([...ours, ...working()]));
+        seen = res.n ?? null;
       }
       Object.assign(reading, { done: reading.done || ok, error: ok ? '' : (res && res.error) || 'The program did not answer.' });
       emit('sessions');

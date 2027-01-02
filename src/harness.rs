@@ -1375,12 +1375,18 @@ impl SessionState {
             .with_context(|| format!("creating state directory {}", session_dir.display()))?;
         let path = state_path(session_dir);
         let body = serde_json::to_string_pretty(self)?;
+        let there = fs::read(&path).ok();
+        // A mission is saved with every step, and being sure that it is on
+        // the disk is slow: not for what stands there word for word.
+        if there.as_deref() == Some(body.as_bytes()) && backup_path(session_dir).exists() {
+            return Ok(());
+        }
         // Durable replace (`durable::write_atomic`): the new bytes reach the
         // disk before the rename publishes them, each writer has its own
         // temporary file, and a crash, power cut or full disk leaves either
         // the old ledger or the new one, never a truncated file. The
         // previous good copy is kept as a backup.
-        if fs::read(&path).is_ok_and(|bytes| serde_json::from_slice::<Self>(&bytes).is_ok()) {
+        if there.is_some_and(|bytes| serde_json::from_slice::<Self>(&bytes).is_ok()) {
             let _ = fs::copy(&path, backup_path(session_dir));
         }
         crate::durable::write_atomic(&path, body.as_bytes(), None)
@@ -2418,6 +2424,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mission.as_ref().unwrap().status, "blocked");
+    }
+
+    #[test]
+    fn what_stands_on_the_disk_already_is_not_written_again() {
+        let dir = tempdir().unwrap();
+        let mut state = SessionState::default();
+        update(&mut state.mission, json!({"goal": "Ship it"})).unwrap();
+        state.save(dir.path()).unwrap();
+        // The second makes the copy to fall back on.
+        state.save(dir.path()).unwrap();
+        assert!(backup_path(dir.path()).exists());
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::File::options().append(true).open(state_path(dir.path())).unwrap().set_modified(old).unwrap();
+        let when = || fs::metadata(state_path(dir.path())).unwrap().modified().unwrap();
+        state.save(dir.path()).unwrap();
+        assert_eq!(when(), old);
+        update(&mut state.mission, json!({"nextSteps": ["Write the docs"]})).unwrap();
+        state.save(dir.path()).unwrap();
+        assert!(when() > old);
+        assert_eq!(SessionState::load(dir.path()).mission.unwrap().next_steps.len(), 1);
     }
 
     #[test]

@@ -111,7 +111,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,full?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "clip?,clip_index?,scale?,marks?,full?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now. As a param of any action (shot:true, or \"x,y,w,h\" for a part) it comes with that action's answer"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A"),
@@ -482,6 +482,21 @@ impl Hub {
             let why = if closed { "the window was closed" } else { "the browser stopped by itself" };
             let lost = if i.profile_is_temporary() { "; its pages and logins are gone" } else { "; its pages are gone" };
             format!("{REOPENED}{why} · opened a new one{lost}")
+        }))
+    }
+
+    /// Opens the browser while the call that needs it is still being written.
+    /// Only one without a window: an empty window is nothing to show anybody.
+    /// What goes wrong is told by that call, which tries again.
+    pub(crate) fn begin(self: &Arc<Self>, client: &Client) -> Option<tokio::task::JoinHandle<()>> {
+        let unseen = crate::browser::launch::resolve_headless(self.state().browser.config().headless, |k| std::env::var(k).ok());
+        if !unseen || self.state().instance().is_some() {
+            return None;
+        }
+        let (hub, client) = (self.clone(), client.clone());
+        Some(tokio::runtime::Handle::try_current().ok()?.spawn(async move {
+            let _turn = hub.turn.lock().await;
+            let _ = hub.ensure_session(&client).await;
         }))
     }
 
@@ -1401,6 +1416,14 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "script", "code");
             rename(params, "js", "code");
             rename(params, "expression", "code");
+            if let Some(Value::String(f)) = params.get("function").filter(|_| !params.contains_key("code")).cloned() {
+                params.shift_remove("function");
+                params.insert("code".into(), json!(format!("({f})()")));
+            }
+        }
+        "wait_for_visual_change" => {
+            rename(params, "timeout", "timeout_seconds");
+            rename(params, "seconds", "timeout_seconds");
         }
         _ => {}
     }
@@ -1526,7 +1549,7 @@ impl Reply {
         let status = if resp.status == 200 { String::new() } else { format!("HTTP {}\n", resp.status) };
         match &resp.body {
             Body::Json(v) => Reply {
-                output: format!("{status}{}", render_json(v)),
+                output: format!("{status}{}", render_json(&crate::pilot::once(v.clone()))),
                 is_error: resp.status >= 400 || v.get("ok") == Some(&Value::Bool(false)),
                 image_path: image_path_in(v),
                 ..Default::default()
@@ -1674,22 +1697,34 @@ fn read_image(path: &Path) -> Result<(Vec<u8>, &'static str, u32, u32), String> 
 // ---------------------------------------------------------------------------
 // The tool
 
+/// The hub this agent's calls go to, which knows the folder it works in.
+fn hub_for(ctx: &ToolContext) -> Arc<Hub> {
+    let hub = hub_of(&ctx.session_id);
+    let ctl = hub.state().ext::<ControlState>();
+    let mut dir = ctl.project_dir.lock().unwrap();
+    if dir.is_none() {
+        *dir = Some(ctx.cwd.clone());
+        drop(dir);
+        crate::browser::control::link_packages(hub.state());
+    }
+    hub
+}
+
+/// The agent has asked for this tool by its name: its next call most likely
+/// needs a browser (see [`Hub::begin`]).
+pub(super) fn comes(ctx: &ToolContext) {
+    if !cfg!(test) {
+        hub_for(ctx).begin(&Client::for_session(&ctx.session_id));
+    }
+}
+
 /// The `Browser` tool call.
 pub fn browser_tool<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(browser_tool_unboxed(ctx, input))
 }
 
 async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    let hub = hub_of(&ctx.session_id);
-    {
-        let ctl = hub.state().ext::<ControlState>();
-        let mut dir = ctl.project_dir.lock().unwrap();
-        if dir.is_none() {
-            *dir = Some(ctx.cwd.clone());
-            drop(dir);
-            crate::browser::control::link_packages(hub.state());
-        }
-    }
+    let hub = hub_for(ctx);
     let client = Client::for_session(&ctx.session_id);
     let mut given = input.clone();
     let keep = crate::kept::asked(&mut given);
@@ -2306,6 +2341,8 @@ mod tests {
         assert_eq!(call(json!({"action": "click", "params": {"ref": 12}})).params["target"], json!(12));
         assert_eq!(call(json!({"action": "wait", "params": {"time": 1}})).params["seconds"], json!(1));
         assert_eq!(call(json!({"action": "js", "params": {"script": "1"}})).params["code"], json!("1"));
+        assert_eq!(call(json!({"action": "evaluate", "params": {"function": "() => 1"}})).params["code"], json!("(() => 1)()"));
+        assert_eq!(call(json!({"action": "wait_for_visual_change", "params": {"timeout": 5}})).params["timeout_seconds"], json!(5));
         // Our own names stay what they are.
         for (n, _) in BROWSER_ACTIONS {
             assert_eq!(call(json!({"action": n})).action, *n);

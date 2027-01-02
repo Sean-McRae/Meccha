@@ -191,7 +191,11 @@ impl Eyes {
             _ if crate::tools::browser::looks_only(&call) => {}
             _ => self.steps.push(format!("{}{:?}", call.action, call.params)),
         }
-        None
+        // A picture that comes with the action is one of the page after it.
+        let asked = call.params.get("shot").filter(|s| !s.is_null() && **s != false)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.steps.hash(&mut hasher);
+        Some(Spot { place: self.page.clone(), part: if *asked == true { String::new() } else { format!("clip={asked}") }, steps: hasher.finish() })
     }
 
     /// A picture put together here, as a file.
@@ -249,6 +253,55 @@ struct Seen {
     instead: Option<Block>,
 }
 
+/// Whether a text speaks of a picture file.
+pub fn names_a_picture(text: &str) -> bool {
+    [".png", ".jpg", ".jpeg", ".webp"].iter().any(|end| text.contains(end))
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> + '_ {
+    text.split(|c: char| c.is_whitespace() || "\"'`;|&()<>=,[]{}".contains(c)).map(|word| word.trim_end_matches(['.', ':'])).filter(|word| !word.is_empty())
+}
+
+/// The picture a command has just made, as Read shows it: whoever draws
+/// something looks at it next. It is named in the command or in what that
+/// `said`. Of several it is the agent's to choose which it wants to see.
+pub fn made(ctx: &ToolContext, command: &str, said: &str, dir: &Path, since: SystemTime) -> Option<ToolOutcome> {
+    if !ctx.runtime.provider.images_allowed() {
+        return None;
+    }
+    // The file system's clock runs some milliseconds behind.
+    let since = since.checked_sub(std::time::Duration::from_millis(50))?;
+    // Names are meant from the folder the command had gone to.
+    let mut folders = vec![dir.to_path_buf()];
+    let mut last = "";
+    for word in words(command) {
+        if last == "cd" && folders.len() < 8 {
+            let to = crate::config::resolve_user_path(word, &folders[folders.len() - 1]);
+            folders.push(to);
+        }
+        last = word;
+    }
+    let mut made: Vec<PathBuf> = Vec::new();
+    // What begins like `//host/` is an address on a page, and to Windows
+    // another computer, which nobody asked to be called.
+    let local = |word: &&str| names_a_picture(word) && !word.starts_with("//") && !word.starts_with("\\\\");
+    for word in words(command).chain(words(said)).filter(local).take(200) {
+        for folder in &folders {
+            let path = crate::config::resolve_user_path(word, folder);
+            let new = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|at| at >= since));
+            if new && !made.contains(&path) {
+                made.push(path);
+            }
+        }
+    }
+    let [one] = &made[..] else { return None };
+    let read = serde_json::json!({"file_path": one.to_string_lossy()});
+    if !matches!(ctx.permissions.check("Read", &read), crate::permissions::Decision::Allow) {
+        return None;
+    }
+    Some(crate::tools::fs_tools::read_file(ctx, &read)).filter(|seen| !seen.is_error && seen.image.is_some())
+}
+
 /// Follow a finished call. For a picture of the agent's own work, what is
 /// to be said about it goes to the result, and what to see beside it, if
 /// anything, comes back.
@@ -267,13 +320,17 @@ pub async fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &mut T
                     eyes.runs.remove(0);
                 }
             }
-            return None;
+            // The picture a command made is a look at that file.
+            if name != "Bash" || outcome.image.is_none() {
+                return None;
+            }
         }
         match name {
             "Browser" => {
                 let eyes = kept.eyes.entry(ctx.session_id.clone()).or_default();
                 eyes.browse(input).filter(|_| eyes.local)
             }
+            "Bash" => Some(Spot::default()),
             "Read" => Some(Spot { part: ["region", "zoom", "pages", "cells", "part", "from"].iter().filter(|k| !input[**k].is_null()).map(|k| format!("{k}={}", input[*k])).collect(), ..Spot::default() }),
             _ => None,
         }
@@ -710,6 +767,35 @@ mod tests {
             desk.call("Bash", json!({"command": "python3 render.py"}), None).await;
             let (said, row) = desk.read(name).await;
             assert!(row.is_some() && said.contains("this at the last look") == (x == 180), "{said}");
+        }
+    }
+
+    /// Whoever draws with a command sees what came of it, and what changed
+    /// in it the next time, without asking for it.
+    #[tokio::test]
+    async fn the_one_picture_a_command_made_comes_with_its_result() {
+        let desk = Desk::new(false);
+        let ctx = ToolContext { long_goes_on: true, ..desk.ctx.clone() };
+        std::fs::create_dir(desk.dir.path().join("out")).unwrap();
+        desk.put("first.png", &room(90, 100));
+        desk.put("second.png", &room(20, 100));
+        desk.put("old.png", &room(20, 100));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let run = async |command: &str| {
+            let input = json!({"command": command});
+            let mut outcome = crate::tools::execute_tool(&ctx, "Bash", &input).await;
+            after(&ctx, "Bash", &input, &mut outcome).await;
+            (outcome.output, outcome.image.is_some())
+        };
+        let (said, seen) = run("cd out && cat ../first.png > room.png && ls ../old.png").await;
+        assert!(seen && said.contains("out/room.png: PNG, 480x320 pixels"), "{said}");
+        // Named only in what it printed; and it is the same file as before.
+        let (said, seen) = run("n=room; cat second.png > out/$n.png; echo wrote out/$n.png.").await;
+        assert!(seen && said.contains("Since the last look at this"), "{said}");
+        // Of several it is the agent's to choose, and an old one is no news.
+        for command in ["cat first.png > a.png; cat first.png > b.png", "ls -la old.png"] {
+            let (said, seen) = run(command).await;
+            assert!(!seen && !said.contains("attached"), "{said}");
         }
     }
 

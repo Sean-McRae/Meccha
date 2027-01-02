@@ -163,6 +163,10 @@ fn score(l: &Line, near: &str, w: &Wanted) -> Option<u8> {
     if !name.is_empty() && name == w.bare || also.contains(&w.bare) {
         return Some(2);
     }
+    // A drawing seldom has a name that says what it is.
+    if l.role == "canvas" && (w.full == "canvas" || w.bare == "canvas") {
+        return Some(2);
+    }
     let all = |f: &dyn Fn(&str) -> bool| f(&name) || also.iter().any(|a| f(a));
     for q in [&w.full, &w.bare] {
         if all(&|n: &str| n.starts_with(q.as_str())) {
@@ -312,6 +316,9 @@ impl Drive<'_> {
         let mut found: Vec<&str> = Vec::new();
         for (word, slot) in slots {
             let Some(v) = call.params.shift_remove(*word) else { continue };
+            if call.params.get(*slot).and_then(as_index).is_some_and(|i| self.says_it_twice(i, &v, want)) {
+                continue;
+            }
             let index = self.now(&v, want).await?;
             if as_index(&v).is_none() {
                 found.push(slot);
@@ -328,6 +335,17 @@ impl Drive<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the words beside an index only say once more which control it
+    /// is: they hold its name, and no other fits them better.
+    fn says_it_twice(&self, index: u64, words: &Value, want: Want) -> bool {
+        let (Some(q), Some(line)) = (words.as_str(), self.seen(index).line) else { return false };
+        let parts = |s: &str| -> Vec<String> { low(s).split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_string).collect() };
+        let (name, said) = (parts(&line.name), parts(q));
+        let latest = self.inst.focused_target().and_then(|t| self.tab(&t).latest);
+        let another = latest.is_some_and(|v| matches!(v.pick(q, want), Picked::One(i) if i != index));
+        !another && !name.is_empty() && name.iter().all(|p| said.contains(p))
     }
 
     /// [`Self::meant`], and a description holds for the page as it is now, not
@@ -1064,11 +1082,16 @@ fn is_field(n: &EnhancedNode) -> bool {
         || n.attr("role").is_some_and(|r| matches!(r, "combobox" | "textbox" | "searchbox" | "checkbox" | "radio" | "switch" | "slider" | "spinbutton" | "listbox"))
 }
 
-/// `12`, `"12"`, `"[12]"`.
+/// `12`, `"12"`, `"[12]"`, and the whole line as the view prints it:
+/// `[12] button "Save"`.
 pub fn as_index(v: &Value) -> Option<u64> {
     match v {
         Value::Number(_) => v.as_u64(),
-        Value::String(s) => s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok(),
+        Value::String(s) => {
+            let s = s.trim();
+            let line = s.strip_prefix('[').and_then(|r| r.split_once(']')).filter(|(_, rest)| rest.contains(" \""));
+            line.map_or(s.trim_start_matches('[').trim_end_matches(']'), |(n, _)| n).parse().ok()
+        }
         _ => None,
     }
 }

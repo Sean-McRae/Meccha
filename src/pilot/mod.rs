@@ -79,12 +79,20 @@ const REFUSED_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// The canvases and videos on screen that are large enough to work in.
+const DRAWN_JS: &str = r#"[...document.querySelectorAll('canvas,video')].map((e) => [e.localName, e.getBoundingClientRect()])
+  .filter(([, r]) => r.width * r.height >= 2500 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight)
+  .sort(([, a], [, b]) => b.width * b.height - a.width * a.height).slice(0, 3)
+  .map(([n, r]) => `a ${n}, ${Math.round(r.width)} wide and ${Math.round(r.height)} high, its left top at x ${Math.round(r.left)}, y ${Math.round(r.top)}`)"#;
+
 /// Characters of a whole page (`state`) and of a page an action opened.
 const STATE_BUDGET: usize = 22_000;
 const PAGE_BUDGET: usize = 8_000;
 const CHANGE_BUDGET: usize = 4_000;
 /// How long an action that seems to do nothing is given to show an effect.
 const PATIENCE: Duration = Duration::from_millis(450);
+/// How long a page is waited for that says itself that it is at work.
+const AT_WORK: Duration = Duration::from_secs(3);
 
 /// Actions that act on the page: answered with what they changed.
 const ACTS: &[&str] = &[
@@ -154,6 +162,7 @@ pub fn handles(call: &Call) -> bool {
         || a == "batch"
         || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
         || call.params.contains_key("target")
+        || call.params.contains_key("shot")
 }
 
 /// A call this layer does not answer: what it holds down is remembered.
@@ -231,13 +240,7 @@ impl Outcome {
         if failed {
             body.insert("ok".into(), json!(false));
         }
-        // Said twice, or saying nothing.
-        if body.get("long_term_memory").is_some() && (body.contains_key("extracted_content") || body.contains_key("error")) {
-            body.shift_remove("long_term_memory");
-        }
-        for k in ["disabled", "no_change_since_last_action"] {
-            body.shift_remove(k);
-        }
+        once_in(&mut body);
         if let Some(Value::String(s)) = body.get_mut("extracted_content") {
             let plain = s.trim_start_matches(|c: char| !c.is_ascii() || c.is_whitespace());
             if !plain.is_empty() {
@@ -252,6 +255,25 @@ impl Outcome {
         let get = |k: &str| self.body.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { NO_REASON.into() })
     }
+}
+
+/// Without what an action's answer says twice, or says for nothing.
+fn once_in(body: &mut Map<String, Value>) {
+    if body.contains_key("long_term_memory") && (body.contains_key("extracted_content") || body.contains_key("error")) {
+        body.shift_remove("long_term_memory");
+    }
+    for k in ["disabled", "no_change_since_last_action"] {
+        body.shift_remove(k);
+    }
+}
+
+/// An answer that does not come from here, the same way; only an action's has
+/// these, and a true `no_change_since_last_action` says something.
+pub fn once(mut body: Value) -> Value {
+    if let Some(b) = body.as_object_mut().filter(|b| b.contains_key("extracted_content") && b.get("no_change_since_last_action") != Some(&json!(true))) {
+        once_in(b);
+    }
+    body
 }
 
 /// Answer `call`.
@@ -325,7 +347,8 @@ impl Drive<'_> {
     /// Capture the page and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
         for last in [false, false, true] {
-            match self.look_once(last).await {
+            // On the heap: it is large, and a part of nearly everything here.
+            match Box::pin(self.look_once(last)).await {
                 Ok(Some(seen)) => return Ok(seen),
                 Err(e) if last || !e.starts_with(UNREAD) => return Err(e),
                 _ => {}
@@ -394,13 +417,16 @@ impl Drive<'_> {
             }
         }
         let listens = json!({"expression": ABOUT_JS, "includeCommandLineAPI": true, "returnByValue": true});
-        let (tree, metrics, about, tabs, refused) = tokio::join!(
+        let pictures = v.pictures;
+        let (tree, metrics, about, tabs, refused, drawn) = tokio::join!(
             page.frame_tree(),
             page.send("Page.getLayoutMetrics", Value::Null),
             page.send("Runtime.evaluate", listens),
             self.inst.refresh_targets(),
-            page.evaluate(REFUSED_JS)
+            page.evaluate(REFUSED_JS),
+            async { if pictures { page.evaluate(DRAWN_JS).await.ok() } else { None } }
         );
+        v.drawn = drawn.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         if let Ok(Value::Array(said)) = refused {
             let said = said.iter().filter_map(Value::as_str).map(|s| Line { text: format!("not accepted: {s}"), ..Line::default() });
             v.lines.splice(0..0, said);
@@ -545,7 +571,7 @@ impl Drive<'_> {
         if v.lines.is_empty() {
             below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
         } else if v.pictures {
-            below.push_str("\n(there is a canvas or video: shot shows it)");
+            below.push_str(&format!("\n{}", v.drawings()));
         }
         below.push_str(&aim::unseen(&v.unread, false));
         if let Some(goes) = self.goes(&v, restless).await {
@@ -561,7 +587,7 @@ impl Drive<'_> {
             let held = chooser::Chooser::hold(&self.inst, &page).await;
             *self.chooser.lock().unwrap() = Some(held);
         }
-        let reply = self.acted(call).await;
+        let reply = Box::pin(self.acted(call)).await;
         let held = self.chooser.lock().unwrap().take();
         if let Some(held) = held {
             held.release().await;
@@ -580,6 +606,7 @@ impl Drive<'_> {
     /// An action, and what it did.
     async fn acted(&self, mut call: Call) -> Reply {
         let look = call.params.shift_remove("look").as_ref().is_none_or(on);
+        let shot = picture_wanted(&mut call).filter(on);
         let page = match self.focused().await {
             Ok(p) => p,
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
@@ -594,18 +621,18 @@ impl Drive<'_> {
         let plays = film::plays(self.state, &call);
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
-            "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
+            "batch" if call.params.get("film").is_some_and(on) => Box::pin(self.filmed(&call, &mut watch, &mut notes)).await,
             // A key held down moves something: what it did is the answer,
             // whichever way it was asked for.
             "key_hold" => {
                 let mut play = call.clone();
                 play.action = "batch".into();
                 play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
-                self.filmed(&play, &mut watch, &mut notes).await
+                Box::pin(self.filmed(&play, &mut watch, &mut notes)).await
             }
-            "batch" | "wait" if plays && !fast => self.held(&call, &mut watch, &mut notes).await,
-            "batch" => self.batch(&call, &mut watch, &mut notes).await,
-            _ => self.step(call.clone(), &mut notes).await,
+            "batch" | "wait" if plays && !fast => Box::pin(self.held(&call, &mut watch, &mut notes)).await,
+            "batch" => Box::pin(self.batch(&call, &mut watch, &mut notes)).await,
+            _ => Box::pin(self.step(call.clone(), &mut notes)).await,
         };
         self.state.ext::<Watched>().0.store(false, Ordering::Relaxed);
         let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
@@ -613,11 +640,32 @@ impl Drive<'_> {
             if self.asks_for_a_file() {
                 notes.push(ASKS.into());
             }
-            return self.reply(outcome, notes.join("\n"));
+            return Box::pin(self.pictured(shot, self.reply(outcome, notes.join("\n")))).await;
         }
         let below = self.after(&page, before, &mut watch, &outcome, notes).await;
         outcome.body.shift_remove("found");
-        self.reply(outcome, below)
+        Box::pin(self.pictured(shot, self.reply(outcome, below))).await
+    }
+
+    /// `reply` with a picture of the page as it is now, where one is wanted:
+    /// the whole view, or the part `shot` names as `clip` does.
+    async fn pictured(&self, shot: Option<Value>, mut reply: Reply) -> Reply {
+        let Some(part) = shot.filter(|_| reply.image_path.is_none()) else { return reply };
+        let mut params = Map::new();
+        if part.is_array() || part.as_str().is_some_and(|p| p.contains(',')) {
+            params.insert("clip".into(), part);
+        }
+        let o = self.send(&Call { action: "shot".into(), params, timeout: None }).await;
+        let said = |k: &str| o.body.get(k).and_then(Value::as_str);
+        match said("path").filter(|_| o.ok) {
+            Some(path) => {
+                let scale = said("coordinates").map_or(String::new(), |c| format!(" ({c})"));
+                reply.output.push_str(&format!("\npicture after it: {path}{scale}"));
+                reply.image_path = Some(path.into());
+            }
+            None => reply.output.push_str(&format!("\n(no picture: {})", o.text())),
+        }
+        reply
     }
 
     /// Resolve the target, then run the action (or this layer's better
@@ -692,14 +740,15 @@ impl Drive<'_> {
             return out.join("\n");
         }
         let held = hold::calm(self.state, page).await;
-        let out = self.settled(page, before, watch, outcome, notes).await;
+        // Aside: together these steps are more than a thread's stack holds.
+        let out = Box::pin(self.settled(page, before, watch, outcome, notes, held.is_some())).await;
         if let Some(h) = held {
             h.ease().await;
         }
         out
     }
 
-    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+    async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>, held: bool) -> String {
         let mut went_along = None;
         let from = Instant::now();
         // Where the work goes on in another tab, this one is not waited for.
@@ -729,8 +778,11 @@ impl Drive<'_> {
         if outcome.ok && same_tab && quiet(&looked, &before) && watch.linger(self.state, PATIENCE).await {
             looked = self.look().await;
         }
+        // One held still for the look comes to nothing meanwhile.
+        let worked = if outcome.ok && same_tab && !held { Box::pin(self.works_on(page, before.as_deref(), watch, &mut looked)).await } else { None };
         // What happened first: the notes can hold a whole page.
         let mut out = watch.facts(self.state).await;
+        out.extend(worked);
         if self.asks_for_a_file() {
             out.push(ASKS.into());
         }
@@ -769,6 +821,35 @@ impl Drive<'_> {
         }
         out.retain(|l| !l.is_empty());
         out.join("\n")
+    }
+
+    /// Where the page says itself that it is at work on what was done, the
+    /// answer is what it comes to. What it said meanwhile, or that it still
+    /// says so.
+    async fn works_on(&self, page: &Page, before: Option<&View>, watch: &mut Watch, looked: &mut Result<(Arc<View>, Map<String, Value>), String>) -> Option<String> {
+        let (hands, from) = (self.state.ext::<Hands>(), Instant::now());
+        let mut said: Option<String> = None;
+        loop {
+            let Some(now) = looked.as_ref().ok().and_then(|(v, _)| at_work(before, v)) else {
+                return said.map(|first| format!("(first, for {:.1} s: {first}, then what follows)", from.elapsed().as_secs_f64()));
+            };
+            let left = AT_WORK.saturating_sub(from.elapsed());
+            if hands.held() || watch.blocked(self.state) || page.is_closed() {
+                return None;
+            }
+            if left.is_zero() {
+                return Some(format!("({now} is still there after {} s; wait with \"gone\" ends when a text goes)", AT_WORK.as_secs()));
+            }
+            said.get_or_insert(now);
+            tokio::select! {
+                biased;
+                () = hands.until_held() => return None,
+                // In short turns: a change can come just before this listens.
+                _ = watch::change_within(page, left.min(PATIENCE)) => {}
+            }
+            watch.settle(self.state).await;
+            *looked = self.look().await;
+        }
     }
 
     /// A press that opened one tab leads there, whether it was aimed by name
@@ -944,10 +1025,49 @@ fn near(v: &View, text: &str) -> Option<String> {
     Some(format!("--- around it ---\n{}", part.show_from(at.saturating_sub(4) + 1, CHANGE_BUDGET)))
 }
 
+/// The picture an action is to come back with; of a batch, what any of its
+/// steps asks for, as it is at the end.
+fn picture_wanted(call: &mut Call) -> Option<Value> {
+    let mut wanted = call.params.shift_remove("shot");
+    for step in call.params.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        let inner = step.get_mut("params").and_then(Value::as_object_mut).and_then(|p| p.shift_remove("shot"));
+        wanted = step.shift_remove("shot").or(inner).or(wanted);
+    }
+    wanted
+}
+
+/// What came with an action and says, in any language, that the page is still
+/// at work on it: a short text that ends in dots, a locked button that does,
+/// or a part marked as busy.
+fn at_work(before: Option<&View>, now: &View) -> Option<String> {
+    // Many new lines are content, and content may be cut short with dots.
+    const FEW: usize = 4;
+    const SHORT: usize = 60;
+    // Where hands play in time, it goes on without waiting.
+    if now.takes_keys && now.pictures {
+        return None;
+    }
+    let new = match before.filter(|b| b.document == now.document) {
+        Some(b) => Change::between(b, now).lines,
+        None => now.lines.clone(),
+    };
+    let dots = |s: &str| (s.ends_with("...") || s.ends_with('…')) && s.chars().any(char::is_alphanumeric) && s.chars().count() <= SHORT;
+    let few = new.len() <= FEW;
+    let works = |l: &&Line| {
+        // What a control is, behind its name and value.
+        let state = l.text.rsplit('"').next().unwrap_or("");
+        match l.index {
+            Some(_) => state.contains(" busy") || state.contains(" disabled") && dots(l.name.trim_end()),
+            None => few && l.role.is_empty() && dots(l.text.trim_end()),
+        }
+    };
+    new.iter().find(works).map(|l| page::squash(&l.text))
+}
+
 /// What the agent is told about the page after an action.
 fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
     let whole = |why: &str| {
-        let pictures = if now.pictures { "\n(there is a canvas or video: shot shows it)" } else { "" };
+        let pictures = if now.pictures { format!("\n{}", now.drawings()) } else { String::new() };
         format!("--- {why}: {} {} ---\n{}{pictures}", page::cap(&now.title, 80), page::cap(&now.url, 160), now.show(PAGE_BUDGET))
     };
     let Some(b) = before else { return whole("page") };
@@ -979,7 +1099,7 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
         out.push_str(&format!("\n({} controls are now behind what is on top)", now.covered.len()));
     }
     if same && ok && (b.pages_above - now.pages_above).abs() <= 0.02 {
-        let drawn = if now.pictures { "; the page has a canvas or video, which shot shows" } else { "" };
+        let drawn = if now.pictures { format!(" {}", now.drawings()) } else { String::new() };
         out = format!("no visible change in the page's text or controls{drawn}\n{}", out.trim());
     }
     out.trim().to_string()

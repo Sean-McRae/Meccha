@@ -167,6 +167,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("LookUp", "look.originals", "words for searches of the web"),
     ("CodeMap", "focus", "ranks what the rules let into the map"),
     ("Board", "result", "a text"),
+    ("Browser", "shot", "whether a picture of the page comes too, or of which part"),
     ("Talk", "to", "somebody"),
     ("Tell", "to", "somebody"),
     ("Monitor", "socket", "a connection"),

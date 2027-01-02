@@ -12,7 +12,7 @@ import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
 import { eachOnce, folderKey, mergeEntries, shortTime } from './chat-list.js';
 import { folderName, goToSession, hiddenSessions } from './chat-actions.js';
-import { sessionsIn, worksElsewhere } from './sessions.js';
+import { allSessionsIn, linkedSessions, worksElsewhere } from './sessions.js';
 import { firstName, greeting, startingPoints } from './composer/words.js';
 
 const git = new Map(); // folder -> the last answer, so nothing flickers on the way back
@@ -97,7 +97,7 @@ export function installHome() {
   let drawnRecent = '';
   const drawRecent = () => {
     if (currentChat()) return;
-    const entries = mergeEntries(chatsIn(path()).filter((c) => c.messages.length && !c.incognito), sessionsIn(path()), path(), hiddenSessions()).slice(0, 3);
+    const entries = mergeEntries(chatsIn(path()).filter((c) => c.messages.length && !c.incognito), allSessionsIn(path()), path(), [...hiddenSessions(), ...linkedSessions()], 3);
     const rows = entries.map((e) => {
       const { chat, session } = e;
       const works = !!chat && isRunning(chat.id);

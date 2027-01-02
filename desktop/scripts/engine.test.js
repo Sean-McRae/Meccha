@@ -906,6 +906,37 @@ test('only changed chats are sent to be saved', async () => {
   assert.ok('c3' in store.changes().chats, 'brought back: sent again');
 });
 
+test('a long chat is written out with pauses, and nothing is lost when the window closes in one', async () => {
+  const { store } = await parts;
+  const long = { id: 'long', workspace: '/a', title: 'A "long" one', updatedAt: 5, queue: [], messages: [
+    { role: 'user', id: 'u', text: 'Go', attachments: [] },
+    { role: 'assistant', done: true, notes: [], blocks: Array.from({ length: 45 }, (_, i) => ({ type: 'text', text: `part ${i}\n` })) },
+    { role: 'assistant', done: true, notes: [], blocks: [] },
+  ] };
+  stored = JSON.stringify({ workspaces: [{ path: '/a' }], activeWorkspace: '/a', activeChat: { '/a': 'long' }, chats: { long } });
+  await store.loadState();
+  stored = null;
+  const chat = store.state.chats.long;
+  const { asks, live, words, ...kept } = chat;
+  store.persist('long');
+  assert.deepStrictEqual(JSON.parse(store.changes().chats.long), JSON.parse(JSON.stringify(kept)));
+  // Each look at the clock is later by more than a pause is long.
+  const real = performance.now;
+  let clock = real.call(performance);
+  performance.now = () => (clock += 10);
+  try {
+    const before = saves.length;
+    store.persist('long');
+    await new Promise((done) => setTimeout(done, 352));
+    assert.strictEqual(saves.length, before, 'it is still being written out');
+    assert.ok('long' in store.changes().chats, 'closing now saves it whole');
+    for (let i = 0; i < 100 && saves.length === before; i += 1) await new Promise((done) => setTimeout(done, 5));
+    assert.deepStrictEqual(JSON.parse(saves.at(-1).chats.long).messages, chat.messages);
+  } finally {
+    performance.now = real;
+  }
+});
+
 test('notices say what the person would come back for', async () => {
   const { noticeFor, noticeForAsk, plain } = await import('../renderer/js/notify.js');
   const chat = { title: 'Fix dates' };

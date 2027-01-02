@@ -377,7 +377,7 @@ pub fn build_request(kind: BackendKind, search: &SearchQuery, cfg: &ResearchConf
         }
         BackendKind::Exa => match &cfg.exa_key {
             Some(key) => {
-                let mut body = json!({"query": search.text, "numResults": 10, "contents": {"text": {"maxCharacters": 400}}});
+                let mut body = json!({"query": search.text, "numResults": 10, "contents": {"text": {"maxCharacters": 2_000}}});
                 if !search.allowed.is_empty() {
                     body["includeDomains"] = json!(search.allowed);
                 }
@@ -678,10 +678,13 @@ fn parse_mwmbl(body: &str) -> Vec<SearchHit> {
 const MAX_EXCERPT: usize = 4_000;
 
 fn hit(title: &str, url: &str, snippet: &str, date: Option<String>) -> SearchHit {
+    // The line under a table's head says nothing and takes the room of a row.
+    let ruling = |l: &&str| l.contains("---") && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t' | '\r'));
+    let snippet: String = snippet.lines().filter(|l| !ruling(l)).collect::<Vec<_>>().join("\n");
     SearchHit {
         title: shorten(title, 200),
         url: url.trim().to_string(),
-        snippet: shorten(snippet, MAX_EXCERPT),
+        snippet: shorten(&snippet, MAX_EXCERPT),
         date: date.filter(|d| !d.is_empty()),
         backend: String::new(),
         position: 0,

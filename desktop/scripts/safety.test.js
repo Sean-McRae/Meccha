@@ -229,11 +229,19 @@ test('Mac packages are shown, ~ is the home folder', async () => {
 const stateFile = path.join(user, 'desktop-state.json');
 const update = (n) => ({ base: '{"version":2,"workspaces":[]}', ids: ['a'], chats: { a: JSON.stringify({ n }) } });
 const saved = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).chats.a.n;
+// A slow disk takes its time, and is written to less often for it.
+const until = async (holds, ms = 30000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await wait(20)) {
+    try {
+      if (holds()) return;
+    } catch { /* nothing there yet */ }
+  }
+};
 const states = () => sent.filter(([channel]) => channel === 'store:state').map(([, payload]) => payload);
 
 test('a write that failed is told, tried again, and made at the latest when quitting', async () => {
   store.save(update(1));
-  await wait(300);
+  await until(() => saved() === 1);
   assert.strictEqual(saved(), 1);
   const real = fs.renameSync;
   let locked = true;
@@ -243,18 +251,18 @@ test('a write that failed is told, tried again, and made at the latest when quit
   };
   try {
     store.save(update(2));
-    await wait(1900);
+    await until(() => states().length);
     assert.strictEqual(saved(), 1);
     assert.strictEqual(states().length, 1, 'told, once');
     assert.match(states()[0].error, /EPERM.*keeps trying/);
     assert.strictEqual(store.flushNow(), false);
     locked = false;
-    await wait(4500);
+    await until(() => saved() === 2 && states().length === 2);
     assert.strictEqual(saved(), 2, 'without another change');
     assert.deepStrictEqual(states().pop(), { ok: true });
     locked = true;
     store.save(update(3));
-    await wait(1900);
+    await until(() => states().length === 3);
     locked = false;
     assert.strictEqual(store.flushNow(), true);
     assert.strictEqual(saved(), 3);
@@ -278,7 +286,7 @@ test('each write is on the disk before it takes the old one\'s place', async () 
     store.save(update(4));
     store.flushNow();
     store.save(update(5));
-    await wait(1900);
+    await until(() => saved() === 5);
     assert.strictEqual(saved(), 5);
   } finally {
     fs.renameSync = real.rename;

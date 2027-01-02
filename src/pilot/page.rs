@@ -125,6 +125,8 @@ pub struct View {
     pub cells: Vec<Line>,
     /// There is a canvas or video: what it shows is not in the lines.
     pub pictures: bool,
+    /// Where the largest of them are, as a click takes places.
+    pub drawn: Vec<String>,
     /// What is on the page and not in the lines, each with why.
     pub unread: Vec<String>,
 }
@@ -290,10 +292,12 @@ impl Render<'_> {
                 }
                 "label" => "label".into(),
                 "iframe" | "frame" => "iframe".into(),
+                "canvas" => "canvas".into(),
                 _ => "clickable".into(),
             },
             "LabelText" => "label".into(),
             "Iframe" | "IframePresentational" => "iframe".into(),
+            "Canvas" => "canvas".into(),
             "DisclosureTriangle" => "summary".into(),
             "image" | "img" => "image".into(),
             // What the AX tree calls a container that is listed because it
@@ -750,6 +754,12 @@ impl View {
         }
     }
 
+    /// What is only drawn, and how it is seen.
+    pub fn drawings(&self) -> String {
+        let what = if self.drawn.is_empty() { "there is a canvas or video".to_string() } else { self.drawn.join("; ") };
+        format!("({what}: shot shows it, and \"shot\":true in the params of an action shows with its answer what it drew)")
+    }
+
     pub fn line(&self, index: u64) -> Option<&Line> {
         self.controls().find(|l| l.index == Some(index))
     }
@@ -846,7 +856,7 @@ fn tail_lines(tail: &str) -> Vec<Line> {
                 (Some(r), _) => r,
                 (_, "a") => "link",
                 (_, "input" | "textarea") => "textbox",
-                (_, t @ ("button" | "select" | "summary")) => t,
+                (_, t @ ("button" | "select" | "summary" | "canvas")) => t,
                 _ => "clickable",
             };
             let name = squash(&c[5]);

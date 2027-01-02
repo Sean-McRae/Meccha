@@ -592,6 +592,55 @@ fn show_lines(ctx: &ToolContext, path: &Path, bytes: &[u8], before: usize, total
     ToolOutcome::ok(out)
 }
 
+/// What commands were given and what they printed, as the model has it, the
+/// newest last. A file whose text stands in there it has read, however it was
+/// shown: by `cat`, in a loop over a folder, or as what it wrote itself.
+#[derive(Default)]
+pub struct Shown(std::collections::VecDeque<String>);
+
+/// So many commands are kept.
+const SHOWN: usize = 100;
+/// A shorter text may stand anywhere by chance: then its file is named too.
+const TELLING: usize = 40;
+
+impl Shown {
+    pub fn note(&mut self, text: String) {
+        self.0.push_back(text);
+        if self.0.len() > SHOWN {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether all of `content`, which is in `path` now, was shown.
+    fn holds(&self, path: &Path, content: &str) -> bool {
+        let content = content.trim();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        content.is_empty() || self.0.iter().any(|text| text.contains(content) && (content.len() >= TELLING || text.contains(&name)))
+    }
+}
+
+/// Nobody writes over what they have not seen. What the model was shown in
+/// another way than by Read counts; the rest is shown to it now, so that it
+/// need not ask for it before it writes again.
+fn not_seen(ctx: &ToolContext, path: &Path, input: &Value) -> Option<ToolOutcome> {
+    if !path.exists() || ctx.state.read_files.lock().unwrap().contains(path) {
+        return None;
+    }
+    let text = fs::metadata(path).ok().filter(|m| m.len() <= MAX_READ_BYTES).and_then(|_| fs::read_to_string(path).ok());
+    if text.as_deref().is_some_and(|text| ctx.state.shown.lock().unwrap().holds(path, text)) {
+        return None;
+    }
+    let refused = format!("File '{}' already exists and you have not read it since Meccha was started.", rel_display(&ctx.cwd, path));
+    if text.is_some() {
+        let now = read_file(ctx, input);
+        if !now.is_error && now.image.is_none() {
+            return Some(ToolOutcome::err(format!("{refused} Nothing was written. This is in it now; if yours is still what it should be, Write it again.\n{}", now.output)));
+        }
+        ctx.state.read_files.lock().unwrap().remove(path);
+    }
+    Some(ToolOutcome::err(format!("{refused} Read it first, then Write.")))
+}
+
 pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let path = match path_arg(ctx, input, "file_path") {
         Ok(p) => p,
@@ -606,11 +655,8 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
         return outcome;
     }
-    if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
-        return ToolOutcome::err(format!(
-            "File '{}' already exists and you have not read it since Meccha was started. Read it first, then Write.",
-            rel_display(&ctx.cwd, &path)
-        ));
+    if let Some(refused) = not_seen(ctx, &path, input) {
+        return refused;
     }
     if let Some(parent) = path.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
@@ -1747,6 +1793,36 @@ mod tests {
         assert!(regex.is_error && regex.output.contains("Escape special characters"), "{}", regex.output);
         let kind = execute_tool(&ctx, "Grep", &json!({"pattern": "x", "type": "rustlang"})).await;
         assert!(kind.output.contains("Use one of rust"), "{}", kind.output);
+    }
+
+    /// What a command showed needs no Read before it is written anew, and
+    /// what was not seen comes with the refusal.
+    #[tokio::test]
+    async fn a_file_shown_by_a_command_may_be_written_over_and_an_unseen_one_is_shown() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let old = |name: &str| format!("export const {name} = (a, b) => a + b; // the {name} of both\n");
+        for name in ["one", "two", "three"] {
+            std::fs::write(dir.path().join(format!("src/{name}.js")), old(name)).unwrap();
+        }
+        let write = |file: &str| json!({"file_path": file, "content": "export const it = 1;\n"});
+        execute_tool(&ctx, "Bash", &json!({"command": "for f in src/one.js src/two.js; do echo \"== $f\"; cat $f; done"})).await;
+        let seen = execute_tool(&ctx, "Write", &write("src/one.js")).await;
+        assert!(!seen.is_error && seen.output.starts_with("Overwrote src/one.js"), "{}", seen.output);
+        // Somebody changed it since it was shown.
+        std::fs::write(dir.path().join("src/two.js"), old("two") + "// and more\n").unwrap();
+        for (file, holds) in [("src/two.js", "// and more"), ("src/three.js", "the three of both")] {
+            let refused = execute_tool(&ctx, "Write", &write(file)).await;
+            assert!(refused.is_error && refused.output.contains(holds), "{}", refused.output);
+            assert!(std::fs::read_to_string(dir.path().join(file)).unwrap().contains(holds), "nothing was written");
+            let again = execute_tool(&ctx, "Write", &write(file)).await;
+            assert!(!again.is_error, "{}", again.output);
+        }
+        // A word that stands everywhere is no sign that the file was seen.
+        std::fs::write(dir.path().join("count.txt"), "1\n").unwrap();
+        assert!(execute_tool(&ctx, "Write", &json!({"file_path": "count.txt", "content": "2\n"})).await.is_error);
     }
 
     #[tokio::test]

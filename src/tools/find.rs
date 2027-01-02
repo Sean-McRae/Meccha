@@ -395,7 +395,10 @@ pub fn named(ctx: &ToolContext, names: &str) -> Option<String> {
     let mut out = String::new();
     let mut loaded = Vec::new();
     for def in catalog(ctx).iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(&d.name))) {
-        ctx.state.loaded_tools.lock().unwrap().insert(def.name.clone());
+        let new = ctx.state.loaded_tools.lock().unwrap().insert(def.name.clone());
+        if new && def.name == super::browser::TOOL_NAME {
+            super::browser::comes(ctx);
+        }
         out.push_str(&tool_whole(def));
         out.push('\n');
         loaded.push(def.name.clone());

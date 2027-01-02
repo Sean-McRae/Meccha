@@ -84,9 +84,9 @@ test('the model: pinned apart, closed folders keep their count, folders taken of
   );
   const model = listModel({ workspaces: [{ path: '/a' }, { path: '/b', collapsed: true }], chats, sessionsIn: () => [], removed: ['/gone'] });
   assert.deepEqual(model.pinned.map((e) => e.id), ['p1', 'p2']);
-  assert.deepEqual(model.folders[0].entries.map((e) => e.id), ['a2', 'a1']);
+  assert.deepEqual(model.folders[0].shown.map((e) => e.id), ['a2', 'a1']);
   assert.equal(model.folders[1].open, false);
-  assert.equal(model.folders[1].entries.length, 1);
+  assert.equal(model.folders[1].count, 1);
   assert.deepEqual(chatOrder(model), ['p1', 'p2', 'a2', 'a1']);
 });
 
@@ -107,7 +107,7 @@ test('folders nobody opened here stand below, whoever wrote their name how', asy
     sessionFolders: ['/private/tmp/atlas'],
   });
   assert.equal(twice.folders.length + twice.others.length, 1);
-  assert.equal(twice.folders[0].entries.length, 3);
+  assert.equal(twice.folders[0].count, 3);
   nameFolders();
   assert.notEqual(folderKey('/tmp/atlas'), folderKey('/private/tmp/atlas'));
   const sessions = { [folderKey('C:\\code\\atlas')]: [{ id: 's1', title: 'a', updated_at: '2026-03-01T10:00:00Z' }], '/old': [{ id: 's2', title: 'b', updated_at: '2026-01-01T10:00:00Z' }], '/new': [{ id: 's3', title: 'c', updated_at: '2026-02-01T10:00:00Z' }], '/gone': [{ id: 's4', title: 'd' }], '/hid': [{ id: 's5', title: 'e' }] };
@@ -119,8 +119,8 @@ test('folders nobody opened here stand below, whoever wrote their name how', asy
     removed: ['/gone/'],
     hidden: ['s5'],
   });
-  assert.deepEqual(model.folders.map((f) => f.entries.map((e) => e.id)), [['s1']]);
-  assert.deepEqual(model.others.map((f) => [f.ws.path, f.open, f.entries.map((e) => e.id)]), [['/new', false, ['s3']], ['/old', false, ['s2', 'k']]]);
+  assert.deepEqual(model.folders.map((f) => f.shown.map((e) => e.id)), [['s1']]);
+  assert.deepEqual(model.others.map((f) => [f.ws.path, f.open, f.shown.map((e) => e.id)]), [['/new', false, ['s3']], ['/old', false, ['s2', 'k']]]);
 });
 
 test('next and previous go round', async () => {
@@ -138,4 +138,18 @@ test('a dragged folder lands where the line was', async () => {
   assert.deepEqual(moveItem(['a', 'b', 'c'], 2, 0), ['c', 'a', 'b']);
   assert.deepEqual(moveItem(['a', 'b', 'c'], 0, 2), ['b', 'a', 'c']);
   assert.deepEqual(moveItem(['a', 'b', 'c'], 1, 1), ['a', 'b', 'c']);
+});
+
+test('a folder with tens of thousands of saved chats is sorted once, not whenever the list is drawn', async () => {
+  const { listModel } = await load();
+  let read = 0;
+  const many = Array.from({ length: 30000 }, (_, i) => ({ id: `s${i}`, title: `s${i}`, get updated_at() { read += 1; return new Date(NOW - i * 1000).toISOString(); } }));
+  const draw = (hidden, chats = {}) => listModel({ workspaces: [{ path: '/a' }], chats, sessionsIn: () => many, hidden, currentId: 'old' });
+  const first = draw(['s0', 's2', 'elsewhere']).folders[0];
+  assert.deepEqual(first.shown.map((e) => e.id), ['s1', 's3', 's4', 's5', 's6']);
+  assert.deepEqual([first.count, first.more], [29998, 29993]);
+  const before = read;
+  const next = draw([], { a: chat('a', NOW), old: chat('old', 1) }).folders[0];
+  assert.deepEqual(next.shown.map((e) => e.id), ['a', 's0', 's1', 's2', 's3', 'old'], 'the open one is there, however old');
+  assert.deepEqual([next.count, next.more, read], [30002, 29996, before]);
 });

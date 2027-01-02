@@ -198,6 +198,17 @@ test('texts and work alternate; empty text and hidden thoughts do not split work
   assert.deepEqual(transcript.segments(blocks, { thinking: false }).map((s) => (s.type === 'work' ? s.blocks.length : 'text')), [2, 'text']);
 });
 
+test('the end of a reply is cut into the same parts as the whole of it', () => {
+  const text = (words) => ({ type: 'text', text: words });
+  const call = (path) => tool('Read', { file_path: path });
+  const blocks = [text('One.'), call('a'), text('OK'), { type: 'thinking', text: 'So' }, call('b'), text('Two.'), { ...text('Tw'), live: true }, call('c'), { type: 'user', text: 'And?' }, text('Three.')];
+  const all = transcript.segments(blocks);
+  all.forEach((part, i) => {
+    const from = blocks.lastIndexOf(part.block || part.blocks[0]);
+    assert.deepEqual(transcript.segments(blocks, {}, from), all.slice(i), `from part ${i}`);
+  });
+});
+
 test('text is revealed steadily and always arrives', () => {
   let left = 400;
   let frames = 0;

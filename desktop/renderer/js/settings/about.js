@@ -1,7 +1,7 @@
 import { state, appInfo } from '../state.js';
 import { update, advanceUpdate, checkForUpdates } from '../updates.js';
 import { shortTime } from '../chat-list.js';
-import { foxMark } from '../brand.js';
+import { logoMark } from '../logo.js';
 import { readProvider } from '../provider-form.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
@@ -108,7 +108,7 @@ export default {
     }, 'Copy');
     const link = (text, url) => h('button.btn.sm.quiet', { type: 'button', onclick: () => window.meccha.openExternal(url) }, text, icon('external-link', 14));
     return [
-      h('div.about-head', foxMark(56), h('div', h('div.about-name', 'Meccha'), versions)),
+      h('div.about-head', logoMark(56), h('div', h('div.about-name', 'Meccha'), versions)),
       line,
       h('div.about-links', link('Release notes', update.url || RELEASES), link('Report a problem', RELEASES.replace(/releases$/, 'issues'))),
       section('Your data',

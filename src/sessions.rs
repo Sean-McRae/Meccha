@@ -324,39 +324,62 @@ pub fn session_file(cwd: &Path, id: &str) -> PathBuf {
     project_sessions_dir(cwd).join(format!("{id}.jsonl"))
 }
 
-/// Visit each line of a log, trimmed, with its index. Lines are read into one
-/// reused buffer; a line that is not UTF-8 is skipped.
-fn for_each_line(path: &Path, mut visit: impl FnMut(usize, &str)) -> Result<()> {
-    use std::io::BufRead as _;
-    let file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
+/// Visit each line of a log, trimmed, with where it begins. Lines are read
+/// into one reused buffer; a line that is not UTF-8 is skipped.
+fn for_each_line(path: &Path, visit: impl FnMut(u64, &str)) -> Result<()> {
+    for_each_line_from(path, 0, visit)
+}
+
+/// The same from the line on that begins at `from`.
+fn for_each_line_from(path: &Path, from: u64, mut visit: impl FnMut(u64, &str)) -> Result<()> {
+    use std::io::{BufRead as _, Seek as _};
+    let mut file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
+    file.seek(std::io::SeekFrom::Start(from)).with_context(|| format!("reading session {}", path.display()))?;
     let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
     let mut buf = Vec::new();
-    let mut index = 0usize;
+    let mut at = from;
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+        let Ok(read @ 1..) = reader.read_until(b'\n', &mut buf) else { break };
         if let Ok(line) = std::str::from_utf8(&buf) {
-            visit(index, line.trim());
+            visit(at, line.trim());
         }
-        index += 1;
+        at += read as u64;
     }
     Ok(())
 }
 
-/// Index of the last snapshot line of a log: the history it holds replaced
-/// every message before it.
-fn last_snapshot_line(path: &Path) -> Result<Option<usize>> {
+/// Where the last snapshot line of a log begins: the history it holds
+/// replaced every message before it.
+fn last_snapshot_line(path: &Path) -> Result<Option<u64>> {
     let mut last = None;
-    for_each_line(path, |index, line| {
+    for_each_line(path, |at, line| {
         if line.starts_with(SNAPSHOT_PREFIX) {
-            last = Some(index);
+            last = Some(at);
         }
     })?;
     Ok(last)
+}
+
+/// What a log says of its session beside the conversation.
+#[derive(Clone, Default)]
+struct About {
+    meta: Option<SessionMeta>,
+    title: Option<String>,
+    summary: Option<String>,
+}
+
+impl About {
+    fn note(&mut self, record: SessionRecord) {
+        match record {
+            SessionRecord::Meta { meta } => {
+                self.meta.get_or_insert(meta);
+            }
+            SessionRecord::Title { title } => self.title = Some(title),
+            SessionRecord::Summary { summary } => self.summary = Some(summary),
+            _ => {}
+        }
+    }
 }
 
 /// The last is how many of the messages the log itself holds.
@@ -365,54 +388,55 @@ type ParsedSession = (SessionMeta, Vec<Message>, Option<String>, Option<String>,
 /// Stream a session log line by line: memory holds one line plus the live
 /// history (a compaction snapshot resets it), never the whole file. Messages
 /// a later snapshot replaced are never parsed, so loading a long-running
-/// session costs its live history, not its whole log.
+/// session costs its live history, not its whole log: what stands before the
+/// last snapshot is gone through once, for the lines about the session.
 fn parse_records(path: &Path) -> Result<ParsedSession> {
-    if let Some(snapshot) = last_snapshot_line(path)? {
-        if let Some(parsed) = parse_records_from(path, Some(snapshot))? {
+    let (mut about, mut before) = (About::default(), About::default());
+    let mut last = None;
+    for_each_line(path, |at, line| {
+        if line.starts_with(SNAPSHOT_PREFIX) {
+            last = Some(at);
+            // All that was found until here stands before it.
+            before = about.clone();
+        } else if !OF_THE_WORK.iter().any(|kind| line.starts_with(kind)) {
+            if let Ok(record) = serde_json::from_str(line) {
+                about.note(record);
+            }
+        }
+    })?;
+    if let Some(snapshot) = last {
+        if let Some(parsed) = parse_records_from(path, Some(snapshot), before)? {
             return Ok(parsed);
         }
         // That snapshot is unreadable (cut off when the process died):
         // read the log in full, so the snapshot before it still counts.
     }
-    Ok(parse_records_from(path, None)?.expect("a full parse never stops early"))
+    Ok(parse_records_from(path, None, About::default())?.expect("a full parse never stops early"))
 }
 
-/// Parse a session log, skipping the message and snapshot lines before line
-/// `skip_to` (a snapshot). `None` when that snapshot does not parse.
-fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<ParsedSession>> {
-    let mut meta: Option<SessionMeta> = None;
+/// Parse a session log from the snapshot on that begins at `snapshot`, or all
+/// of it. `about` is what stands before. `None` when that snapshot does not
+/// parse.
+fn parse_records_from(path: &Path, snapshot: Option<u64>, mut about: About) -> Result<Option<ParsedSession>> {
     let mut messages = Vec::new();
-    let mut title: Option<String> = None;
-    let mut summary: Option<String> = None;
     let mut snapshot_unreadable = false;
     let mut unfinished = Unfinished::default();
-    for_each_line(path, |index, line| {
+    for_each_line_from(path, snapshot.unwrap_or(0), |at, line| {
         if line.is_empty() || snapshot_unreadable {
-            return;
-        }
-        let replaced = skip_to.is_some_and(|at| index < at);
-        if replaced && (line.starts_with(MESSAGE_PREFIX) || line.starts_with(SNAPSHOT_PREFIX)) {
             return;
         }
         let record: SessionRecord = match serde_json::from_str(line) {
             Ok(record) => record,
             Err(_) => {
-                snapshot_unreadable = skip_to == Some(index);
+                snapshot_unreadable = snapshot == Some(at);
                 return;
             }
         };
         match record {
-            SessionRecord::Meta { meta: m } => {
-                if meta.is_none() {
-                    meta = Some(m);
-                }
-            }
             SessionRecord::Message { mut message, .. } => {
                 unfinished.settle(&mut messages, Some(&mut message));
                 messages.push(message);
             }
-            SessionRecord::Title { title: t } => title = Some(t),
-            SessionRecord::Summary { summary: s } => summary = Some(s),
             SessionRecord::Snapshot { messages: snapshot } => {
                 unfinished = Unfinished::default();
                 messages = snapshot;
@@ -421,12 +445,14 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
                 unfinished = Unfinished::default();
                 messages.clear();
             }
+            beside @ (SessionRecord::Meta { .. } | SessionRecord::Title { .. } | SessionRecord::Summary { .. }) => about.note(beside),
             loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. } | SessionRecord::Begun { .. }) => unfinished.note(loose),
         }
     })?;
     if snapshot_unreadable {
         return Ok(None);
     }
+    let About { meta, title, summary } = about;
     let mut meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     if let Some(t) = &title {
         meta.title = Some(t.clone());
@@ -589,12 +615,12 @@ fn record_line(record: &SessionRecord) -> Result<String> {
 /// The live history in a message log (streamed; a snapshot resets it), with
 /// calls that never got a result closed.
 pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
-    let read = |skip_to: Option<usize>| -> Result<Option<Vec<Message>>> {
+    let read = |snapshot: Option<u64>| -> Result<Option<Vec<Message>>> {
         let mut messages = Vec::new();
         let mut unfinished = Unfinished::default();
         let mut snapshot_unreadable = false;
-        for_each_line(path, |index, line| {
-            if snapshot_unreadable || (skip_to.is_some_and(|at| index < at) && (line.starts_with(MESSAGE_PREFIX) || line.starts_with(SNAPSHOT_PREFIX))) {
+        for_each_line_from(path, snapshot.unwrap_or(0), |at, line| {
+            if snapshot_unreadable {
                 return;
             }
             match serde_json::from_str::<SessionRecord>(line) {
@@ -607,7 +633,7 @@ pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
                     messages = snapshot;
                 }
                 Ok(other) => unfinished.note(other),
-                Err(_) => snapshot_unreadable = skip_to == Some(index),
+                Err(_) => snapshot_unreadable = snapshot == Some(at),
             }
         })?;
         unfinished.settle(&mut messages, None);
@@ -642,6 +668,8 @@ struct SessionScan {
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
 const SNAPSHOT_PREFIX: &str = "{\"type\":\"snapshot\"";
 const CLEARED_PREFIX: &str = "{\"type\":\"cleared\"";
+/// Lines that say nothing of the session itself.
+const OF_THE_WORK: &[&str] = &[MESSAGE_PREFIX, "{\"type\":\"result\"", "{\"type\":\"piece\"", "{\"type\":\"begun\""];
 
 fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut meta: Option<SessionMeta> = None;
@@ -862,15 +890,12 @@ impl SessionStore {
         // Newest first; only the chosen session is fully loaded.
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, path) in candidates {
-            let cleared = match scan_session(&path) {
-                Ok(scan) if scan.message_count > 0 => scan.cleared,
-                _ => continue,
-            };
             held::reads(&path);
             let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
-            if messages.is_empty() && !cleared {
+            // Nothing was ever said in it, unless it was cleared.
+            if messages.is_empty() && !scan_session(&path).is_ok_and(|scan| scan.cleared && scan.message_count > 0) {
                 continue;
             }
             return Ok(Some(Self::loaded(meta, path, messages, logged)));

@@ -138,15 +138,41 @@ const unsaved = () => ({ asks: [], live: noLive(), words: [] });
 export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, brain: null, trust: null, needs: 0, listening: [], watching: [], recording: [], camera: null });
 /** An incognito chat is nowhere but in this window: not in the file, and closed with the app. */
 export const keptChats = (chats) => Object.entries(chats).filter(([, chat]) => !chat.incognito);
-const saved = ({ asks, live, run, words, ...chat }) => JSON.stringify(chat);
+
+const AT_A_TIME = 20; // blocks of a reply
+
+/** A chat as JSON, in pieces: a long one has tens of megabytes. */
+function* inPieces({ asks, live, run, words, messages, ...chat }) {
+  const open = (fields, list) => JSON.stringify({ ...fields, [list]: [] }).slice(0, -2);
+  yield open(chat, 'messages');
+  for (const [i, msg] of [...messages].entries()) {
+    const comma = i ? ',' : '';
+    if (!Array.isArray(msg.blocks)) {
+      yield comma + JSON.stringify(msg);
+      continue;
+    }
+    const { blocks, ...its } = msg;
+    yield comma + open(its, 'blocks');
+    const all = [...blocks];
+    for (let at = 0; at < all.length; at += AT_A_TIME) yield (at ? ',' : '') + JSON.stringify(all.slice(at, at + AT_A_TIME)).slice(1, -1);
+    yield ']}';
+  }
+  yield ']}';
+}
 
 export async function loadState({ fresh = false } = {}) {
   let from = null;
   let here = false; // the main process already has these chats
   if (!fresh) {
+    const read = async () => {
+      const got = await window.meccha.storeLoad();
+      const as = typeof got === 'string' ? JSON.parse(got) : got;
+      if (as && (typeof as !== 'object' || Array.isArray(as))) throw new Error('This is not what was saved.');
+      return as;
+    };
     try {
-      from = await window.meccha.storeLoad();
-      if (typeof from === 'string') from = JSON.parse(from);
+      // A damaged file has been put aside by the second time: then come the preferences.
+      from = await read().catch(read);
       here = !!from;
     } catch {}
     if (!from) {
@@ -176,25 +202,58 @@ let lastError = '';
 
 const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).map((q) => q.id), JSON.stringify(c.draftFiles || []), c.pinnedAt, c.workspace, JSON.stringify(c.settings || null)].join('\u0001');
 
-/** { base, ids, chats } with the chats that changed since the last call. */
-export function changes() {
+/** { base, ids, changed }: everything but the chats, their ids, and those chats that changed since the last call. */
+function toSave() {
   const { chats, ...rest } = state;
   const kept = keptChats(chats);
   const stays = ([, id]) => !(chats[id] || {}).incognito;
   rest.activeChat = Object.fromEntries(Object.entries(rest.activeChat).filter(stays));
   rest.places = Object.fromEntries(Object.entries(rest.places).filter(([id]) => stays([0, id])));
   const open = currentChat();
-  const sent = {};
+  const changed = [];
   for (const [id, chat] of kept) {
     const stamp = stampOf(chat);
     if (stamps.get(id) === stamp && !touched.has(id) && (light || chat !== open)) continue;
-    sent[id] = saved(chat);
+    changed.push(chat);
     stamps.set(id, stamp);
   }
   touched.clear();
   light = true;
   for (const id of stamps.keys()) if (!chats[id]) stamps.delete(id);
-  return { base: JSON.stringify(rest), ids: kept.map(([id]) => id), chats: sent };
+  return { base: JSON.stringify(rest), ids: kept.map(([id]) => id), changed };
+}
+
+/** { base, ids, chats } with the chats that changed since the last call, at once. */
+export function changes() {
+  for (const id of unsent) touched.add(id);
+  const { changed, ...rest } = toSave();
+  return { ...rest, chats: Object.fromEntries(changed.map((chat) => [chat.id, [...inPieces(chat)].join('')])) };
+}
+
+const SLICE = 5; // ms: then the page may draw and take what is typed
+const unsent = new Set(); // ids of chats that are being written out
+
+/** The same, with pauses. What changes meanwhile is saved the next time. */
+async function changesInPeace() {
+  const { changed, ...rest } = toSave();
+  for (const chat of changed) unsent.add(chat.id);
+  const chats = {};
+  let from = performance.now();
+  cost = 0;
+  for (const chat of changed) {
+    const pieces = [];
+    for (const piece of inPieces(chat)) {
+      pieces.push(piece);
+      const took = performance.now() - from;
+      if (took < SLICE) continue;
+      cost += took;
+      await new Promise((resume) => setTimeout(resume));
+      from = performance.now();
+    }
+    chats[chat.id] = pieces.join('');
+  }
+  cost += performance.now() - from;
+  return { ...rest, chats };
 }
 
 /** Save soon. Calls close together become one write. */
@@ -236,10 +295,10 @@ async function flush() {
     return;
   }
   sending = true;
-  const started = performance.now();
   try {
-    const saving = window.meccha.storeSave(changes());
-    cost = performance.now() - started;
+    const update = await changesInPeace();
+    const saving = window.meccha.storeSave(update);
+    unsent.clear();
     const res = await saving;
     if (res && res.missing && res.missing.length) {
       for (const id of res.missing) stamps.delete(id);
@@ -249,6 +308,7 @@ async function flush() {
   } catch {
     stamps.clear(); // nobody knows what arrived
   } finally {
+    unsent.clear();
     sending = false;
   }
 }

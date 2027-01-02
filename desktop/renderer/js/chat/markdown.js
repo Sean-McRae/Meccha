@@ -565,14 +565,15 @@ const sameAttrs = (a, b) => {
   return keys.length === Object.keys(y).length && keys.every((k) => x[k] === y[k]);
 };
 
-/** Change `el`'s children from what `old` drew to `next`, touching little. */
-function patch(el, old, next) {
-  next.forEach((node, i) => {
+/** Change `el`'s children from what `old` drew to `next`, touching little. The first `from` are as they were. */
+function patch(el, old, next, from = 0) {
+  for (let i = from; i < next.length; i += 1) {
+    const node = next[i];
     const was = old[i];
+    if (node === was) continue;
     const dom = el.childNodes[i];
     if (was === undefined) el.appendChild(build(node));
     else if (typeof node === 'string' && typeof was === 'string') {
-      if (node === was) return;
       if (node.startsWith(was)) dom.appendData(node.slice(was.length));
       else dom.data = node;
     } else if (typeof node === 'string' || typeof was === 'string' || node.t !== was.t) dom.replaceWith(build(node));
@@ -584,7 +585,7 @@ function patch(el, old, next) {
       }
       patch(dom, was.c || [], node.c || []);
     }
-  });
+  }
   while (el.childNodes.length > next.length) el.lastChild.remove();
 }
 
@@ -610,9 +611,11 @@ export function markdownView() {
   return {
     el,
     update(value, live = false) {
-      const text = String(value == null ? '' : value).replace(/\r\n?/g, '\n');
+      const given = String(value == null ? '' : value);
+      const text = given.includes('\r') ? given.replace(/\r\n?/g, '\n') : given;
       if (text === source && live === wasLive) return;
-      const keep = text.startsWith(source) ? Math.max(0, tree.length - 2) : 0;
+      // Asked for every piece of a long text, where startsWith takes ten times as long.
+      const keep = text.slice(0, source.length) === source ? Math.max(0, tree.length - 2) : 0;
       const from = keep ? starts[keep] : 0;
       const lines = text.slice(from).split('\n');
       const fresh = blocks(lines, live);
@@ -620,7 +623,7 @@ export function markdownView() {
       for (const line of lines) offsets.push(offsets[offsets.length - 1] + line.length + 1);
       const next = [...tree.slice(0, keep), ...fresh];
       starts = [...starts.slice(0, keep), ...fresh.map((b) => from + offsets[b.at])];
-      patch(el, tree, next);
+      patch(el, tree, next, keep);
       tree = next;
       source = text;
       wasLive = live;

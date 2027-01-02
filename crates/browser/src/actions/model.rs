@@ -227,7 +227,8 @@ impl ParamModel {
         }
         if self.forbid_extra {
             for (k, v) in input {
-                if self.field(k).is_none() {
+                // One left empty asks for nothing.
+                if self.field(k).is_none() && !v.is_null() && v.as_str() != Some("") {
                     errors.push(LineError {
                         loc: k.clone(),
                         kind: "extra_forbidden",

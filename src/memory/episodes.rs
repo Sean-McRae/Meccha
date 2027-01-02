@@ -191,7 +191,7 @@ pub fn record_compaction_with(state: &AppState, cwd: &Path, session: &str, depth
 /// Whether the last command this session logged was logged while the harness
 /// could vouch for its context: a restored history is only as clean.
 pub fn session_clean(root: &Path, session: &str) -> bool {
-    read_all(root).iter().rev().find(|e| e.session == session && e.kind == "command").is_some_and(|e| e.clean)
+    of_session(root, session).iter().rev().find(|e| e.session == session && e.kind == "command").is_some_and(|e| e.clean)
 }
 
 /// What `session` itself logged in the store at `root`, oldest first.
@@ -202,8 +202,8 @@ pub fn of_session(root: &Path, session: &str) -> Vec<Event> {
     months.iter().filter_map(|month| std::fs::read_to_string(month.join(&file)).ok()).flat_map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect::<Vec<Event>>()).collect()
 }
 
-/// Every event in a store, oldest month first, in file order.
-pub fn read_all(root: &Path) -> Vec<Event> {
+/// The logs of a store, the oldest month first.
+pub fn logs(root: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = episodes_dirs(root)
         .into_iter()
         .flat_map(walkdir::WalkDir::new)
@@ -212,8 +212,13 @@ pub fn read_all(root: &Path) -> Vec<Event> {
         .map(|e| e.path().to_path_buf())
         .collect();
     files.sort_by(|a, b| a.iter().rev().nth(1).cmp(&b.iter().rev().nth(1)).then_with(|| a.cmp(b)));
+    files
+}
+
+/// Every event in a store, oldest month first, in file order.
+pub fn read_all(root: &Path) -> Vec<Event> {
     let mut out = Vec::new();
-    for file in files {
+    for file in logs(root) {
         if let Ok(text) = std::fs::read_to_string(&file) {
             out.extend(text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()));
         }

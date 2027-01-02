@@ -427,6 +427,8 @@ pub struct Agent {
     shown: Arc<std::sync::atomic::AtomicBool>,
     /// The next trimming is near and old tool outputs go with it.
     outputs_go_soon: bool,
+    /// The summary of the older part, while it is written beside the work.
+    summed_ahead: Option<summed_ahead::SummedAhead>,
     /// Seconds the older pictures have taken on the line since the history
     /// was last rewritten.
     carried: f64,
@@ -1151,6 +1153,7 @@ impl Agent {
             room: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             shown: Default::default(),
             outputs_go_soon: false,
+            summed_ahead: None,
             carried: 0.0,
             put_away: Default::default(),
             wanted_again: 1.0,
@@ -1448,6 +1451,7 @@ impl Agent {
     pub fn cut_history(&mut self, count: usize) {
         self.messages.truncate(count);
         self.live.keep_first(count);
+        self.summed_ahead = None;
     }
 
     /// The history was rewritten: the server reads it again from there, so
@@ -1466,6 +1470,7 @@ impl Agent {
         self.live.forget();
         self.moments.lock().unwrap().rewritten();
         self.outputs_go_soon = false;
+        self.summed_ahead = None;
         self.carried = 0.0;
         let before = crate::provider::picture_keys(&self.messages);
         self.runtime.provider.drop_older_pictures(&self.model, &mut self.messages, &pictures, small);
@@ -2323,28 +2328,19 @@ impl Agent {
             // Cheapest first: clear old tool outputs that stand somewhere else
             // too. Only when that leaves too little headroom is the history
             // summarized, and then from all of it: what was cleared since the
-            // last summary is put back for the one that writes the next. A pass must free enough to pay for the cache
-            // it invalidates.
-            let limits = self.runtime.loaded.settings.memory.limits();
-            let keep_from = self.mask_keep_from(context_window);
-            let mut masked = self.messages.clone();
-            let (cleared, freed) = crate::compaction::mask_old_observations_with(&mut masked, keep_from, self.history_log().is_some());
-            let min_free = crate::compaction::mask_min_free_tokens(context_window, limits.mask_min_free_tokens) * 4;
-            if cleared > 0 && freed >= min_free {
-                let unmasked = std::mem::replace(&mut self.messages, masked);
-                if self.estimate_request_tokens() <= context_window * MASK_TARGET_PERCENT / 100 {
-                    self.history_rewritten();
-                    self.save_rewritten_history();
-                    self.emit_tx(
-                        tx,
-                        AgentEvent::Notice(format!(
-                            "Context trimmed · cleared {cleared} old tool output{} (read again to see them)",
-                            if cleared == 1 { "" } else { "s" }
-                        )),
-                    );
-                    return Ok(());
-                }
-                self.messages = unmasked;
+            // last summary is put back for the one that writes the next.
+            if let Some((cleared, trimmed)) = self.trimmed(context_window) {
+                self.messages = trimmed;
+                self.history_rewritten();
+                self.save_rewritten_history();
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!(
+                        "Context trimmed · cleared {cleared} old tool output{} (read again to see them)",
+                        if cleared == 1 { "" } else { "s" }
+                    )),
+                );
+                return Ok(());
             }
             self.emit_tx(tx, AgentEvent::Compacting);
             let outcome = self.compact_internal("auto", tx, true).await;
@@ -2366,8 +2362,28 @@ impl Agent {
                     );
                 }
             }
+        } else if estimated <= threshold {
+            self.sum_up_ahead(estimated, threshold);
         }
         Ok(())
+    }
+
+    /// The history with old tool outputs cleared, and how many were, where
+    /// that alone makes enough room. A pass must free enough to pay for the
+    /// cache it invalidates.
+    fn trimmed(&mut self, context_window: usize) -> Option<(usize, Vec<Message>)> {
+        let limits = self.runtime.loaded.settings.memory.limits();
+        let keep_from = self.mask_keep_from(context_window);
+        let mut masked = self.messages.clone();
+        let (cleared, freed) = crate::compaction::mask_old_observations_with(&mut masked, keep_from, self.history_log().is_some());
+        let min_free = crate::compaction::mask_min_free_tokens(context_window, limits.mask_min_free_tokens) * 4;
+        if cleared == 0 || freed < min_free {
+            return None;
+        }
+        let unmasked = std::mem::replace(&mut self.messages, masked);
+        let enough = self.estimate_request_tokens() <= context_window * MASK_TARGET_PERCENT / 100;
+        let masked = std::mem::replace(&mut self.messages, unmasked);
+        enough.then_some((cleared, masked))
     }
 
     /// Where observation masking stops: before the verbatim tail (a fifth
@@ -2493,16 +2509,13 @@ impl Agent {
 
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
-        // The person's words, the notes and the ledger come before it: in a
-        // small window they leave it less, so that half stays for the work.
         let context_window = self.window().max(8_000);
         let ratio = self.runtime.provider.models.token_ratio(&self.model).max(0.5);
-        let half = (context_window / 2).min(self.compacts_at() * 2 / 3);
-        let half = (half as f64 / ratio) as usize;
-        let always = (self.effective_system_prompt().len() + json_len(&self.tool_definitions()) + self.live_state_text().len()) / 4;
-        let carried = self.messages.iter().find(|m| cmp::is_summary(m)).map_or(0, |m| cmp::carried_chars(&m.text()) / 4);
-        let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);
-        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
+        let (half, always, kept_whole) = self.room_behind_a_summary();
+        // Written beside the work it ends where it was begun, and all that
+        // came since stays.
+        let ahead = self.summed_ahead.take().filter(|ahead| trigger == "auto" && ahead.fits(&self.messages, kept_whole));
+        let mut split = if let Some(ahead) = &ahead { ahead.split } else if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
         if split <= 1 {
             // What the person will answer to stays as it was said.
             let last = self.messages.last().filter(|m| m.role == "assistant" && !m.content.iter().any(|b| matches!(b, Block::ToolUse { .. })));
@@ -2529,13 +2542,7 @@ impl Agent {
         let log = self.history_log();
         let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
         let session8 = crate::memory::history::session8(&self.session_id);
-        // As much as one request takes beside its instruction and the answer.
-        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / ratio;
-        let max_chars = (room as usize).clamp(6_000, 600_000);
-        // What was cleared since the last summary is put back for this one.
-        let cleared = log.as_ref().map(|log| cmp::cleared_in(&prefix, |id| crate::memory::history::result_of(log, id))).unwrap_or_default();
-        let whole = cmp::uncleared(&self.messages, &cleared);
-        let transcript = cmp::transcript(&whole, split, max_chars);
+        let older = self.older(split);
         // Keep what is about to be summarized in the episode log first: a
         // pointer and a digest when the log holds the bytes, else the text.
         match &coverage {
@@ -2552,15 +2559,13 @@ impl Agent {
                 );
             }
             None => {
-                crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
+                crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &older.transcript);
             }
         }
         // All that is carried along shares a quarter of the window.
         let notes_room = cmp::notes_room(context_window, ratio);
-        let state = self.seen_state();
-        let state_block = state.prompt_block_without(&self.facts_aside(&state));
-        let work = self.words_of_work(&state);
-        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4).min(notes_room / 4);
+        let work = self.words_of_work(&self.seen_state());
+        let budget = older.budget;
         let mut kept = crate::in_view::Kept::load(&self.session_dir);
         // What the person said stays as they said it, as far as it fits, and
         // what still holds of it does in any case: the model names that.
@@ -2570,18 +2575,26 @@ impl Agent {
         // A Handoff brings its own summary: no model call.
         let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
         let register = &self.state.rules;
-        let unread = if self.depth == 0 && crate::rules::enabled(&self.runtime.app_config) { register.unread_in(&theirs) } else { 0 };
+        let unread = older.unread;
         let mut named = crate::rules::Named::default();
-        let summary = match provided {
-            Some(text) => Ok(text),
-            None => self.summarize_prefix(split, &transcript, (&whole, &cleared), &state_block, budget, matches!(trigger, "overflow" | "refused"), (unread > 0).then(|| register.question()).as_deref(), &mut named).await,
+        let written = match ahead {
+            Some(ahead) => ahead.summary(&(unread, self.known_rules())).await,
+            None => None,
+        };
+        let summary = match (provided, written) {
+            (Some(text), _) => Ok(text),
+            (None, Some((text, found))) => {
+                named = found;
+                Ok(text)
+            }
+            (None, None) => self.summarize_prefix(split, &older, matches!(trigger, "overflow" | "refused"), &mut named).await,
         };
         if named.answered {
             register.take(&named, unread, &theirs);
         } else if unread > 0 && !register.bring_up_to_date(&self.runtime, &self.state, &self.model).await && shortened {
             self.emit_tx(tx, AgentEvent::Notice("What of your messages still holds could not be picked out; their longest parts are only in the session log now".into()));
         }
-        said.settle(&register.all().into_iter().map(|rule| rule.text).collect::<Vec<_>>());
+        said.settle(&self.known_rules());
         // What still holds of it stands right below, in the same room.
         let rules = register.section();
         said.fit(cmp::said_budget(context_window).saturating_sub(rules.len()).max(3_000));
@@ -2766,13 +2779,14 @@ impl Agent {
     /// it is cut deterministically, and says so.
     /// After an overflow the oversized history is not sent again. `Err`
     /// only when no model text came back at all.
-    /// `whole` is the history with its `cleared` results put back: they go
-    /// with the instruction, as far as the window has room beside the history.
+    /// The results that were cleared go with the instruction, as far as the
+    /// window has room beside the history.
     /// With `rules` (the question of `crate::rules`) the model also names what
     /// the person wants kept to; that lands in `named`.
-    #[allow(clippy::too_many_arguments)]
-    async fn summarize_prefix(&self, split: usize, transcript: &str, (whole, cleared): (&[Message], &std::collections::HashMap<String, String>), state_block: &str, budget: usize, overflow: bool, rules: Option<&str>, named: &mut crate::rules::Named) -> std::result::Result<String, String> {
+    async fn summarize_prefix(&self, split: usize, older: &summed_ahead::Older, overflow: bool, named: &mut crate::rules::Named) -> std::result::Result<String, String> {
         use crate::compaction as cmp;
+        let summed_ahead::Older { whole, cleared, transcript, state_block, budget, rules, .. } = older;
+        let (budget, rules) = (*budget, rules.as_deref());
         // The summary may use the reply budget the profile allows, but
         // never more than the window has room for beside the prompt.
         let output_tokens = self.runtime.max_tokens as usize;
@@ -5428,7 +5442,7 @@ impl Agent {
                 event_tx(tx, AgentEvent::Reading(None));
             }
             // Between two steps the next result says more than more thought.
-            let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
+            let after_a_result = crate::provider::after_a_result(&self.messages);
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
             let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
             let options = match self.depth {
@@ -5449,7 +5463,7 @@ impl Agent {
                     None => self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await,
                 }
             };
-            let (mut they_wrote, mut in_circles) = (false, false);
+            let (mut they_wrote, mut in_circles, mut word_came) = (false, false, false);
             made_way = false;
             let response = {
                 let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing, checking));
@@ -5499,6 +5513,16 @@ impl Agent {
                         _ = crate::tools::registry::cuts_in(&self.session_id), if !cut_in => {
                             cut_in = true;
                             if !standing.spoke.load(Ordering::SeqCst) {
+                                word_came = crate::tools::tell::unread(&self.session_id);
+                                break None;
+                            }
+                        }
+                        // The answer to what it wrote last, in the middle of
+                        // a thought that can be kept.
+                        _ = async { tokio::join!(crate::tools::tell::until_answered(&self.session_id), standing.begins()) }, if !cut_in => {
+                            cut_in = true;
+                            if !standing.spoke.load(Ordering::SeqCst) {
+                                word_came = true;
                                 break None;
                             }
                         }
@@ -5510,7 +5534,7 @@ impl Agent {
             drop(on_delta);
             drop(on_retry);
             let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
-                if they_wrote || made_way || in_circles {
+                if they_wrote || made_way || in_circles || word_came {
                     circled += usize::from(in_circles);
                     let meant = in_circles && repeating.load(Ordering::SeqCst);
                     repeats |= meant;
@@ -5522,6 +5546,7 @@ impl Agent {
                     let why = match (they_wrote, in_circles) {
                         (true, _) => broken_off::Why::TheyWrote,
                         (_, true) => broken_off::Why::Circles { meant, again: chooses },
+                        _ if word_came => broken_off::Why::WordCame,
                         _ => broken_off::Why::MadeWay,
                     };
                     let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held, why);
@@ -8798,6 +8823,7 @@ mod broken_off;
 mod colleague;
 mod stands;
 mod steer_reading;
+mod summed_ahead;
 mod warming;
 pub(crate) mod thinks_ahead;
 #[cfg(test)]

@@ -33,6 +33,8 @@
 
   /* Meccha's own voice: the send button, focus, links, the fox. Rare. */
   --accent: #0c7a6f;
+  --logo: #0c7a6f;
+  --logo-point: #e0a63a;
   --accent-hover: #0a695f;
   --accent-soft: rgba(12, 122, 111, 0.1);
   --on-accent: #ffffff;
@@ -162,6 +164,8 @@
   --text-disabled: #5e6564;
 
   --accent: #62cdbd;
+  --logo: #62d2c8;
+  --logo-point: #f0b954;
   --accent-hover: #7adacb;
   --accent-soft: rgba(98, 205, 189, 0.13);
   --on-accent: #06241f;

@@ -225,6 +225,18 @@ pub(crate) async fn handed(ctx: &ToolContext, prompt: &str) -> Option<String> {
     (!out.is_empty()).then(|| format!("{HANDED}\nFrom the person's folder, as Read shows it now:\n{out}</already_read>"))
 }
 
+/// What [`handed`] put before the model in `messages`: somebody else who is
+/// told the request needs it too, for "do what is in task.md" says nothing.
+pub(crate) fn was_handed(messages: &[Message]) -> Vec<&str> {
+    let blocks = messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.content);
+    blocks
+        .filter_map(|block| match block {
+            Block::Text { text } if text.starts_with(HANDED) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// How many pages are offered for opening.
 const MAX_PAGES: usize = 14;
 
@@ -679,7 +691,7 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String]
     // Those about the thing itself first, else in the order of the search: a
     // poor one is full of pages that share only the common words.
     let names = names_in(search);
-    let about: Vec<f64> = entries(&found.output, usize::MAX, 300).iter().map(|e| coverage(&e.to_lowercase(), &names)).collect();
+    let about: Vec<f64> = entries(&found.output, usize::MAX, 1_500).iter().map(|e| coverage(&e.to_lowercase(), &names)).collect();
     let most = about.iter().copied().fold(0.0, f64::max);
     let mut named: Vec<_> = pages(&found.output).into_iter().zip(about).collect();
     named.sort_by_key(|(_, about)| *about < most * 0.5);

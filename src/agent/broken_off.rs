@@ -23,6 +23,8 @@ pub(super) enum Why {
     TheyWrote,
     /// They said something to the main one, which needed the model.
     MadeWay,
+    /// Somebody it works with wrote what its thought was begun without.
+    WordCame,
     /// It said the same again and again ([`crate::circles`]); in an answer
     /// that may be `meant`. `again`: it was to choose a step after that, and
     /// thought on.
@@ -168,7 +170,7 @@ impl Agent {
         if why == Why::MadeWay {
             swarm::order::note_broken_off(streamed.len() + unsaid.thought.len() + unsaid.args.len().max(held.len()));
         }
-        let ran = self.keep_begun(tx, ahead, if circles { "Not finished: your reply ended here. Some of it may have happened by then, and that stands: look before you do it again." } else { "Not finished: the person wrote to you while this call ran. Some of it may have happened by then, and that stands: look before you do it again." });
+        let ran = self.keep_begun(tx, ahead, if circles || why == Why::WordCame { "Not finished: your reply ended here. Some of it may have happened by then, and that stands: look before you do it again." } else { "Not finished: the person wrote to you while this call ran. Some of it may have happened by then, and that stands: look before you do it again." });
         // Behind the calls that ran there is seldom more than a word.
         let text = if ran { streamed.get(before..).unwrap_or("") } else { streamed.as_str() };
         let shown = !text.trim().is_empty();
@@ -217,6 +219,13 @@ impl Agent {
                 "Leave that line of thought. What is settled by now is settled, and what would not come to mind there does not come by more thought. Your next reply is a step, after a few lines of thought at most: look it up, run it, try it, or write down what you have. Its result decides."
             };
             self.push_harness_message(tx, format!("{BROKEN_OFF_OPEN}\n{what}\n{said}{on}\n</reply_broken_off>"));
+            return (true, ran);
+        }
+        if why == Why::WordCame {
+            self.push_harness_message(
+                tx,
+                format!("{BROKEN_OFF_OPEN}\nSomebody you work with wrote to you while you were thinking, and the thought was begun without it, so it ends here. What they wrote follows.\n{said}Go on from here with both: what still holds of the above need not be thought again.\n</reply_broken_off>"),
+            );
             return (true, ran);
         }
         if !theirs {

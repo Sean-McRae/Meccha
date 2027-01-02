@@ -586,16 +586,26 @@ impl BrowserInstance {
 
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
-        let way = {
-            let _turn = STARTS.lock().await;
-            graphics::settle(&chrome).await
-        };
+        // Neither needs the other, and the first time on a machine each takes
+        // its seconds.
+        let (way, extensions) = tokio::join!(
+            async {
+                let _turn = STARTS.lock().await;
+                graphics::settle(&chrome).await
+            },
+            async {
+                if !config.extensions {
+                    return Vec::new();
+                }
+                super::extensions::ensure_default_extensions(&config.extension_cache, config.cookie_banners).await
+            }
+        );
         let mut ran = false;
-        match Self::start(config, hooks.clone(), way, &mut ran).await {
+        match Self::start(config, hooks.clone(), way, extensions.clone(), &mut ran).await {
             // The card is never the reason for no browser, unless it was
             // asked for.
             Err(_) if ran && way != Way::Processor && graphics::given().is_none() => {
-                let other = Self::start(config, hooks, Way::Processor, &mut ran).await;
+                let other = Self::start(config, hooks, Way::Processor, extensions, &mut ran).await;
                 // Where neither starts, the card is not to blame.
                 if other.is_ok() { graphics::failed(way, &chrome) } else { graphics::works(way, &chrome) }
                 other
@@ -604,7 +614,7 @@ impl BrowserInstance {
         }
     }
 
-    async fn start(config: &LaunchConfig, hooks: Hooks, way: Way, ran: &mut bool) -> Result<Arc<Self>> {
+    async fn start(config: &LaunchConfig, hooks: Hooks, way: Way, extension_dirs: Vec<PathBuf>, ran: &mut bool) -> Result<Arc<Self>> {
         let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
         launch::create_private_dir(&config.downloads_dir())?;
@@ -616,11 +626,6 @@ impl BrowserInstance {
                 .await
                 .map(launch::headless_user_agent),
             (None, false) => None,
-        };
-        let extension_dirs = if config.extensions {
-            super::extensions::ensure_default_extensions(&config.extension_cache, config.cookie_banners).await
-        } else {
-            Vec::new()
         };
         // One start at a time: several at once are all slow, and each sees
         // what the ones before it left of the memory.

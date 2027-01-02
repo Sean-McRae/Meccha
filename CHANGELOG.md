@@ -2,6 +2,21 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.0 (2027-01-02)
+
+Fewer steps and less waiting for the same work, with thinking as deep as before.
+
+- **The next request is on its way while the model still writes.** What it begins with is known by then, so on a slow line the first word comes sooner.
+- **An action in the browser answers with what the page comes to.** A page that says it is still at work is looked at again until it is done, and a picture comes with the answer when asked for. Each was a step of its own before. The browser itself opens while the first call to it is being written.
+- **A button is pressed also when its code has "print" in it.** A sprint, a fingerprint or a menu with "Print…" was never pressed, and Meccha believed it was. Only what really opens the print dialog is kept back now; the page is saved as a PDF instead, and Meccha is told so.
+- **Searches and pages bring more at once.** A search shows what the first pages say, not only their names. A page that moved, or whose address is nearly right, is read in the same call. Long lists and tables are no longer cut in the middle.
+- **Steps that brought nothing are gone.** A file that a command has shown may be written over without reading it again, the one picture a command made comes with its result, and an edit sent in nearly the right form is done as it is meant.
+- **Agents answer each other sooner.** An answer is read at once, also in the middle of a thought, and words that cross are not answered twice. A helper who joins knows the file the task is in.
+- **Long work does not stop to sum up.** When the room fills, the summary is written beside the work where the provider answers two requests at once. Resuming a long session and working in an old project no longer read the same logs again and again.
+- **The app stays quick with very many chats and very long replies.** The chat list, the search, the start, and a reply that grows over thousands of steps take the same short time however much there is.
+- **A new logo.** It is the app's icon and stands in the installer, the sidebar and About. The fox stays the mascot: it greets you in every new chat and works beside you.
+- **Tries that are few are thought about first.** Where a question or a guess is counted, Meccha no longer spends it like a free one.
+
 ## v0.27.5 (2027-01-02)
 
 - **Incognito.** "New incognito chat" in the app (Ctrl+Shift+P, ⇧⌘P on a Mac) or `meccha --incognito` in a terminal opens a session of which nothing stays on this computer. Close it, and its conversation, everything Meccha noted in it, its screenshots and its browser logins are deleted, also after a crash. It does not see your earlier chats or Meccha's memory either, and cannot add to them.

@@ -929,6 +929,9 @@ function setUntrusted(chat, untrusted) {
   emit('trust', chat.id);
 }
 
+/** Lines that add words to the end of a reply, or change nothing in it. */
+const ADDS = new Set(['stream_event', 'agent', 'helper', 'job']);
+
 /** Everything that arrived within one frame: one change for whoever draws it. */
 function handleAll({ chat: chatId, run, events }) {
   const chat = state.chats[chatId];
@@ -937,8 +940,10 @@ function handleAll({ chat: chatId, run, events }) {
   const running = turns.get(chatId);
   if (running && !running.run) running.run = run;
   let changed = null;
+  let tail = true;
   for (const event of events || []) {
     if (!event || typeof event !== 'object') continue;
+    if (!ADDS.has(event.type)) tail = false;
     if (Object.hasOwn(LIVE_LINES, event.type)) {
       LIVE_LINES[event.type](chat, event);
       // What a helper sees is a part of its own session as well.
@@ -951,7 +956,7 @@ function handleAll({ chat: chatId, run, events }) {
   if (changed.stopping) changed.msg.status = stopWords(changed);
   chat.updatedAt = Date.now();
   persistSoon(chatId);
-  emit('message', { chatId, msg: changed.msg });
+  emit('message', { chatId, msg: changed.msg, tail });
 }
 
 function handle(chat, event) {

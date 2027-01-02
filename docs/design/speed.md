@@ -60,6 +60,13 @@ tool result tells the model exactly how to get more.
   excludes cache reads): OpenAI `prompt_tokens_details.cached_tokens` and
   llama.cpp `timings.cache_n` are both read. `--verbose` adds `· 38k read from the prompt cache` to the closing line; `/cost`
   shows `cache read` and `cache write` separately.
+- **The next request goes ahead.** While the model writes, all that its next
+  request begins with (the tools, the system prompt, the talk so far) is sent
+  to the server already; the reply and the results follow when they are there
+  (`provider/head_start.rs`). It is compared with the request when that is
+  whole, held for 40 s at most, and left be at a server that does not take a
+  body in parts. Not to a server on this machine. `ahead_kb` in `calls.jsonl`
+  says how much of a request had gone ahead.
 - **Where a step's time goes.** `--verbose` prints a line per model call of the
   main conversation: `step 7: model 12.4 s (first token 0.5, thinking 9.1 for
   ~3100 tokens, writing 2.8 for 280) · read 31.0k, 96% known · 2 pictures ·

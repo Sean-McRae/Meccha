@@ -488,6 +488,7 @@ pub fn similar_links(url: &str, pages: &[(String, String)], max: usize) -> Vec<S
     let wanted = words(&target);
     // Words of the missing page's own name say more than its folders'.
     let name = target.path_segments().and_then(|s| s.filter(|p| !p.is_empty()).last().map(path_tokens)).unwrap_or_default();
+    let own = target.path().rsplit('/').next().unwrap_or("");
     let mut seen: HashSet<String> = HashSet::from([normalize_url(url)]);
     let mut out: Vec<(f64, String)> = Vec::new();
     for (base, html) in pages {
@@ -495,6 +496,11 @@ pub fn similar_links(url: &str, pages: &[(String, String)], max: usize) -> Vec<S
             let Ok(parsed) = reqwest::Url::parse(&link) else { continue };
             let asset = parsed.path().rsplit_once('.').map(|(_, ext)| matches!(ext, "css" | "js" | "png" | "svg" | "ico" | "jpg" | "jpeg" | "gif" | "webp" | "woff2" | "woff" | "json" | "xml")).unwrap_or(false);
             if asset || link.len() > 300 || site(&parsed) != site(&target) || !seen.insert(normalize_url(&link)) {
+                continue;
+            }
+            // What a wiki says about the missing page itself: its history, its talk.
+            let about_it = parsed.path().rsplit_once('/').is_some_and(|(before, last)| !own.is_empty() && last == own && before.split('/').any(|p| p.contains(':') && !p.starts_with("http")));
+            if about_it {
                 continue;
             }
             let has = words(&parsed);
@@ -980,6 +986,9 @@ mod tests {
             vec!["https://www.a.example/guide/install-linux.html", "https://www.a.example/guide/install-windows"]
         );
         assert!(similar_links("https://a.example/pricing", &pages, 5).is_empty(), "nothing alike is not offered");
+        // What a wiki links on the missing page itself is no other page.
+        let missing = [("https://w.example/wiki/Maya_long_count".to_string(), "<a href=\"/wiki/Special:WhatLinksHere/Maya_long_count\">links</a> <a href=\"/wiki/Long_Count\">Long Count</a>".to_string())];
+        assert_eq!(similar_links("https://w.example/wiki/Maya_long_count", &missing, 5), ["https://w.example/wiki/Long_Count"]);
     }
 
     #[test]

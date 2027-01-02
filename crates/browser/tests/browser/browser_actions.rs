@@ -555,6 +555,7 @@ async fn click_input_dropdown_upload_download() {
     let r = env.ok("click", json!({"index": printer})).await;
     let meta = r.metadata.clone().unwrap();
     assert_eq!(meta["pdf_generated"], json!(true), "{meta}");
+    assert!(content(&r).starts_with("Not pressed") && content(&r).contains(".pdf"), "{r:?}");
     let pdf = PathBuf::from(meta["path"].as_str().unwrap());
     let stem = stale_title_stem(&env.base, "wp2_actions.html");
     assert_eq!(pdf, meccha_sys::path::canonicalize(env.data_dir.join("downloads")).unwrap().join(format!("{stem}.pdf")));

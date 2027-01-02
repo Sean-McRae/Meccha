@@ -49,7 +49,9 @@ test('the built files have the sizes electron-builder and NSIS ask for', () => {
 
 test('the drawings are plain shapes: no ids, no scripts, nothing from outside', async () => {
   const { DRAWINGS } = await import('../renderer/js/brand.js');
-  for (const [name, markup] of Object.entries(DRAWINGS)) {
+  const { LOGO, logoShapes } = await import('../renderer/js/logo.js');
+  const all = { ...DRAWINGS, logo: logoShapes(LOGO.full, '#000', '#fff'), 'small logo': logoShapes(LOGO.small, '#000', '#fff') };
+  for (const [name, markup] of Object.entries(all)) {
     assert.doesNotMatch(markup, /\sid=|url\(|href|<script|\son\w+=|NaN|undefined/, name);
   }
 });

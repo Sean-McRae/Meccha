@@ -7,8 +7,8 @@ disagree, fix one of them. (The terminal has its own: [`docs/design/`](../docs/d
 
 A quiet, finished desktop app that a person keeps open all day. The person's
 words and Meccha's work are what you see; the app around them recedes. It is
-as calm as the best chat apps, and recognisably Meccha: the faceted teal fox,
-the plain way it speaks, and work you can follow and check.
+as calm as the best chat apps, and recognisably Meccha: its logo, the faceted teal
+fox, the plain way it speaks, and work you can follow and check.
 
 1. **Content first.** No boxes around ordinary things. Replies are text on the
    page, not cards. A border or a surface has to mean something: it can be

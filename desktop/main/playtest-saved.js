@@ -35,7 +35,8 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   const boats = path.join(path.dirname(project()), 'boat-yard');
   fs.mkdirSync(boats);
   const row = (text) => `[...document.querySelectorAll('#sidebar .side-row')].find((r) => r.textContent.includes(${JSON.stringify(text)}))`;
-  const press = (what) => js(`(() => { const el = ${what}; if (el) el.click(); return !!el; })()`);
+  // What is known is not drawn yet: on a slow machine the button comes a picture later.
+  const press = async (what) => (await until(`!!(${what})`, 5000)) && js(`(() => { const el = ${what}; if (el) el.click(); return !!el; })()`);
   const page = `document.querySelector('.transcript-column').innerText`;
   const scroll = `document.querySelector('.transcript-scroll')`;
   const again = async () => {
@@ -282,7 +283,7 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   const isHere = (rows) => rows.filter((t) => /quay|harbor|AHARBO/i.test(t));
   for (const name of names) {
     await call('openWorkspace', name);
-    const shown = await until(`m.sessions.sessionsIn(${JSON.stringify(name)}).length === 1 && ${seen} === 1`, 8000);
+    const shown = await until(`m.sessions.allSessionsIn(${JSON.stringify(name)}).length === 1 && ${seen} === 1`, 8000);
     const rows = await js(folderRows);
     check(`opened as ${path.basename(name)}, a folder shows its saved chats, once`, shown && isHere(rows).length === 1 && isHere(rows)[0].startsWith('> '), [await js(seen), rows]);
     await shot(`saved-7-${name === link ? 'link' : 'short'}`);

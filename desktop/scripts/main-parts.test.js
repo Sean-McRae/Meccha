@@ -254,11 +254,47 @@ test('chats that cannot be read are set aside, and the person hears where', asyn
     ipc.setWindow({ isDestroyed: () => false, webContents });
     const ask = (channel, payload) => handlers[channel]({ sender: webContents, senderFrame: page }, payload);
     require('../main/store.js').installStore();
+    assert.strictEqual(await ask('store:load'), '{"chats":{"a"', 'the page looks into it at the same time, and asks again');
+    await new Promise((done) => setImmediate(done));
     assert.deepStrictEqual(JSON.parse(await ask('store:load')), { version: 2, prefs: { theme: 'dark' } });
     const aside = await ask('store:aside');
     assert.match(path.basename(aside), /^desktop-state\.unreadable-\d+\.json$/);
     assert.strictEqual(fs.readFileSync(aside, 'utf8'), '{"chats":{"a"');
     assert.strictEqual(await ask('store:aside'), '', 'said once');
+  } finally {
+    electron.app.getPath = before.getPath;
+    electron.ipcMain.handle = before.handle;
+    names.forEach((n, i) => { require.cache[n] = kept[i]; });
+  }
+});
+
+test('the chats are read once while the window is made, and one that is deleted stays so', async () => {
+  const dir = path.join(work, 'early');
+  fs.mkdirSync(dir);
+  const text = '{"version":2,"workspaces":[{"path":"/a"}],"chats":{"a":{"id":"a"},"b":{"id":"b"}}}';
+  fs.writeFileSync(path.join(dir, 'desktop-state.json'), text);
+  const handlers = {};
+  const before = { getPath: electron.app.getPath, handle: electron.ipcMain.handle };
+  const names = ['store.js', 'ipc.js'].map((n) => require.resolve(`../main/${n}`));
+  const kept = names.map((n) => require.cache[n]);
+  electron.app.getPath = () => dir;
+  electron.ipcMain.handle = (channel, fn) => { handlers[channel] = fn; };
+  for (const n of names) delete require.cache[n];
+  try {
+    const ipc = require('../main/ipc.js');
+    const page = { url: require('node:url').pathToFileURL(ipc.PAGE).href };
+    const webContents = { isDestroyed: () => false, send: (_, said) => assert.fail(said.error) };
+    ipc.setWindow({ isDestroyed: () => false, webContents });
+    const ask = (channel, payload) => handlers[channel]({ sender: webContents, senderFrame: page }, payload);
+    const own = require('../main/store.js');
+    own.installStore();
+    own.readPrefs(); // there is no file of preferences yet: it looks into this one
+    assert.strictEqual(await ask('store:load'), text);
+    await new Promise((done) => setImmediate(done));
+    assert.deepStrictEqual(own.folders(), ['/a']);
+    for (let i = 0; i < 2; i += 1) assert.deepStrictEqual(own.save({ base: '{"version":2}', ids: ['a'], chats: {} }), { ok: true, missing: [] });
+    assert.deepStrictEqual(JSON.parse([...own.pieces()].join('')), { version: 2, chats: { a: { id: 'a' } } });
+    assert.ok(own.flushNow());
   } finally {
     electron.app.getPath = before.getPath;
     electron.ipcMain.handle = before.handle;

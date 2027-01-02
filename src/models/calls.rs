@@ -41,7 +41,8 @@ pub struct Call {
     pub at: String,
     pub lane: &'static str,
     pub model: String,
-    /// Until the first token (all of it when nothing streamed).
+    /// Until the first token. Of a reply that came in one piece: all but
+    /// what it took to write it, as far as that is known.
     pub wait_ms: u64,
     pub total_ms: u64,
     /// The whole prompt, and the part the server had cached.
@@ -55,6 +56,8 @@ pub struct Call {
     /// The pictures that went along, and the size of the whole request.
     pub pictures: u64,
     pub sent_kb: u64,
+    /// Of that, what was on its way before the request was whole.
+    pub ahead_kb: u64,
     /// In the main conversation: since the call before was answered.
     pub between_ms: u64,
 }
@@ -74,6 +77,7 @@ impl Call {
             thought: 0,
             pictures: 0,
             sent_kb: 0,
+            ahead_kb: 0,
             between_ms: 0,
         }
     }
@@ -107,6 +111,9 @@ impl Call {
             line += &format!(" · {} picture{}", self.pictures, if self.pictures == 1 { "" } else { "s" });
         }
         line += &format!(" · {} KB", self.sent_kb);
+        if self.ahead_kb > 0 {
+            line += &format!(" ({} ahead)", self.ahead_kb);
+        }
         if step > 1 {
             line += &format!(" · {} s since the step before", s(self.between_ms));
         }

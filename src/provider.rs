@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod golden;
+mod head_start;
 pub mod ollama;
 pub mod probe;
 pub mod reach;
@@ -1137,6 +1138,9 @@ struct Attempt {
     silent: AtomicBool,
     /// Milliseconds until the server began to answer.
     waited: std::sync::atomic::AtomicU64,
+    /// Bytes that were still to send when the request was whole, where the
+    /// rest had gone ahead; else 0.
+    rest: std::sync::atomic::AtomicUsize,
     /// What had arrived of the reply when the line broke.
     left: std::sync::Mutex<Option<LlmResponse>>,
 }
@@ -1175,6 +1179,8 @@ pub struct ProviderClient {
     pub models: std::sync::Arc<crate::models::Registry>,
     /// Whether the server answers, shared the same way.
     pub reach: std::sync::Arc<reach::Reach>,
+    /// What the work's next request begins with, already on its way.
+    head_starts: std::sync::Arc<head_start::HeadStarts>,
 }
 
 impl ProviderClient {
@@ -1197,7 +1203,7 @@ impl ProviderClient {
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
         let models = std::sync::Arc::new(crate::models::Registry::new(&config));
-        Ok(Self { config, retry, client, models, reach })
+        Ok(Self { config, retry, client, models, reach, head_starts: Default::default() })
     }
 
     pub fn endpoint(&self) -> String {
@@ -1213,6 +1219,7 @@ impl ProviderClient {
             client: self.client.clone(),
             models: self.models.clone(),
             reach: self.reach.clone(),
+            head_starts: self.head_starts.clone(),
         }
     }
 
@@ -1436,7 +1443,7 @@ impl ProviderClient {
                     crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
                     let (first, parts) = (*first_token.lock().unwrap(), *parts.lock().unwrap());
-                    return Ok(self.finish_response(req, opts, &resolved, response, started, first, parts));
+                    return Ok(self.finish_response(req, opts, &resolved, response, started, first, parts, attempt.rest.load(Ordering::SeqCst)));
                 }
                 Err(err) => err,
             };
@@ -1621,7 +1628,9 @@ impl ProviderClient {
     }
 
     /// After a reply: inline reasoning split off (raw bytes kept), the
-    /// cache monitor fed, and the measured speed recorded.
+    /// cache monitor fed, and the measured speed recorded. `rest`: see
+    /// [`Attempt::rest`].
+    #[allow(clippy::too_many_arguments)]
     fn finish_response(
         &self,
         req: &ChatRequest,
@@ -1631,6 +1640,7 @@ impl ProviderClient {
         started: std::time::Instant,
         first_token: Option<std::time::Instant>,
         parts: crate::models::calls::Parts,
+        rest: usize,
     ) -> LlmResponse {
         let tags = &resolved.profile.reasoning.inline_tags;
         if !tags.is_empty() {
@@ -1638,9 +1648,25 @@ impl ProviderClient {
         }
         let total = started.elapsed();
         let wait = first_token.map_or(total, |first| first.duration_since(started));
-        let call = crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage);
-        self.models.record_call(call.with(parts, first_token, self.sent_pictures(req, resolved).len(), self.sent_bytes(req, resolved)));
+        // Some servers hold a call back until it is whole: what it took them
+        // to write it is no waiting, and says nothing of the line.
+        let wait = if total - wait < ONE_PIECE {
+            let writes = response.timings.as_ref().and_then(|t| t.generation_tps).or_else(|| self.models.pending(&req.model)?.generation_tps);
+            let writing = writes.filter(|tps| *tps > 0.0).and_then(|tps| Duration::try_from_secs_f64(response.usage.output_tokens as f64 / tps).ok());
+            wait.saturating_sub(writing.unwrap_or_default())
+        } else {
+            wait
+        };
+        let sent = self.sent_bytes(req, resolved);
+        let mut call = crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage).with(parts, first_token, self.sent_pictures(req, resolved).len(), sent);
+        if rest > 0 {
+            call.ahead_kb = sent.saturating_sub(rest) as u64 / 1000;
+        }
+        self.models.record_call(call);
         if opts.lane == Lane::Main {
+            if !response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+                self.head_starts.let_go();
+            }
             let usage = &response.usage;
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
             self.models.cache_after(&req.model, usage.cache_read_input_tokens as usize, prompt as usize);
@@ -1657,7 +1683,7 @@ impl ProviderClient {
         if short && told && matches!(opts.lane, Lane::Main | Lane::Agent) {
             let reading = known.map_or(0.0, |known| read as f64 / known);
             let server = &self.config.base_url;
-            crate::tools::picture::waited(server, self.sent_bytes(req, resolved), (wait.as_secs_f64() - reading).max(0.0), wait.as_secs_f64());
+            crate::tools::picture::waited(server, if rest > 0 { rest } else { sent }, (wait.as_secs_f64() - reading).max(0.0), wait.as_secs_f64());
             if let Some(rate) = crate::tools::picture::pace(server) {
                 self.models.observe(&req.model, |e| e.record_line(rate));
             }
@@ -1866,10 +1892,13 @@ impl ProviderClient {
         url: &str,
         body: &Value,
         model: &str,
+        lane: Lane,
         attempt: &Attempt,
     ) -> Result<reqwest::Response> {
         let headers = self.headers()?;
-        let bytes = serde_json::to_vec(body)?;
+        let ahead = lane == Lane::Main && self.head_starts.helps(url);
+        let (bytes, same) = if ahead { head_start::written(body)? } else { (serde_json::to_vec(body)?, 0) };
+        let bytes = bytes::Bytes::from(bytes);
         let failed = |e: reqwest::Error| {
             if e.is_connect() {
                 ProviderError::Connect(network_error_text(&e))
@@ -1878,9 +1907,23 @@ impl ProviderClient {
             }
         };
         let post = |headers| self.client.post(url).headers(headers);
-        let mut response = if bytes.len() >= upload::LARGE {
-            let (measured, pace) = upload::measured(bytes);
-            let response = self.answered(post(headers.clone()).body(measured), attempt, || pace.last()).await?.map_err(failed)?;
+        let mut early = None;
+        if let Some(start) = ahead.then(|| self.head_starts.take(url, &headers, &bytes)).flatten() {
+            let rest = bytes.slice(start.sent()..);
+            attempt.rest.store(rest.len(), Ordering::SeqCst);
+            if self.reach.awaited() {
+                self.reach.went_out();
+            }
+            early = self.answered(self.head_starts.finish(start, rest), attempt, || None).await?;
+            if early.is_none() {
+                attempt.rest.store(0, Ordering::SeqCst);
+            }
+        }
+        let mut response = if let Some(response) = early {
+            response
+        } else if bytes.len() >= upload::LARGE {
+            let (measured, pace) = upload::measured(bytes.clone());
+            let response = self.answered(post(headers.clone()).body(measured).send(), attempt, || pace.last()).await?.map_err(failed)?;
             if let Some(rate) = pace.get() {
                 crate::tools::picture::line(&self.config.base_url, rate);
                 let rate = crate::tools::picture::pace(&self.config.base_url).unwrap_or(rate);
@@ -1888,12 +1931,12 @@ impl ProviderClient {
             }
             response
         } else {
-            let body = if self.reach.awaited() { upload::told(bytes, self.reach.clone()) } else { bytes.into() };
-            self.answered(post(headers.clone()).body(body), attempt, || None).await?.map_err(failed)?
+            let body = if self.reach.awaited() { upload::told(bytes.clone(), self.reach.clone()) } else { bytes.clone().into() };
+            self.answered(post(headers.clone()).body(body).send(), attempt, || None).await?.map_err(failed)?
         };
         // A measured body cannot be sent on to another address by itself.
         if matches!(response.status().as_u16(), 307 | 308) {
-            response = self.answered(post(headers).json(body), attempt, || None).await?.map_err(failed)?;
+            response = self.answered(post(headers.clone()).json(body).send(), attempt, || None).await?.map_err(failed)?;
         }
         mark_reached(&self.config.base_url);
         let status = response.status();
@@ -1910,18 +1953,23 @@ impl ProviderClient {
             }
             .into());
         }
+        // The server has read this one; the line is free for what the next
+        // one begins with.
+        if ahead {
+            let waited = Duration::from_millis(attempt.waited.load(Ordering::SeqCst));
+            self.head_starts.begin(&self.client, url, &headers, bytes.slice(..same), waited);
+        }
         Ok(response)
     }
 
     /// Send, and wait for the server to begin its answer: as long as it
     /// takes, unless this server is known to begin soon. `moved` is when the
     /// last of the request went out.
-    async fn answered(&self, request: reqwest::RequestBuilder, attempt: &Attempt, moved: impl Fn() -> Option<std::time::Instant>) -> Result<reqwest::Result<reqwest::Response>> {
+    async fn answered<T>(&self, sending: impl std::future::Future<Output = T>, attempt: &Attempt, moved: impl Fn() -> Option<std::time::Instant>) -> Result<T> {
         let began = std::time::Instant::now();
         let since = || moved().unwrap_or(began);
         let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
         crate::pace::mark("sent");
-        let sending = request.send();
         tokio::pin!(sending);
         loop {
             tokio::select! {
@@ -1951,7 +1999,7 @@ impl ProviderClient {
         *attempt.added.lock().unwrap() = fields;
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let response = self.send_stream_request(&url, &body, &req.model, opts.lane, attempt).await?;
         let on_delta = &|delta: Delta| match delta {
             Delta::Call(mut so_far) => {
                 note_what_it_followed(&mut so_far, before);
@@ -1986,7 +2034,7 @@ impl ProviderClient {
             let room = ollama::room(&format!("{root} {}", req.model), ollama::need(&body), resolved.profile.limits.window());
             let body = ollama::body(&body, room);
             self.before_send(&req.model, opts, &body);
-            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model, attempt).await {
+            match self.send_stream_request(&format!("{root}/api/chat"), &body, &req.model, opts.lane, attempt).await {
                 Ok(response) => return self.read_reply(response, grammar, Some(ollama::Lines::default()), &req.model, attempt, on_delta).await,
                 // Also its answer for a model it does not have: the other
                 // address says that then.
@@ -1999,7 +2047,7 @@ impl ProviderClient {
         }
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let response = self.send_stream_request(&url, &body, &req.model, opts.lane, attempt).await?;
         self.read_reply(response, grammar, None, &req.model, attempt, on_delta).await
     }
 
@@ -2408,6 +2456,8 @@ pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 const AS_WRITTEN: &str = "eager_input_streaming";
 /// More than this many bytes of a broken-off text or call are kept.
 const WORTH_KEEPING: usize = 400;
+/// All of a reply within this time came at once.
+const ONE_PIECE: Duration = Duration::from_millis(50);
 
 pub const PARTIAL_ARGS_KEY: &str = "__meccha_partial_arguments";
 
@@ -2528,9 +2578,35 @@ fn is_turn_context(block: &Block) -> bool {
     matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::BROKEN_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
-/// A message of its own that holds only what the harness said.
+/// A message of its own that holds only what the harness said. Meccha marks
+/// what it writes ([`Message::from_meccha`]); a log from before the mark is
+/// read by the tags. A prompt without a tag is a task, whoever wrote it.
 fn only_harness(message: &Message) -> bool {
-    message.role == "user" && message.content.iter().any(is_turn_context) && message.content.iter().all(|b| is_turn_context(b) || matches!(b, Block::Image { .. }))
+    let noted = |b: &Block| matches!(b, Block::Text { text } if text.starts_with('<') && !crate::compaction::is_compaction_instruction(text));
+    let marked = message.said.as_deref() == Some("") && !message.content.is_empty() && message.content.iter().all(noted);
+    message.role == "user" && (marked || (message.content.iter().any(is_turn_context) && message.content.iter().all(|b| is_turn_context(b) || matches!(b, Block::Image { .. }))))
+}
+
+fn has_results(message: &Message) -> bool {
+    message.role == "user" && message.content.iter().any(|b| matches!(b, Block::ToolResult { .. }))
+}
+
+/// Whether the next reply is a step in the middle of work: the newest thing
+/// in front of the model is what came of its calls, with no more behind it
+/// than what the harness noted meanwhile.
+pub fn after_a_result(messages: &[Message]) -> bool {
+    messages.iter().rev().find(|m| !only_harness(m)).is_some_and(has_results)
+}
+
+/// `said` behind the last tool result in `message`.
+fn say_in_result(message: &mut Message, said: Vec<Block>) {
+    let Some(Block::ToolResult { content, .. }) = message.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) else { return };
+    for block in said {
+        if let Block::Text { text } = block {
+            content.push_str("\n\n");
+            content.push_str(&text);
+        }
+    }
 }
 
 /// Turn context that came with tool results moved into the last of them.
@@ -2544,29 +2620,27 @@ fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
     let folds = |m: &Message| {
         m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) && m.content.iter().any(is_turn_context)
     };
-    let results = |m: &Message| m.role == "user" && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
-    let follows = |i: usize| i > 0 && only_harness(&messages[i]) && results(&messages[i - 1]);
+    let follows = |i: usize| only_harness(&messages[i]) && has_results(&messages[i - 1]);
     if !messages.iter().any(folds) && !(1..messages.len()).any(follows) {
         return std::borrow::Cow::Borrowed(messages);
     }
     let mut out: Vec<Message> = Vec::with_capacity(messages.len());
     for message in messages {
-        match out.last_mut().filter(|last| results(last) && only_harness(message)) {
-            Some(last) => last.content.extend(message.content.iter().cloned()),
-            None => out.push(message.clone()),
-        }
-    }
-    for message in out.iter_mut().filter(|m| folds(m)) {
-        let (contexts, rest): (Vec<Block>, Vec<Block>) = std::mem::take(&mut message.content).into_iter().partition(is_turn_context);
-        message.content = rest;
-        if let Some(Block::ToolResult { content, .. }) = message.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) {
-            for context in contexts {
-                if let Block::Text { text } = context {
-                    content.push_str("\n\n");
-                    content.push_str(&text);
-                }
+        let mut message = message.clone();
+        if only_harness(&message) && out.last().is_some_and(has_results) {
+            let (said, more): (Vec<Block>, Vec<Block>) = message.content.into_iter().partition(|b| matches!(b, Block::Text { .. }));
+            if let Some(last) = out.last_mut() {
+                last.content.extend(more);
+                say_in_result(last, said);
             }
+            continue;
         }
+        if folds(&message) {
+            let (said, rest): (Vec<Block>, Vec<Block>) = std::mem::take(&mut message.content).into_iter().partition(is_turn_context);
+            message.content = rest;
+            say_in_result(&mut message, said);
+        }
+        out.push(message);
     }
     std::borrow::Cow::Owned(out)
 }
@@ -2758,12 +2832,13 @@ impl ProviderClient {
 /// Index of the first message of the current tool loop: just after the last
 /// user message that is a real prompt (not only tool results).
 fn current_tool_loop_start(messages: &[Message]) -> usize {
-    messages
-        .iter()
+    (0..messages.len())
         // A tool's image is tool output, not a new request from the user;
-        // nor is the harness's turn context.
-        .rposition(|m| {
+        // nor is the harness's turn context, or what it noted between steps.
+        .rfind(|&i| {
+            let m = &messages[i];
             m.role == "user"
+                && !(i > 0 && messages[i - 1].role == "user" && only_harness(m))
                 && m.content.iter().any(|b| {
                     // Nor is the compaction instruction appended to the
                     // history: the summary request must replay exactly what
@@ -3186,6 +3261,31 @@ mod tests {
         assert_eq!(current_tool_loop_start(&[Message::user_text("a"), result("a"), Message::user_text("now blue")]), 3);
     }
 
+    /// Whatever its tag is: Meccha knows what it wrote itself.
+    #[test]
+    fn a_note_between_two_steps_is_no_new_prompt() {
+        let result = |id: &str| Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: "done".into(), is_error: false }]);
+        let call = |id: &str| Message::assistant_blocks(vec![Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({}) }]);
+        let note = |text: &str| Message::from_meccha(text);
+        let mut messages = vec![Message::from_person("make a lamp", "make a lamp"), call("a"), result("a"), note("<others_join>\nh1 draws it\n</others_join>"), note("<it_stands>\nIs it done?\n</it_stands>")];
+        assert!(after_a_result(&messages) && after_a_result(&messages[..3]) && !after_a_result(&messages[..1]));
+        assert_eq!(current_tool_loop_start(&messages), 1);
+        let sent = fold_turn_context(&messages).into_owned();
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(&sent[2].content[..], [Block::ToolResult { content, .. }] if content == "done\n\n<others_join>\nh1 draws it\n</others_join>\n\n<it_stands>\nIs it done?\n</it_stands>"), "{:?}", sent[2]);
+        // What the person says is one, and so is a task, or what comes after an answer.
+        for (last, start) in [(Message::from_person("<steer>\nblue\n</steer>", "blue"), 6), (note("Go on with the mission."), 6)] {
+            messages.push(last);
+            assert!(!after_a_result(&messages));
+            assert_eq!(current_tool_loop_start(&messages), start);
+            assert_eq!(fold_turn_context(&messages).len(), 4);
+            messages.pop();
+        }
+        messages.extend([Message::assistant_text("It hangs."), note("<work_left>\nThe shade is missing.\n</work_left>")]);
+        assert!(!after_a_result(&messages));
+        assert_eq!((current_tool_loop_start(&messages), fold_turn_context(&messages).len()), (7, 5));
+    }
+
     #[test]
     fn only_the_current_tool_loop_replays_thinking_to_other_servers() {
         let think = |t: &str| Block::Thinking { thinking: t.into(), signature: Some("sig".into()), field: None, raw: None };
@@ -3322,6 +3422,23 @@ mod tests {
 
     /// Going on at the last event must not cost the connection: the rest of
     /// the body is read aside, and a later request finds it in the pool.
+    #[test]
+    fn writing_a_call_that_comes_in_one_piece_is_no_waiting() {
+        let client = mock_client("http://127.0.0.1:9");
+        let started = std::time::Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let waited = |first: std::time::Instant| {
+            let usage = Usage { output_tokens: 150, ..Usage::default() };
+            let timings = Some(Timings { generation_tps: Some(100.0), prefill_tps: None, from_server: true });
+            let reply = LlmResponse { content: Vec::new(), stop_reason: "tool_use".into(), usage, model: "mock".into(), timings };
+            let before = client.models.call_totals().wait_ms;
+            client.finish_response(&req(), CallOptions::lane(Lane::Main), &client.profile("mock"), reply, started, Some(first), Default::default(), 0);
+            client.models.call_totals().wait_ms - before
+        };
+        let held_back = waited(std::time::Instant::now());
+        assert!((400..1_500).contains(&held_back), "{held_back}");
+        assert_eq!(waited(started + Duration::from_millis(700)), 700, "it was heard from its first word on");
+    }
+
     #[tokio::test]
     async fn the_connection_is_reused_after_a_reply_whose_body_ended_later() {
         let listener = crate::mock_server::listener();

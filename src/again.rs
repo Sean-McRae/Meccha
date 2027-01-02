@@ -99,11 +99,13 @@ fn numbers(command: &str) -> (String, Vec<String>) {
 }
 
 /// A line without what differs from run to run of the same thing: times,
-/// speeds and shares.
+/// speeds and shares. Numbers in a row are none of these: a board, a list.
 fn steady(line: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"\d+[.,:]\d[\d.,:]*|\b\d+\s?(?:ms|us|ns|µs|s|sec|m|h|fps|%|[KMG]i?B)\b|0x[0-9a-f]+").unwrap());
-    re.replace_all(line.trim(), "#").split_whitespace().collect::<Vec<_>>().join(" ")
+    let list = |n: &str| n.split(',').count() > 2 && n.split(',').skip(1).any(|part| part.len() != 3);
+    let out = re.replace_all(line.trim(), |found: &regex::Captures| if list(&found[0]) { found[0].to_string() } else { "#".to_string() });
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Runs {
@@ -498,6 +500,12 @@ fn is_program(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_board_is_another_result_and_another_time_is_not() {
+        assert_ne!(steady(r#"{"b":"[[0,0,0],[2,0,1]]"}"#), steady(r#"{"b":"[[0,0,0],[2,1,1]]"}"#));
+        assert_eq!(steady("3 passed, 1,234,567 bytes in 0.41s"), steady("3 passed, 1,234,999 bytes in 0.47s"));
+    }
 
     #[test]
     fn a_check_that_comes_out_by_chance_is_said_once() {

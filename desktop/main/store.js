@@ -13,6 +13,7 @@ const { playtestDir, realModel } = require('./flags.js');
 const { handle, handleSync, send, errorText } = require('./ipc.js');
 
 const GAP = 1500; // between two writes, at least
+const REST = 20; // and so many times as long as the last one took: the file has all chats
 
 const stateFile = () => path.join(app.getPath('userData'), 'desktop-state.json');
 const prefsFile = () => path.join(app.getPath('userData'), 'desktop-prefs.json');
@@ -20,6 +21,7 @@ const prefsFile = () => path.join(app.getPath('userData'), 'desktop-prefs.json')
 let base = null; // everything but the chats, as JSON
 let chats = new Map(); // chat id -> its JSON
 let loaded = null; // the file as it was read, until the first save takes it apart
+let early = null; // the file being read while the window is made, or its text that nobody has looked into yet
 let folders = [];
 let aside = ''; // where a file went that could not be read
 let blocked = ''; // why nothing may be written: it would replace chats that nobody has read
@@ -41,9 +43,10 @@ function patiently(act, ms = 1000) {
 }
 
 function readState() {
-  let raw;
+  let raw = typeof early === 'string' ? early : null;
+  early = null;
   try {
-    raw = patiently(() => fs.readFileSync(stateFile(), 'utf8'));
+    if (raw === null) raw = patiently(() => fs.readFileSync(stateFile(), 'utf8'));
   } catch (err) {
     if (err.code !== 'ENOENT') block(err);
     return null;
@@ -89,6 +92,7 @@ function savePrefs(prefs) {
 }
 
 function takeApart() {
+  if (typeof early === 'string') loaded = loaded || readState();
   if (!loaded) return;
   const { chats: saved, ...rest } = loaded.state;
   loaded = null;
@@ -136,6 +140,7 @@ let version = 0; // counts the changes
 let onDisk = 0; // the change the file on disk has
 let writing = false;
 let lastEnd = 0;
+let took = 0;
 let timer = null;
 let failure = null; // why the last write failed, until one succeeds
 let failures = 0;
@@ -177,10 +182,11 @@ async function writeFile() {
 /** Until it is on disk: after a failure again, with growing pauses. */
 function writeSoon() {
   if (blocked || writing || timer || !dirty()) return;
-  const gap = failures ? Math.min(30000, 500 * 2 ** failures) : GAP;
+  const gap = failures ? Math.min(30000, 500 * 2 ** failures) : Math.max(GAP, Math.min(10000, took * REST));
   timer = setTimeout(async () => {
     timer = null;
     writing = true;
+    const from = Date.now();
     try {
       wrote(await writeFile());
     } catch (err) {
@@ -188,6 +194,7 @@ function writeSoon() {
     }
     writing = false;
     lastEnd = Date.now();
+    took = lastEnd - from;
     writeSoon();
   }, Math.max(0, lastEnd + gap - Date.now()));
 }
@@ -231,16 +238,37 @@ function save(update) {
 
 function installStore() {
   const off = playtestDir && realModel;
-  handle('store:load', () => {
+  let given = false; // the text went to the page as it was read
+  let reading = null;
+  if (!off && !loaded) {
+    reading = fs.promises.readFile(stateFile(), 'utf8').catch(() => null);
+    early = reading;
+    reading.then((raw) => { if (early === reading) early = raw; });
+  }
+  handle('store:load', async () => {
     if (off) return null;
     if (base !== null) return [...pieces()].join(''); // the page starts again
+    // To its end, also when somebody else has looked into the file since: on
+    // Windows nothing takes the place of a file that is still open.
+    await reading;
+    const raw = typeof early === 'string' ? early : null;
+    if (raw && !loaded && !given) {
+      given = true;
+      // The page looks into it at the same time. When it is no good, it asks
+      // once more and gets what follows here.
+      setImmediate(() => {
+        if (base === null && !loaded) loaded = readState();
+        if (!loaded) return;
+        folders = foldersOf(loaded.state);
+        loaded.raw = null;
+      });
+      return raw;
+    }
     loaded = loaded || readState();
     // Folders and chats are gone from view, but not how the person likes the window.
     if (!loaded) return aside || blocked ? JSON.stringify({ version: 2, prefs: readPrefs() }) : null;
     folders = foldersOf(loaded.state);
-    const { raw } = loaded;
-    loaded.raw = null;
-    return raw || JSON.stringify(loaded.state);
+    return loaded.raw || JSON.stringify(loaded.state);
   });
   // Told once: a page that starts again has said it already.
   handle('store:aside', () => {

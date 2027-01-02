@@ -12,12 +12,14 @@ use crate::research::{self, chunks, citations, html, lookup, pdf, registry, site
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const SEARCH_LIMIT: usize = 8;
-/// How long the search pages are alone before the services are asked too.
-const PAGES_FIRST: Duration = Duration::from_secs(5);
+/// How long one way of searching is alone before the other is asked too.
+const HEAD_START: Duration = Duration::from_secs(2);
 /// The longest any search may take: all its parts end by themselves before.
 const WHOLE_SEARCH: Duration = Duration::from_secs(90);
 /// Pages up to this many chars are returned whole.
@@ -26,7 +28,7 @@ const WHOLE_PAGE: usize = 16_000;
 const READ_WINDOW: usize = 12_000;
 const MAX_READ: usize = 40_000;
 /// Chars of best-matching sections shown for a prompt on a large page.
-const CHUNK_BUDGET: usize = 9_000;
+const CHUNK_BUDGET: usize = 12_000;
 const CHUNK_TARGET: usize = 1_200;
 const MAX_BODY: usize = 10 * 1024 * 1024;
 /// A near-identical query in the same session within this window reuses
@@ -221,35 +223,56 @@ async fn run_chain(cfg: &ResearchConfig, search: &SearchQuery) -> Report {
     chain::run(&kinds, search, &health, Pace::default(), |kind| query_backend(kind, search, cfg)).await
 }
 
-/// The search pages first; the services begin when these are silent for a
-/// moment or have failed. The first with something usable is the answer.
+/// The search pages and the services, one a moment before the other. The
+/// first with something usable is the answer, and begins the next time: where
+/// the pages turn programs away, each search would wait for them in vain.
 async fn first_usable(cfg: &ResearchConfig, search: &SearchQuery, so_far: &SoFar) -> Report {
     if cfg.backends.is_some() || !lookup::possible() {
         return run_chain(cfg, search).await;
     }
-    let failed = tokio::sync::Notify::new();
-    let look = async {
+    static PAGES_LEAD: AtomicBool = AtomicBool::new(true);
+    let pages = async {
         let answer = lookup::look(search).await;
-        if answer.good == 0 {
-            failed.notify_one();
-        }
         let report = Report { answered: answer.used.len(), good: answer.good, lists: answer.lists, used: answer.used, problems: answer.problems };
         keep(so_far, &report);
         report
     };
     let services = async {
-        let _ = tokio::time::timeout(PAGES_FIRST, failed.notified()).await;
         let report = run_chain(cfg, search).await;
         keep(so_far, &report);
         report
     };
-    tokio::pin!(look, services);
+    let lead = PAGES_LEAD.load(Ordering::Relaxed);
+    let (report, led) = if lead { in_turn(pages, services, HEAD_START).await } else { in_turn(services, pages, HEAD_START).await };
+    if report.good > 0 {
+        PAGES_LEAD.store(led == lead, Ordering::Relaxed);
+    }
+    report
+}
+
+/// `first`, and `second` beside it once the first has found nothing or is
+/// silent for `head`; and whether the answer is the first one's.
+async fn in_turn(first: impl Future<Output = Report>, second: impl Future<Output = Report>, head: Duration) -> (Report, bool) {
+    let failed = tokio::sync::Notify::new();
+    let first = async {
+        let report = first.await;
+        if report.good == 0 {
+            failed.notify_one();
+        }
+        report
+    };
+    let second = async {
+        let _ = tokio::time::timeout(head, failed.notified()).await;
+        second.await
+    };
+    tokio::pin!(first, second);
     let (first, second) = tokio::select! {
         biased;
-        report = &mut look => if report.good > 0 { return report } else { (report, services.await) },
-        report = &mut services => if report.good > 0 { return report } else { (look.await, report) },
+        report = &mut first => if report.good > 0 { return (report, true) } else { (report, second.await) },
+        report = &mut second => if report.good > 0 { return (report, false) } else { (first.await, report) },
     };
-    both(first, second)
+    let led = first.good > 0;
+    (both(first, second), led)
 }
 
 /// The keyless services that answer best, when all of them have asked for a
@@ -856,8 +879,58 @@ async fn nearby_links(client: &reqwest::Client, url: &str, error_page: String) -
     citations::similar_links(url, &pages, 5)
 }
 
+/// The pages of a site whose own search is open to programs that fit the name
+/// of a missing one: a name written from memory is often nearly right.
+async fn by_its_name(url: &str, cfg: &ResearchConfig) -> Vec<String> {
+    let Some((host, name)) = reqwest::Url::parse(url).ok().and_then(|u| Some((u.host_str()?.to_string(), last_part(&u)?))) else { return Vec::new() };
+    let search = SearchQuery::parse(&name.replace(['_', '-'], " "), &[host], &[]);
+    let Some(place) = backends::places_for(&search).0.first().copied() else { return Vec::new() };
+    if search.text.is_empty() || backends::with_health(|h| h.available(place, SystemTime::now())).is_err() {
+        return Vec::new();
+    }
+    match tokio::time::timeout(Duration::from_secs(4), query_backend(place, &search, cfg)).await {
+        Ok(Outcome::Results(hits)) => hits.into_iter().map(|h| h.url).filter(|u| search.admits(u)).take(4).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The last part of an address, as it reads.
+fn last_part(url: &reqwest::Url) -> Option<String> {
+    url.path_segments()?.filter(|p| !p.is_empty()).last().map(backends::percent_decode)
+}
+
+/// Whether two addresses of one site are the same but for capitals, accents,
+/// apostrophes and the like.
+fn same_name(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(a), reqwest::Url::parse(b)) else { return false };
+    let letters = |u: &reqwest::Url| -> String {
+        let path = rank::plain(&backends::percent_decode(u.path()));
+        path.chars().filter(|c| c.is_alphanumeric() && !('\u{2b0}'..='\u{2ff}').contains(c)).collect()
+    };
+    let (one, other) = (letters(&a), letters(&b));
+    same_site(&a, &b) && a.query().is_none() && b.query().is_none() && one.chars().count() > 3 && one == other
+}
+
+/// Whether a redirect to another host may be followed without a call of its
+/// own: WebFetch of it is allowed, and it does not lead from the web into a
+/// local network. Within one, both hosts must have been allowed.
+async fn may_follow(ctx: &ToolContext, from: &str, to: &str) -> bool {
+    use crate::security::egress;
+    let (Some(from), Some(host)) = (egress::host_of(from), egress::host_of(to).filter(|_| to.starts_with("http"))) else { return false };
+    if !super::pictures::allowed(ctx, to) {
+        return false;
+    }
+    egress::resolve_private(&host, 443).await.is_none() || egress::local_permitted(&host) && egress::resolve_private(&from, 443).await.is_some()
+}
+
+/// How many addresses are followed from one to the next in one call.
+const MOVES: usize = 4;
+
 enum Fetched {
     Entry(PageEntry, String),
+    /// The page is at another address, which may be opened under the same
+    /// rules; how that is known; and whether the one asked for is a page.
+    Elsewhere { to: String, how: String, exists: bool },
     /// A finished answer (redirect notice); not an error.
     Message(String),
     Error(String),
@@ -991,6 +1064,9 @@ async fn fetch_page(
     if status.is_redirection() {
         let location = header_value(&response, reqwest::header::LOCATION).unwrap_or_default();
         let to = reqwest::Url::parse(&final_url).ok().and_then(|base| base.join(&location).ok()).map(|u| u.to_string()).unwrap_or(location);
+        if may_follow(ctx, &final_url, &to).await {
+            return Fetched::Elsewhere { how: format!("{final_url} redirects to {to}"), to, exists: true };
+        }
         return Fetched::Message(format!(
             "URL: {final_url}\nRedirect: HTTP {} to a different host\n\n{final_url} redirects to {to}. WebFetch that URL to read it.",
             status.as_u16()
@@ -1007,11 +1083,19 @@ async fn fetch_page(
         let close = citations::FetchView::for_session(&ctx.session_id, &cache_root).close_link(&final_url);
         let site = if matches!(code, 404 | 410) && close.is_none() {
             let error_page = read_limited(response, 512 * 1024).await.map(|(b, _)| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-            nearby_links(client, &final_url, error_page).await
+            let (mut links, near) = tokio::join!(by_its_name(&final_url, cfg), nearby_links(client, &final_url, error_page));
+            links.extend(near);
+            let mut told = std::collections::HashSet::new();
+            links.retain(|link| told.insert(research::normalize_url(link)));
+            links.truncate(6);
+            links
         } else {
             Vec::new()
         };
         citations::record_seen(&ctx.session_id, site.iter().map(String::as_str));
+        if let Some(there) = close.iter().chain(&site).find(|link| matches!(code, 404 | 410) && same_name(link, &final_url) && super::pictures::allowed(ctx, link)) {
+            return Fetched::Elsewhere { to: there.clone(), how: format!("{final_url} does not exist (HTTP {code}); {there} is the page of that name"), exists: false };
+        }
         return Fetched::Error(not_found_message(code, &final_url, close, &site));
     }
     let content_type = header_value(&response, reqwest::header::CONTENT_TYPE).unwrap_or_default();
@@ -1102,7 +1186,8 @@ fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usi
             given.extend(best.iter().map(|c| (c.start, c.end)));
             for c in &best {
                 let under = c.heading.as_deref().map(|h| format!(" · under \"{h}\"")).unwrap_or_default();
-                out.push_str(&format!("[chars {}–{}{under}]\n{}\n\n", c.start, c.end, c.text.trim()));
+                let cut = if all.iter().any(|next| next.goes_on && next.start == c.end) { format!(" · goes on at offset {}", c.end) } else { String::new() };
+                out.push_str(&format!("[chars {}–{}{under}{cut}]\n{}\n\n", c.start, c.end, c.text.trim()));
             }
             out.push_str(&format!(
                 "[Large page: {total_label} chars. Showed the outline and {} best-matching sections ({} chars). Read any part with offset=<char position> (from the outline or a section range) and optional limit (up to {MAX_READ});{} a different prompt picks other sections.]",
@@ -1246,7 +1331,7 @@ async fn llms_note(client: &reqwest::Client, url: &str, prompt: &str) -> Option<
         let body = match known {
             Some(body) => body,
             None => {
-                let body = match client.get(&llms_url).timeout(Duration::from_secs(6)).send().await {
+                let body = match client.get(&llms_url).timeout(Duration::from_secs(2)).send().await {
                     Ok(r) if r.status().is_success() => {
                         let ct = header_value(&r, reqwest::header::CONTENT_TYPE).unwrap_or_default();
                         r.text().await.ok().filter(|b| registry::looks_like_llms_txt(&ct, b))
@@ -1323,30 +1408,49 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             ));
         }
     }
-    let (target, rewrite_note) = match rewrite_url(url) {
+    let (mut target, rewrite_note) = match rewrite_url(url) {
         Some((to, note)) => (to, Some(note)),
         None => (url.to_string(), None),
     };
     let cfg = ResearchConfig::load();
-    let cached = cache::load_page(&cache_root, &target);
-    let now = chrono::Utc::now();
-    let needs_full = raw && cached.as_ref().map(|c| c.full_text.is_none()).unwrap_or(false);
-    let decision = if needs_full { PageDecision::Fetch } else { cache::page_decision(cached.as_ref(), now, refresh) };
-    let fetched = match decision {
-        PageDecision::UseCached => {
-            let entry = cached.expect("UseCached implies an entry");
-            let label = format!("cache, fetched {}", research::age_label(&entry.fetched_at, now));
-            Fetched::Entry(entry, label)
+    let mut moved: Vec<String> = Vec::new();
+    // The address the answer may be cited by: never one that does not exist.
+    let mut asked = url.to_string();
+    let fetched = loop {
+        let cached = cache::load_page(&cache_root, &target);
+        let now = chrono::Utc::now();
+        let needs_full = raw && cached.as_ref().map(|c| c.full_text.is_none()).unwrap_or(false);
+        let decision = if needs_full { PageDecision::Fetch } else { cache::page_decision(cached.as_ref(), now, refresh) };
+        let fetched = match decision {
+            PageDecision::UseCached => {
+                let entry = cached.expect("UseCached implies an entry");
+                let label = format!("cache, fetched {}", research::age_label(&entry.fetched_at, now));
+                Fetched::Entry(entry, label)
+            }
+            PageDecision::Revalidate(headers) => fetch_page(ctx, &client, &target, cached, headers, raw, &cfg).await,
+            PageDecision::Fetch => fetch_page(ctx, &client, &target, None, Vec::new(), raw, &cfg).await,
+        };
+        match fetched {
+            // What stands between is read at once: another call would only
+            // repeat the address.
+            Fetched::Elsewhere { to, how, exists } if moved.len() < MOVES => {
+                if !exists {
+                    asked = to.clone();
+                }
+                target = to;
+                moved.push(how);
+            }
+            other => break other,
         }
-        PageDecision::Revalidate(headers) => fetch_page(ctx, &client, &target, cached, headers, raw, &cfg).await,
-        PageDecision::Fetch => fetch_page(ctx, &client, &target, None, Vec::new(), raw, &cfg).await,
     };
     let (entry, source) = match fetched {
         Fetched::Entry(entry, source) => (entry, source),
+        Fetched::Elsewhere { how, .. } => return ToolOutcome::err(format!("WebFetch was sent from address to address without reaching a page; the last: {how}. Use another source.")),
         Fetched::Message(text) => return ToolOutcome::ok(text),
-        Fetched::Error(text) => return ToolOutcome::err(text),
+        Fetched::Error(text) if moved.is_empty() => return ToolOutcome::err(text),
+        Fetched::Error(text) => return ToolOutcome::err(format!("{text} ({})", moved.join("; "))),
     };
-    citations::record_fetch(&ctx.session_id, url, &entry.final_url, &entry.url);
+    citations::record_fetch(&ctx.session_id, &asked, &entry.final_url, &entry.url);
     let text = if raw { entry.full_text.clone().unwrap_or_else(|| entry.text.clone()) } else { entry.text.clone() };
     let mut out = format!("URL: {}\nContent-Type: {}\n", entry.final_url, entry.content_type);
     if let Some(title) = &entry.title {
@@ -1356,8 +1460,11 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Some(note) = rewrite_note {
         out.push_str(&format!("Rewritten: {note}\n"));
     }
-    if !raw && entry.content_type.contains("html") {
-        out.push_str("Extraction: main content only (raw=true for the whole page text)\n");
+    for how in &moved {
+        out.push_str(&format!("Moved: {}\n", research::shorten(how, 300)));
+    }
+    if entry.content_type.contains("html") {
+        out.push_str(if raw { "Extraction: the whole page text (offsets differ from those of the main content)\n" } else { "Extraction: main content only (raw=true for the whole page text)\n" });
     }
     if !prompt.is_empty() {
         out.push_str(&format!("Prompt: {}\n", research::shorten(&prompt, 200)));
@@ -1437,6 +1544,62 @@ mod tests {
         assert_eq!(parent_urls("https://a.example/b/c/d/e.html?q=1#x"), vec!["https://a.example/b/c/d/", "https://a.example/b/c/", "https://a.example/"]);
         assert_eq!(parent_urls("https://a.example/b"), vec!["https://a.example/"]);
         assert!(parent_urls("https://a.example/").is_empty());
+    }
+
+    #[test]
+    fn a_name_that_is_nearly_right_is_the_page_of_that_name() {
+        let wiki = |name: &str| format!("https://wiki.example/wiki/{name}");
+        for (wrong, right) in [("Mesoamerican_long_count_calendar", "Mesoamerican_Long_Count_calendar"), ("Tzolk%C2%B4in", "Tzolk%CA%BCin"), ("Tzolk'in", "Tzolk%CA%BCin"), ("Akashi-Kaikyo_Bridge", "Akashi_Kaiky%C5%8D_Bridge")] {
+            assert!(same_name(&wiki(wrong), &wiki(right)), "{wrong}");
+        }
+        assert!(!same_name(&wiki("Maya_calendar_round"), &wiki("Maya_calendar")));
+        assert!(!same_name(&wiki("Haab"), "https://other.example/wiki/Haab"));
+        assert!(!same_name("https://a.example/doc?id=1", "https://a.example/doc?id=2"));
+        assert!(!same_name("https://a.example/v1/install", "https://a.example/v3/install"), "another version");
+        assert!(!same_name("https://a.example/v1", "https://a.example/V1"), "too short to tell");
+    }
+
+    /// A site on this computer: a page that moved to another host, one whose
+    /// name differs in a letter, and the folder that links to it.
+    async fn a_small_site() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = [0u8; 4096];
+                let n = stream.read(&mut asked).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&asked[..n]).to_string();
+                let page = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let answer = match request.split_whitespace().nth(1).unwrap_or("/") {
+                    "/old" => format!("HTTP/1.1 301 Moved\r\nLocation: http://localhost:{port}/docs/Install_Guide\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "/docs/" => page("<a href=\"/docs/Install_Guide\">Install</a>"),
+                    "/docs/Install_Guide" => page("<main><h1>Install</h1><p>Turn the key twice.</p></main>"),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone".to_string(),
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_page_that_moved_or_is_misspelt_is_read_in_the_same_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext { session_id: format!("moved-{}", uuid::Uuid::new_v4().simple()), ..crate::tools::tests::test_context(dir.path()) };
+        let port = a_small_site().await;
+        for host in ["127.0.0.1", "localhost"] {
+            crate::security::egress::permit_local(host);
+        }
+        let moved = web_fetch(&ctx, &serde_json::json!({"url": format!("http://127.0.0.1:{port}/old")})).await;
+        assert!(!moved.is_error && moved.output.contains("Turn the key twice.") && moved.output.contains(&format!("/old redirects to http://localhost:{port}/docs/Install_Guide")), "{}", moved.output);
+        let wrong = format!("http://127.0.0.1:{port}/docs/install-guide");
+        let named = web_fetch(&ctx, &serde_json::json!({"url": wrong})).await;
+        assert!(!named.is_error && named.output.contains("Turn the key twice.") && named.output.contains("does not exist (HTTP 404)"), "{}", named.output);
+        let cache = cache::cache_root(&ctx.cwd, &ctx.session_dir);
+        assert!(citations::fetched_page(&ctx.session_id, &wrong, &cache).is_none(), "what does not exist is no source");
+        let gone = web_fetch(&ctx, &serde_json::json!({"url": format!("http://127.0.0.1:{port}/docs/prices")})).await;
+        assert!(gone.is_error && gone.output.contains("does not exist"), "{}", gone.output);
     }
 
     #[test]
@@ -1543,6 +1706,26 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut stuck.0).await.is_err());
         drop(stuck);
         assert!(began.elapsed() < Duration::from_millis(700));
+    }
+
+    #[tokio::test]
+    async fn of_two_ways_to_search_the_second_waits_only_while_the_first_may_answer() {
+        let way = |ms: u64, good: usize| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Report { good, used: vec![format!("after {ms}")], ..Default::default() }
+        };
+        let head = Duration::from_millis(300);
+        let began = Instant::now();
+        let (report, led) = in_turn(way(10, 1), way(1, 1), head).await;
+        assert!(led && report.used == ["after 10"], "{:?}", report.used);
+        // One that found nothing is not waited out.
+        let (report, led) = in_turn(way(10, 0), way(1, 1), head).await;
+        assert!(!led && report.good == 1 && began.elapsed() < head, "{:?}", began.elapsed());
+        let (report, led) = in_turn(way(5_000, 1), way(1, 1), Duration::from_millis(20)).await;
+        assert!(!led && report.used == ["after 1"], "{:?}", report.used);
+        // The second has nothing: then the first is waited for.
+        let (report, led) = in_turn(way(60, 1), way(1, 0), Duration::from_millis(5)).await;
+        assert!(led && report.good == 1);
     }
 
     #[test]

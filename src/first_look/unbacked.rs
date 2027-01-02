@@ -380,7 +380,14 @@ impl Seen {
             for block in &message.content {
                 match block {
                     Block::Text { text } => {
+                        // The clock, the free memory and the digits of a folder are nobody's
+                        // figures: a sum of two of them backs anything by chance.
+                        let own = ["<environment>", "<turn_context>"].iter().any(|open| text.starts_with(open));
+                        let before = own.then(|| (self.recent.clone(), self.columns.clone()));
                         self.read(text);
+                        if let Some(before) = before {
+                            (self.recent, self.columns) = before;
+                        }
                         if super::moments::from_the_web(block) {
                             self.open(text);
                         }
@@ -681,6 +688,20 @@ mod tests {
         let own = json!({"file_path": "package.json", "content": "{\"version\": \"1.0.0\", \"dependencies\": {\"zod\": \"^3.22.4\"}}"});
         assert_eq!(said(&seen.message(&call("Write", own))), ["zod@3.22.4"]);
         assert_eq!(said(&seen.message(&call("Bash", json!({"command": "pip install numpy==1.26.4"})))), ["numpy==1.26.4"]);
+    }
+
+    /// 282 by 22 is 12.82: a remembered price that the clock seemed to back.
+    #[test]
+    fn the_clock_and_the_names_of_folders_back_no_figure() {
+        let pay = "The minimum wage is 12.82 euros an hour.";
+        let after = |text: &str| {
+            let mut seen = asked("write the leaflet for our staff");
+            seen.message(&Message::user_text(text));
+            seen.message(&call("Write", json!({"file_path": "leaflet.md", "content": pay})))
+        };
+        assert_eq!(said(&after("<environment>\nStarted 2027-01-02 11:22, working directory /tmp/282\n</environment>")), ["12.82 euros"]);
+        assert!(after("282 euros for 22 hours").is_empty());
+        assert!(after("<environment>\nwage.txt: 12.82 euros an hour\n</environment>").is_empty());
     }
 
     #[test]
