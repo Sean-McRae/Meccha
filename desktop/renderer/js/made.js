@@ -7,14 +7,17 @@ import { filesOf, pathInfo, tasksOf, toolCalls } from './activity.js';
 
 // ── What the chat says (pure, for scripts/made.test.js) ──────────────────
 
+// The disk's clock goes in steps, and what lay there before is the person's.
+const EARLY = 50;
+
 /** When Meccha worked: each reply, and each command that went on behind it. */
 export function spansOf(chat, now = Date.now()) {
   const spans = [];
   for (const msg of chat.messages || []) {
     if (msg.role !== 'assistant' || !msg.startedAt) continue;
-    spans.push([msg.startedAt - 1000, (msg.endedAt || (msg.done ? msg.startedAt : now)) + 3000]);
+    spans.push([msg.startedAt - EARLY, (msg.endedAt || (msg.done ? msg.startedAt : now)) + 3000]);
   }
-  for (const task of tasksOf(chat.live)) if (task.startedAt) spans.push([task.startedAt - 1000, (task.at || now) + 3000]);
+  for (const task of tasksOf(chat.live)) if (task.startedAt) spans.push([task.startedAt - EARLY, (task.at || now) + 3000]);
   return spans;
 }
 
@@ -94,7 +97,7 @@ const RANK = ['film', 'document', 'image', 'table', 'sound', 'archive', 'folder'
 /** Those a reply made, what the person most likely looks for first. */
 export function filesOfReply(files, msg) {
   if (!msg.startedAt || !msg.done) return [];
-  const [from, to] = [msg.startedAt - 1000, (msg.endedAt || msg.startedAt) + 3000];
+  const [from, to] = [msg.startedAt - EARLY, (msg.endedAt || msg.startedAt) + 3000];
   return files.filter((f) => f.state === 'new' && f.born >= from && f.born <= to).sort((a, b) => RANK.indexOf(a.sort) - RANK.indexOf(b.sort) || b.at - a.at);
 }
 

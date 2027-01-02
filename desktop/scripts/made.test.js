@@ -144,7 +144,7 @@ test('what the chat says: when Meccha worked, and which paths it spoke of', asyn
     live: { tasks: [{ id: 'bg_1', command: 'render', status: 'completed', started_at: new Date(50000).toISOString(), ended_at: new Date(90000).toISOString() }] },
     messages: [{ role: 'user', text: 'C:\\mine.txt' }, { role: 'assistant', done: true, startedAt: 10000, endedAt: 20000, blocks: [] }, { role: 'assistant', done: false, startedAt: 30000, blocks: [] }, { role: 'assistant', done: true, blocks: [] }],
   };
-  assert.deepStrictEqual(m.spansOf(chat, 40000), [[9000, 23000], [29000, 43000], [49000, 93000]]);
+  assert.deepStrictEqual(m.spansOf(chat, 40000), [[9950, 23000], [29950, 43000], [49950, 93000]]);
   assert.deepStrictEqual(m.pathsIn('Saved to C:\\Users\\Robin\\Videos\\demo.mp4. See "/home/robin/my notes/a b.md", ~/x/y.png:12 and https://example.com/a/b.html or src/a.ts'), ['/home/robin/my notes/a b.md', 'C:\\Users\\Robin\\Videos\\demo.mp4', '~/x/y.png']);
   const messages = [{ role: 'assistant', blocks: [{ type: 'text', text: 'In /a/one.md' }, { type: 'tool', input: { command: 'ffmpeg -i x "/b/two.mp4"', more: [{ to: '/b/three.png' }] }, result: 'wrote /c/four.csv' }] }, { role: 'user', text: '/no/five.md' }];
   assert.deepStrictEqual(m.namedIn(messages), ['/a/one.md', '/b/two.mp4', '/b/three.png', '/c/four.csv']);

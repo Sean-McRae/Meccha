@@ -155,7 +155,11 @@ function lockDown(win) {
     openOutside(url);
     return { action: 'deny' };
   });
+  // A PDF is shown by Chromium's own viewer, in a frame of its own: the file
+  // at the address made for it (made.js), and in that the viewer.
+  const ofPdf = (url) => /^(?:meccha-media:\/\/file\/|chrome-extension:\/\/mhjfbmdgcfjbbpaeojofohoefgiehjai\/)/.test(url);
   const stay = (event) => {
+    if (event.isMainFrame === false && ofPdf(event.url)) return;
     if (event.isMainFrame !== false && isPage(event.url)) return; // a reload
     event.preventDefault();
     if (event.isMainFrame !== false && /^https?:/i.test(event.url)) openOutside(event.url);

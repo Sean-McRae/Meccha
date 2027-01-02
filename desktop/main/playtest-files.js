@@ -29,12 +29,15 @@ const FILM = `new Promise((go, fail) => {
 async function files({ win, js, call, get, until, shot, check, project }) {
   const real = { openPath: shell.openPath, showItemInFolder: shell.showItemInFolder };
   const opened = [];
-  shell.openPath = async (file) => { opened.push(['open', path.relative(project(), file).replace(/\\/g, '/')]); return ''; };
-  shell.showItemInFolder = (file) => opened.push(['show', path.relative(project(), file).replace(/\\/g, '/')]);
+  // The machine may write the same folder in two ways (RUNNER~1).
+  const from = (file) => path.relative(fs.realpathSync.native(project()), fs.realpathSync.native(file)).replace(/\\/g, '/');
+  shell.openPath = async (file) => { opened.push(['open', from(file)]); return ''; };
+  shell.showItemInFolder = (file) => opened.push(['show', from(file)]);
   try {
     fs.writeFileSync(path.join(project(), 'film.bin'), Buffer.from(await js(FILM)));
     fs.writeFileSync(path.join(project(), 'film.js'), "const fs = require('fs');\nfs.mkdirSync('out', { recursive: true });\nfs.writeFileSync('out/clip.webm', fs.readFileSync('film.bin'));\nfs.writeFileSync('out/tide.csv', 'hour,metres\\n6,1.2\\n');\nfs.writeFileSync('out/paper.pdf', fs.readFileSync('paper.bin'));\n");
     fs.writeFileSync(path.join(project(), 'paper.bin'), PAPER);
+    await new Promise((r) => setTimeout(r, 300)); // these are not Meccha's
     await call('openWorkspace', project());
     await call('setPermissionMode', 'bypassPermissions');
     await call('createChat');
@@ -48,12 +51,12 @@ async function files({ win, js, call, get, until, shot, check, project }) {
     await shot('files-1-reply');
 
     await click('docs/STATE.md');
-    check('a click shows what is in it, beside the chat', await until(`document.querySelector('#panel .made-page h3').textContent === 'How it stands' && document.querySelector('.made-title').textContent === 'STATE.md'`, 8000), await js(`document.getElementById('panel').innerText`));
+    check('a click shows what is in it, beside the chat', await until(`document.querySelector('#panel .made-page h3')?.textContent === 'How it stands' && document.querySelector('.made-title')?.textContent === 'STATE.md'`, 8000), await js(`document.getElementById('panel').innerText`));
     check('with the whole way to it', (await js(`document.querySelector('.made-path').textContent`)).replace(/\\/g, '/').endsWith('/docs/STATE.md'));
     await shot('files-2-words');
     await click('out/clip.webm');
     const film = `document.querySelector('#panel .made-body video')`;
-    check('a film is there to be played', await until(`${film}.readyState >= 1 && ${film}.videoWidth === 160`, 15000), await js(`(() => { const v = ${film}; return v ? [v.readyState, v.videoWidth, v.error && v.error.message] : document.querySelector('.made-body').innerText; })()`));
+    check('a film is there to be played', await until(`${film}?.readyState >= 1 && ${film}.videoWidth === 160`, 15000), await js(`(() => { const v = ${film}; return v ? [v.readyState, v.videoWidth, v.error && v.error.message] : document.querySelector('.made-body').innerText; })()`));
     check('and plays', await js(`(async () => { const v = ${film}; v.muted = true; await v.play(); await new Promise((r) => setTimeout(r, 400)); return v.currentTime > 0; })()`).catch((err) => String(err)) === true);
     await shot('files-3-film');
 
@@ -66,7 +69,9 @@ async function files({ win, js, call, get, until, shot, check, project }) {
     check('a PDF is shown in its viewer', seen() === 2, win.webContents.mainFrame.framesInSubtree.map((f) => f.url));
     await shot('files-5-paper');
     await click('out/');
-    check('Open, Show in folder and a click on a folder do what they say', (await until(`true`)) && JSON.stringify(opened) === '[["open","out/clip.webm"],["show","out/clip.webm"],["open","out"]]' ? true : (await new Promise((r) => setTimeout(r, 1000)), JSON.stringify(opened) === '[["open","out/clip.webm"],["show","out/clip.webm"],["open","out"]]'), opened);
+    for (let i = 0; i < 40 && opened.length < 3; i += 1) await new Promise((r) => setTimeout(r, 100));
+    // The first two are pressed at once: either may come first.
+    check('Open, Show in folder and a click on a folder do what they say', JSON.stringify([...opened].sort()) === '[["open","out"],["open","out/clip.webm"],["show","out/clip.webm"]]', opened);
     await shot('files-4-list');
     await call('emit', 'panel', { open: false });
     await get('1');
