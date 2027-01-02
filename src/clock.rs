@@ -125,10 +125,19 @@ impl Clock {
 
     /// How long somebody may check what was made in `work`: a small part of
     /// that, and long enough for some steps of this model however slow it is.
+    /// What was made in a minute is not checked for longer than it took.
     pub fn for_a_check(&self, work: Duration) -> Duration {
         let step = self.step();
-        let least = Duration::from_secs(150).max(step * 8);
-        (work / 6).clamp(least, least.max(Duration::from_secs(600)))
+        let usual = Duration::from_secs(150).max(step * 8);
+        let little = Duration::from_secs(60).max(step * 4);
+        (work / 6).max((work / 3).clamp(little, usual)).min(usual.max(Duration::from_secs(600)))
+    }
+
+    /// How long a command has to be silent before what it said is worth a
+    /// look: each look costs the model a step, and one that reports as it
+    /// goes would cost it a step for every line.
+    pub fn lull(&self) -> Duration {
+        self.step().clamp(Duration::from_secs(2), Duration::from_secs(5))
     }
 
     /// How long that may be finished for when the time is over.
@@ -625,10 +634,11 @@ mod tests {
     #[test]
     fn a_check_takes_a_small_part_of_the_work_and_some_steps_of_a_slow_model() {
         let (clock, secs) = (Clock::default(), Duration::from_secs);
-        assert_eq!((clock.for_a_check(secs(60)), clock.for_a_check(secs(1_320)), clock.for_a_check(secs(36_000))), (secs(150), secs(220), secs(600)));
+        assert_eq!([30, 60, 300, 600, 1_320, 36_000].map(|work| clock.for_a_check(secs(work)).as_secs()), [60, 60, 100, 150, 220, 600]);
         assert_eq!(clock.for_the_last_word(), secs(60));
         (0..5).for_each(|_| clock.note_step(secs(90)));
-        assert_eq!((clock.for_a_check(secs(60)), clock.for_the_last_word()), (secs(720), secs(360)));
+        assert_eq!((clock.for_a_check(secs(60)), clock.for_the_last_word()), (secs(360), secs(360)));
+        assert_eq!((clock.for_a_check(secs(3_600)), clock.lull()), (secs(720), secs(5)));
     }
 
     #[test]

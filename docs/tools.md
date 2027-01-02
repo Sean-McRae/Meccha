@@ -17,7 +17,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Glob` | Find files by glob pattern, respecting ignore files |
 | `Grep` | Search file contents with regex, glob, path, and context options |
 | `Bash` | Run shell commands; one that takes long goes on in the background by itself and its end is told. A short `timeout` stops it, overflow is saved, `run_in_background` starts it there at once |
-| `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
+| `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until the command ends, or falls silent after new output |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text; `pictures` saves the page's pictures at full size and shows them on one numbered sheet, as it does for `WebSearch` |
 | `WebSearch` | Search the web without a key or setup: ordinary search pages in a browser of its own, search services beside them, and open archives when those have nothing, merged and ranked. Queries go to the search pages (Bing, DuckDuckGo, Brave, Google, Mojeek, YouTube, GitHub), the services (Exa, Parallel, Firecrawl, Mwmbl, Marginalia) and the archives (Wikipedia, arXiv, Crossref, Stack Exchange and others); `research.backends` in the config picks which |
 | `Compare` | Hold a picture, 3D file, sound, text, data file or folder against the real thing, or against several real examples: how close, where it differs, what to fix first |

@@ -2,6 +2,16 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- More gets done in the same time, in every kind of work, with thinking as
+  deep as before. What does not wait for an outcome goes into one step
+  together; while something long runs, the next part is made, and long runs
+  are split so that parts run side by side. Waiting for a program that reports
+  as it goes takes one look instead of one for every line. What a check has
+  shown is not checked again, and a check of something small takes no longer
+  than a small thing is worth; large work is checked as thoroughly as before.
+
 ## v0.27.3 (2027-01-01)
 
 - **An old note no longer wins over what Meccha can do itself.** It had noted down a voice from the web as the way to make films, and would have taken it again although it has its own. A note now counts as what worked then.

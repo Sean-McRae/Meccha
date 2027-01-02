@@ -386,6 +386,23 @@ mod tests {
         assert_eq!(take_notices("long-1"), Vec::<String>::new());
     }
 
+    /// One that reports as it goes costs one look, not one for every line,
+    /// and a server that says it is ready and is silent then is seen soon.
+    #[tokio::test]
+    async fn a_wait_takes_all_that_is_said_in_one_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "goes-1");
+        for (command, last, ended) in [("for i in 1 2 3 4 5 6; do echo part $i/6; sleep 0.4; done", "part 6/6", true), ("echo ready; sleep 60", "ready", false)] {
+            let begun = execute_tool(&ctx, "Bash", &json!({"command": command, "run_in_background": true})).await;
+            let id = ctx.state.background.lock().unwrap().values().find(|t| t.status.lock().unwrap().as_str() == "running").unwrap_or_else(|| panic!("{}", begun.output)).id.clone();
+            let since = Instant::now();
+            let seen = execute_tool(&ctx, "BashOutput", &json!({"task_id": id, "wait": 40})).await;
+            assert!(seen.output.contains(last) && seen.output.contains("exited 0") == ended, "{}", seen.output);
+            assert!(since.elapsed() < Duration::from_secs(30), "{:?}", since.elapsed());
+            execute_tool(&ctx, "TaskStop", &json!({"task_id": id})).await;
+        }
+    }
+
     /// Helpers share one list of commands. Each hears of its own, and of
     /// those of a helper that is done the one who sent it.
     #[tokio::test]

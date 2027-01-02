@@ -1972,9 +1972,12 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let watched = behind::Watched::begin(&task.going);
     // Wait (cheaply, without the model polling) for new output or the end.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let lull = ctx.state.clock.lull();
+    let (mut seen, mut spoke) = (offset, None::<std::time::Instant>);
     while std::time::Instant::now() < deadline
         // The end of what was only waited for is wanted, not its next line.
-        && (size(&task.output_path) <= offset || task.going.moved.load(Ordering::SeqCst))
+        // Of the others, all they say in one go.
+        && (task.going.moved.load(Ordering::SeqCst) || spoke.is_none_or(|at| at.elapsed() < lull))
         && task.status.lock().unwrap().as_str() == "running"
         // What the person or a colleague says goes before what is waited for.
         && !agent::person_waits(ctx)
@@ -1982,6 +1985,10 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         && !registry::urgent(&ctx.session_id)
     {
         registry::stir(std::time::Duration::from_millis(50)).await;
+        let now = size(&task.output_path);
+        if now > seen {
+            (seen, spoke) = (now, Some(std::time::Instant::now()));
+        }
     }
     let status = watched.end(&task);
     let total = size(&task.output_path);
@@ -2011,7 +2018,7 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let hint = if status == "running" {
         let since = std::time::SystemTime::now() - elapsed_time;
         let known = behind::outlook(ctx, &task.going, &ctx.cwd, since, None);
-        format!("\n\nStill running. {known}Check again with wait, in seconds (wait: 600), to block until {} exit, instead of polling rapidly.", if task.going.moved.load(Ordering::SeqCst) { "its" } else { "new output or" })
+        format!("\n\nStill running. {known}Go on with whatever does not need it. Only when nothing else is left, wait for it (wait: 600, in seconds): that returns at its {}end.", if task.going.moved.load(Ordering::SeqCst) { "" } else { "next halt or its " })
     } else {
         String::new()
     };
@@ -2455,12 +2462,12 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "BashOutput",
-            "Check a background Bash command started with run_in_background=true: its status (running / exited N), elapsed time, and the output produced since the last check (the last 30 KB of it at most; the full log is in the output file). Set wait to block up to that many seconds until new output appears or the command exits; use it instead of polling rapidly while long builds, test suites, or jobs run.",
+            "Check a background Bash command started with run_in_background=true: its status (running / exited N), elapsed time, and the output produced since the last check (the last 30 KB of it at most; the full log is in the output file). While it runs, go on with whatever does not need it; when nothing else is left, set wait: it blocks up to that many seconds, until the command ends or falls silent after new output.",
             json!({
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "Task id returned by a background Bash call."},
-                    "wait": {"type": "integer", "minimum": 0, "description": "Seconds to wait for new output or exit before returning (default 0)."}
+                    "wait": {"type": "integer", "minimum": 0, "description": "Seconds to wait for its end, or for a halt after new output, before returning (default 0)."}
                 },
                 "required": ["task_id"]
             }),
