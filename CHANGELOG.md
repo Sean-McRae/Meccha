@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.27.5 (2027-01-02)
 
 - **Incognito.** "New incognito chat" in the app (Ctrl+Shift+P, ⇧⌘P on a Mac) or `meccha --incognito` in a terminal opens a session of which nothing stays on this computer. Close it, and its conversation, everything Meccha noted in it, its screenshots and its browser logins are deleted, also after a crash. It does not see your earlier chats or Meccha's memory either, and cannot add to them.
 - **What stays:** files Meccha makes or changes in your own folders because you asked for it. The provider of your model receives your messages as always.

@@ -1,7 +1,7 @@
 {
   "name": "meccha-desktop",
   "productName": "Meccha",
-  "version": "0.27.4",
+  "version": "0.27.5",
   "description": "Meccha desktop client: every chat a live session of the Meccha program, in one window",
   "main": "main.js",
   "author": "Sean McRae",
