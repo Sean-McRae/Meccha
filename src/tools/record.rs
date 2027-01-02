@@ -379,20 +379,20 @@ impl Going {
     }
 
     /// Finishes the film. Takes as long as putting it together does.
-    fn ends(&self) -> Result<String, String> {
+    fn ends(&self) -> Result<(String, Done), String> {
         let film = lock(&self.film).take().ok_or("The recording has ended already.")?;
         // What it shows is of no matter any more.
         registry::drop_notices(&self.session, &format!("{EVENT}The film "));
         let done = film.end()?;
         self.state.read_files.lock().unwrap_or_else(|p| p.into_inner()).insert(self.path.clone());
         self.state.mark_edited(&self.path);
-        Ok(told(&self.shown, &done, &lock(&self.voices)))
+        Ok((told(&self.shown, &done, &lock(&self.voices)), done))
     }
 
     /// The same where no call waits for it: the person reads how it went.
     fn ends_by_itself(&self, why: &str) -> String {
         let said = match self.ends() {
-            Ok(said) => said,
+            Ok((said, _)) => said,
             Err(why) => why,
         };
         watch::chat(format!("The recording of {} ended{why}. {}", self.name(), said.lines().next().unwrap_or_default()));
@@ -491,7 +491,7 @@ fn chapter(film: &Recording, mut step: Step, of: Option<Looking>, say: Option<&s
     match say.map(voice) {
         None => {}
         Some(Ok(said)) => {
-            note = format!(" Its sentence takes {:.0} s; go on meanwhile.", said.sound.len() as f64 / f64::from(said.rate));
+            note = format!(" Its sentence takes {:.0} s, and the film waits for it by itself: do the step now.", said.sound.len() as f64 / f64::from(said.rate));
             (step.sound, by) = (Some((said.rate, said.sound)), Some(said.by));
         }
         // The film is worth having without it.
@@ -862,6 +862,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             Some(Do::Begin) => begin(ctx, input).await,
             Some(Do::Cover) => cover(ctx, input).await,
             Some(what) => match mine(&ctx.session_id) {
+                Some(one) if what == Do::End => return end(one).await,
                 Some(one) => goes_on(ctx, one, what, input).await,
                 None => Err("You are not recording anything: begin first.".into()),
             },
@@ -956,15 +957,26 @@ fn in_picture((x, y): (i32, i32), [left, top, w, h]: [i32; 4], size: (u32, u32))
     inside.then(|| (at(x - left, w, size.0), at(y - top, h, size.1)))
 }
 
-async fn goes_on(ctx: &ToolContext, one: Arc<Going>, what: Do, input: &Value) -> Result<String, String> {
-    if what == Do::End {
-        // Taken out here: a stop at the same moment finds nothing to end.
-        let Some(one) = taken(|o| std::ptr::eq(o, &*one)).pop() else { return Err("The recording has ended already.".into()) };
-        let name = one.name();
-        let said = tokio::task::spawn_blocking(move || one.ends()).await.map_err(|e| e.to_string())??;
-        watch::chat(format!("The recording of {name} has ended."));
-        return Ok(said);
+/// The finished film, and a sheet of what is to be seen in it.
+async fn end(one: Arc<Going>) -> ToolOutcome {
+    // Taken out here: a stop at the same moment finds nothing to end.
+    let Some(one) = taken(|o| std::ptr::eq(o, &*one)).pop() else { return ToolOutcome::err("The recording has ended already.") };
+    let (name, shown) = (one.name(), one.shown.clone());
+    let ended = tokio::task::spawn_blocking(move || one.ends().map(|(said, done)| (said, film::sheet(&done)))).await;
+    let (mut output, sheet) = match ended {
+        Ok(Ok(ended)) => ended,
+        Ok(Err(why)) => return ToolOutcome::err(why),
+        Err(why) => return ToolOutcome::err(why.to_string()),
+    };
+    watch::chat(format!("The recording of {name} has ended."));
+    let image = sheet.ok().and_then(|png| super::paint::attach(png, shown));
+    if image.is_some() {
+        output.push_str("\nAttached: how it begins and every chapter, with the seconds. Is that what the person asked to see, from the first picture on, and nothing else in the way?");
     }
+    ToolOutcome { output, is_error: false, image }
+}
+
+async fn goes_on(ctx: &ToolContext, one: Arc<Going>, what: Do, input: &Value) -> Result<String, String> {
     // Something to say or a title is a chapter, whatever it was called.
     let words = words(input);
     if what == Do::Chapter && words.is_none() {

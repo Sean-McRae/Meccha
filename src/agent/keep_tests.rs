@@ -192,6 +192,50 @@ async fn a_steer_does_not_wait_for_a_long_command() {
 }
 
 #[tokio::test]
+async fn a_stop_ends_what_a_helper_began_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = crate::mock_server::MockServer::start(vec![]).await;
+    let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = steps.clone();
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        use crate::mock_server::Reply;
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        Some(match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Reply::Tool { name: "Agent".into(), input: json!({"description": "film it", "prompt": "Film the window.", "subagent_type": "general-purpose"}) },
+            1 => Reply::Tool { name: "Bash".into(), input: json!({"command": "echo begun; sleep 120", "run_in_background": true}) },
+            _ => Reply::Paced { open: None, pieces: Vec::new() },
+        })
+    }));
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let state = agent.state.clone();
+    let underway = async {
+        for _ in 0..6_000 {
+            if steps.load(std::sync::atomic::Ordering::SeqCst) > 2 && !state.background.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the helper never began");
+    };
+    // The person stops: the turn is dropped as it is.
+    tokio::select! {
+        _ = agent.run_turn("Make a film.", &None) => panic!("it ended by itself"),
+        _ = underway => {}
+    }
+    let task = state.background.lock().unwrap().values().next().unwrap().clone();
+    for _ in 0..3_000 {
+        let stopped = task.status.lock().unwrap().as_str() == "stopped";
+        if stopped && task.child.lock().unwrap().as_mut().is_none_or(|child| child.try_wait().ok().flatten().is_some()) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the command still runs: {}", task.status.lock().unwrap());
+}
+
+#[tokio::test]
 async fn results_of_one_batch_leave_room_for_the_next_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 26_000);

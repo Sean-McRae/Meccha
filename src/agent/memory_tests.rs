@@ -417,7 +417,7 @@ async fn before_old_outputs_are_cleared_the_model_hears_of_it_once() {
     let bodies = server.bodies.lock().unwrap();
     let count = |body: &serde_json::Value, text: &str| body["messages"].to_string().matches(text).count();
     let cleared = bodies.iter().position(|b| count(b, "[Meccha: output cleared to save context:") > 0).expect("outputs were cleared");
-    let told: Vec<usize> = bodies[..cleared].iter().map(|b| count(b, "older tool outputs in it are cleared next")).collect();
+    let told: Vec<usize> = bodies[..cleared].iter().map(|b| count(b, "Older tool outputs of this conversation are cleared soon")).collect();
     assert_eq!(told.iter().max(), Some(&1), "{told:?}");
     assert_eq!((told[0], told[cleared - 1]), (0, 1), "{told:?}");
 }

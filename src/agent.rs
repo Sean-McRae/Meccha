@@ -242,6 +242,8 @@ struct PreparedCall {
 
 enum MissionGateAction {
     Finish,
+    /// The person wrote while the work was being checked: that comes first.
+    Heard,
     Continue(String),
     FinishWithNote(String),
 }
@@ -328,7 +330,7 @@ const MASK_TARGET_PERCENT: usize = 60;
 /// takes one part in so many.
 const HELPERS_SHARE: usize = 4;
 /// Said once, when the window is filling up: what is written down stays.
-const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and the older tool outputs in it are cleared next. Whatever you found in them and still need stays only if you write it down now: finished parts into their file, the rest as notes.";
+const OUTPUTS_GO_SOON: &str = "\n\nOlder tool outputs of this conversation are cleared soon, to make room. Nothing else changes: you go on as long as the work needs, so cut nothing short, put nothing off and leave no check out because of it. What you found in those outputs and still need, write down now: finished parts into their file, the rest as notes.";
 
 /// In place of a file that no longer fits beside the others of its batch.
 const NO_ROOM_LEFT: &str = "[Meccha: not shown, and not read yet: the other results of this reply take the room there is. Write down what you need from those first, then read this one.]";
@@ -4219,21 +4221,19 @@ impl Agent {
     /// Wait for something, or until somebody has something to say to this
     /// agent: `None` then.
     async fn unless_steered<T>(&self, wait: impl std::future::Future<Output = T>) -> Option<T> {
-        let steer_session = if self.depth == 0 { crate::input::active_session() } else { None };
-        match steer_session {
-            Some(session) => tokio::select! {
-                done = wait => Some(done),
-                _ = session.wait_steer() => None,
-            },
-            // A subagent's session view can steer it while it waits.
-            None if self.depth > 0 => {
-                let id = self.session_id.clone();
-                tokio::select! {
-                    done = wait => Some(done),
-                    _ = crate::agent_control::wait_steer(&id) => None,
-                }
+        // Typed under the turn in a terminal, or sent to this agent by its id:
+        // from a window, a session view, another program.
+        let typed = if self.depth == 0 { crate::input::active_session() } else { None };
+        let typed = async {
+            match typed {
+                Some(session) => session.wait_steer().await,
+                None => std::future::pending().await,
             }
-            None => Some(wait.await),
+        };
+        tokio::select! {
+            done = wait => Some(done),
+            _ = typed => None,
+            _ = crate::agent_control::wait_steer(&self.session_id) => None,
         }
     }
 
@@ -4653,6 +4653,24 @@ impl Agent {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Result check skipped: {err:#}")));
                 None
             }
+        }
+    }
+
+    /// A goal the agent has just set is in its own words. What the person
+    /// said goes into its log as they said it: whoever judges the work later
+    /// reads that, and not only what was made of it.
+    fn words_to_the_goal(&self) {
+        if self.depth != 0 {
+            return;
+        }
+        let mut guard = self.state.mission.lock().unwrap();
+        let Some(mission) = guard.as_mut().filter(|m| m.is_live()) else { return };
+        if mission.ext.log.iter().any(|e| e.by == "user" && matches!(e.kind.as_str(), "message" | "steer")) {
+            return;
+        }
+        let said = crate::compaction::user_requests(&self.messages);
+        for words in said.iter().skip(said.len().saturating_sub(6)) {
+            mission.ext.record("message", "user", words);
         }
     }
 
@@ -6058,7 +6076,7 @@ impl Agent {
                         if let Some(path) = self.state.held.lock().unwrap().as_ref().and_then(|h| h.made.clone()) {
                             made.push(path);
                         }
-                        let mut files = visual_check::deliverables(&made);
+                        let mut files = visual_check::deliverables(&made, &final_text);
                         if files.is_empty() {
                             // A result written by a command (a render, a build)
                             // is not in the edited list; find what changed on disk.
@@ -6067,12 +6085,13 @@ impl Agent {
                             let turn = &self.messages[turn_start.min(self.messages.len())..];
                             let own = visual_check::Own::of(turn, &final_text, crate::config::is_home_or_above(&self.runtime.cwd));
                             if own.any() {
-                                files = visual_check::deliverables(&own.results(&self.runtime.cwd, turn_began));
+                                files = visual_check::deliverables(&own.results(&self.runtime.cwd, turn_began), &final_text);
                             }
                         }
                         if !files.is_empty() {
                             let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
-                            let job = visual_check::VisualJob::new(prompt, files, examples, self.state.clock.for_a_check(critic_since.elapsed()));
+                            let said = visual_check::words(&crate::compaction::user_requests(&self.messages), prompt);
+                            let job = visual_check::VisualJob::new(&said, files, examples, self.state.clock.for_a_check(critic_since.elapsed()));
                             self.emit_tx(
                                 tx,
                                 AgentEvent::Checking(format!(
@@ -6161,6 +6180,12 @@ impl Agent {
                             mission_note = Some(note);
                             break;
                         }
+                        MissionGateAction::Heard => {
+                            if self.inject_steered_messages(tx) {
+                                heard = None;
+                            }
+                            continue;
+                        }
                         MissionGateAction::Finish => break,
                     }
                 }
@@ -6188,6 +6213,7 @@ impl Agent {
                 };
                 done
             };
+            self.words_to_the_goal();
             for (id, name, input) in &blocked {
                 let detail = input.get(crate::provider::INCOMPLETE_ARGS_KEY).and_then(Value::as_str).unwrap_or("");
                 let kept = partial.as_deref().filter(|_| Some(id) == last_id.as_ref()).and_then(|raw| kept_part(&self.session_dir, name, raw)).unwrap_or_default();
@@ -6868,6 +6894,18 @@ impl Agent {
         let _ = self.persist_harness_state();
     }
 
+    /// The audit was left for what the person wrote. It did not count, and
+    /// the goal is open again until their words are dealt with.
+    fn heard_in_audit(&self, audits: &mut autonomy::Audits) -> MissionGateAction {
+        audits.round -= 1;
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut().filter(|m| m.status == "done") {
+            mission.status = "active".into();
+            mission.touch();
+        }
+        let _ = self.persist_harness_state();
+        MissionGateAction::Heard
+    }
+
     async fn mission_gate(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
@@ -7008,11 +7046,18 @@ impl Agent {
         let started = Instant::now();
         // An auditor that says nothing usable has not looked: that is no
         // finding about the work. Another gets the question once.
-        let mut audited = self.audited(tx, final_text, &mut inputs, audits.round - 1).await;
+        // What the person writes meanwhile comes first, and is part of what
+        // the next one holds the work to.
+        let Some(mut audited) = self.unless_steered(self.audited(tx, final_text, &mut inputs, audits.round - 1)).await else {
+            return self.heard_in_audit(audits);
+        };
         let unclear = |audited: &Option<(String, String)>| audited.as_ref().is_none_or(|(report, _)| harness::parse_audit_verdict(report) == AuditVerdict::Unknown);
         if unclear(&audited) {
             self.emit_tx(tx, AgentEvent::Checking("The audit gave no clear verdict · asking once more".to_string()));
-            audited = self.audited(tx, final_text, &mut inputs, audits.round).await;
+            audited = match self.unless_steered(self.audited(tx, final_text, &mut inputs, audits.round)).await {
+                Some(audited) => audited,
+                None => return self.heard_in_audit(audits),
+            };
         }
         if unclear(&audited) {
             return self.audit_without_verdict(tx, audited, audits, started, &inputs, final_text).await;
@@ -7935,7 +7980,11 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
         .get("timeout_s")
         .and_then(|v| v.as_u64())
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)));
-    let wait = background.wait_until(|bg| targets.iter().all(|id| !bg.is_running(id)));
+    // Whoever names none goes on with what comes first: the next part can
+    // often begin with it. Of a large swarm not every single one is a step.
+    let enough = if requested.is_some() { targets.len() } else { targets.len().div_ceil(8) };
+    let here = requested.is_none() && background.has_reports(&parent);
+    let wait = background.wait_until(|bg| here || targets.iter().filter(|id| !bg.is_running(id)).count() >= enough);
     let stands = crate::tools::tell::stands(&parent, false);
     let mut told = false;
     let mut written = false;
@@ -7997,6 +8046,9 @@ async fn agent_wait_unboxed(ctx: &ToolContext, input: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        if requested.is_none() && !reports.is_empty() {
+            out.push("What can be done with this now, do now; AgentWait again brings the next.".to_string());
+        }
     }
     if out.is_empty() {
         "All background agents have finished; their reports were already delivered.".to_string()
@@ -8581,10 +8633,15 @@ async fn run_subagent_inner(
         ctx.state.rules.before_a_helper(&ctx.runtime, &ctx.state, &ctx.runtime.model).await;
     }
     let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt, alone) };
+    let broken = crate::tools::behind::Broken::off(child.state.clone(), &child_session_id);
     let turn = tokio::select! {
         turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
         _ = crate::agent_control::wait_stop(&stop_id) => None,
     };
+    match &turn {
+        Some(_) => broken.is_done(),
+        None => drop(broken),
+    }
     // What came after its last step goes back to whoever wrote it.
     drop(at_work);
     child.event_tx = None;
@@ -10823,6 +10880,29 @@ pub(crate) mod tests {
             let seen = blocks().any(|b| matches!(b, Block::ToolResult { .. }) && serde_json::to_string(b).unwrap().contains("seen-here"));
             assert!(seen, "called {called}: {:?}", agent.messages);
         }
+    }
+
+    #[tokio::test]
+    async fn whoever_waits_goes_on_with_the_first_report_or_with_all_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let team = &ctx.state.background_agents;
+        let done = |id: &str| team.complete(crate::swarm::AgentReport { id: id.into(), parent: ctx.session_id.clone(), description: "a part".into(), status: "completed".into(), text: format!("the report of {id}") });
+        for id in ["first", "second", "third"] {
+            team.register(id, &ctx.session_id, "a part");
+        }
+        done("second");
+        let soon = std::time::Duration::from_secs(20);
+        let out = tokio::time::timeout(soon, agent_wait(&ctx, &json!({}))).await.expect("the first report ends it");
+        assert!(out.contains("second") && out.contains("Still running: first") && out.contains("brings the next"), "{out}");
+        // Named, all of them are waited for.
+        done("first");
+        let all = json!({"ids": ["first", "third"], "timeout_s": 1});
+        let out = tokio::time::timeout(soon, agent_wait(&ctx, &all)).await.unwrap();
+        assert!(out.contains("Timed out.") && out.contains("third"), "{out}");
+        done("third");
+        let out = tokio::time::timeout(soon, agent_wait(&ctx, &json!({}))).await.unwrap();
+        assert!(out.contains("third") && !out.contains("Still running"), "{out}");
     }
 
     #[test]

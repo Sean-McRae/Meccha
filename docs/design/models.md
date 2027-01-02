@@ -112,9 +112,11 @@ nine letters and digits, valid for every format.
 
 The tier is the one rule for what waits behind ToolSearch; the tool
 registry (`src/tools/registry.rs`) is the catalog and the loader. There are
-five tiers, largest first: `full` (everything up front, the extension tools
-too; only when chosen), `standard` (the extension tools such as Terminal,
-Monitor, Script and Repl wait), `compact` (also rarely used named tools and
+six tiers, largest first: `full` (everything up front, the extension tools
+too; only when chosen), `wide` (the extension tools wait, but not those in
+`at_hand`: Computer, Record, Watch, Terminal, Mark. Of sixteen agents in a long
+session none ever looked up a tool it had only read one line about),
+`standard` (all extension tools wait), `compact` (also rarely used named tools and
 any tool heavier than 2,000 tokens), `lean` (only the lean core up front:
 Read, Write, Edit, Bash, BashOutput, TaskStop, Glob, Grep, WebFetch,
 WebSearch, Agent, AgentWait, Tell, TodoWrite, GoalUpdate, AskUserQuestion, Skill,

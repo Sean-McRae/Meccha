@@ -585,7 +585,7 @@ impl BrowserInstance {
     }
 
     async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
-        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
+        let chrome = launch::chrome(config.chrome_path.as_deref()).await?;
         // Neither needs the other, and the first time on a machine each takes
         // its seconds.
         let (way, extensions) = tokio::join!(
@@ -615,7 +615,7 @@ impl BrowserInstance {
     }
 
     async fn start(config: &LaunchConfig, hooks: Hooks, way: Way, extension_dirs: Vec<PathBuf>, ran: &mut bool) -> Result<Arc<Self>> {
-        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
+        let chrome = launch::chrome(config.chrome_path.as_deref()).await?;
         let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
         launch::create_private_dir(&config.downloads_dir())?;
         let user_agent = match (&config.user_agent, headless) {

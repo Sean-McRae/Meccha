@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn a_large_window_keeps_the_whole_prefix() {
         let start = plan(&client(1_000_000), "m", None, &prompt(), &tools(), &none());
-        assert_eq!(start.plan.tier.name(), "standard", "the largest tier a window picks");
+        assert_eq!(start.plan.tier.name(), "wide", "the largest tier a window picks");
         assert!(start.system_prompt.contains("# Durable memory"));
         assert!(start.system_prompt.contains("make them in the same reply"));
         assert_eq!(start.plan.window, 1_000_000);
@@ -206,7 +206,7 @@ mod tests {
         let catalog = search_description(&tools(), &start.plan);
         assert!(catalog.contains("NotebookEdit — NotebookEdit does a thing.") && !catalog.contains("Read —"), "{catalog}");
         let measured = &start.plan.tier.measured;
-        assert!(measured[1].1 > measured[3].1 && measured[3].1 > measured[4].1, "{measured:?}");
+        assert!(measured[1].1 >= measured[2].1 && measured[2].1 > measured[4].1 && measured[4].1 > measured[5].1, "{measured:?}");
         // The output budget follows the profile, within half the window.
         assert!(start.max_tokens as usize <= 20_000);
         assert_eq!(plan(&client(40_000), "m", Some(1234), &prompt(), &tools(), &none()).max_tokens, 1234);
@@ -256,8 +256,8 @@ mod tests {
         // A wide window sends everything but the extension tools; a
         // middling one leaves the heavy ones to ToolSearch by size alone.
         let wide = fit_at(400_000);
-        assert_eq!(wide.tier.name(), "standard");
-        assert!(!wide.tier.defers("HeavyBrowser") && !wide.tier.defers("Browser") && wide.tier.defers("Terminal"), "{:?}", wide.tier.deferred);
+        assert_eq!(wide.tier.name(), "wide");
+        assert!(!wide.tier.defers("HeavyBrowser") && !wide.tier.defers("Browser") && !wide.tier.defers("Terminal") && wide.tier.defers("Monitor"), "{:?}", wide.tier.deferred);
         let middle = fit_at(48_000);
         assert!(middle.tier.defers("HeavyBrowser") && middle.tier.defers("Browser") && !middle.tier.defers("Read"), "{}: {:?}", middle.tier.name(), middle.tier.deferred);
         assert!(middle.tier.prefix_tokens <= middle.tier.budget_tokens, "{:?}", middle.tier.measured);

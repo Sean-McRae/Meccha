@@ -437,6 +437,7 @@ fn watch_task(
         read_offset: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         going: Default::default(),
     };
+    let _ = task.going.by.set(ctx.session_id.clone());
     let (slot, shown) = (task.child.clone(), task.status.clone());
     tokio::spawn(async move {
         // What it did to files that are held goes to the end of its log.

@@ -152,7 +152,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: super::record::NAME,
-        summary: "film a window, the browser's page or the screen while you work in it, with chapters and spoken sentences: walkthroughs, how-tos, proof of what happened",
+        summary: "makes a finished .mp4 of a window (also a covered one), the browser's page, a terminal or the screen while you work, and speaks the sentences you write in time with it: walkthroughs, how-tos, proof",
         def: super::record::tool_def,
         run: super::record::run,
         access: super::record::access,
@@ -245,7 +245,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Computer",
-        summary: "desktop control: windows and their controls by name, screenshots, mouse and keyboard, any program (Windows, WSL, macOS, X11, Wayland)",
+        summary: "works any program that has a window, also one behind others: its controls by name, with a pointer and keyboard of your own beside the person",
         def: super::computer::tool_def,
         run: super::computer::run,
         access: super::computer::access,
@@ -665,7 +665,7 @@ impl Profile {
         if name.starts_with("mcp__") && tier.mcp_catalog_over.is_some_and(|max| mcp_tools > max) {
             return true;
         }
-        if tier.defer_extensions && find(name).is_some() && !AT_HAND.contains(&name) {
+        if tier.defer_extensions && find(name).is_some() && !AT_HAND.contains(&name) && !tier.at_hand.iter().any(|t| t == name) {
             return true;
         }
         tier.defers(def)
@@ -1242,7 +1242,7 @@ mod tests {
         assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
         // Computer is enabled, so it is in the catalog, desktop or not.
         let all = offer(defs(), &settings, "other", &HashSet::new());
-        assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
+        assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — works any program"));
     }
 
     #[test]
@@ -1337,11 +1337,12 @@ mod tests {
         let default = ToolSettings::default();
         let (roomy_tier, roomy) = names(&default, 400_000);
         let (tiny_tier, tiny) = names(&default, 8_000);
-        assert_eq!((roomy_tier.as_str(), tiny_tier.as_str()), ("standard", "minimal"));
+        assert_eq!((roomy_tier.as_str(), tiny_tier.as_str()), ("wide", "minimal"));
+        assert!(["Record", "Watch", "Terminal", "Mark"].iter().all(|n| roomy.iter().any(|t| t == n)) && !roomy.iter().any(|n| n == "Monitor"), "{roomy:?}");
         assert!(roomy.iter().any(|n| n == "MultiEdit") && !tiny.iter().any(|n| n == "MultiEdit"), "{tiny:?}");
         assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
-        let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
-        assert_eq!(names(&chosen, 8_000), ("standard".to_string(), roomy));
+        let chosen = ToolSettings { base: ToolProfile { default_set: Some("wide".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
+        assert_eq!(names(&chosen, 8_000), ("wide".to_string(), roomy));
     }
 
     /// Browser is offered up front in a roomy window, and ToolSearch does

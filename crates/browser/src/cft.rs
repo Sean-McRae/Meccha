@@ -102,7 +102,7 @@ pub async fn download_chrome_for_testing() -> Result<PathBuf> {
         return Ok(binary);
     }
     std::fs::create_dir_all(install_root())?;
-    let staging = install_root().join(format!(".{version}.partial"));
+    let staging = install_root().join(format!(".{version}.{}.partial", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let zip_path = staging.join("chrome.zip");
@@ -129,6 +129,11 @@ pub async fn download_chrome_for_testing() -> Result<PathBuf> {
     })
     .await
     .map_err(|e| BrowserError::Io(e.to_string()))??;
+    // Another Meccha may have been sooner, and its browser runs already.
+    if binary.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(binary);
+    }
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&unpack_dir, &dest)?;
     let _ = std::fs::remove_dir_all(&staging);

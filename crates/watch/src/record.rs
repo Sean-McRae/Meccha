@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 /// Pictures in a second of the film, and at least. A source gives fewer; the
 /// last one stays until the next.
-const RATE: u32 = 15;
-const RATE_LEAST: u32 = 5;
+const RATE: u32 = 30;
+const RATE_LEAST: u32 = 10;
 /// So many points of a picture are written that often. Larger ones come more
 /// seldom, or a slow computer would fall behind what happens.
 const POINTS: u64 = 2_500_000;
@@ -1079,6 +1079,34 @@ impl Making {
     }
 }
 
+/// One sheet of a finished film: how it begins, and each chapter as it
+/// begins and where it has gone on for a while. Whoever made it has not seen
+/// it yet.
+pub fn sheet(done: &Done) -> Result<Vec<u8>, String> {
+    let frames = moments(done).into_iter().filter_map(|at| {
+        let out = ffmpeg().args(["-hide_banner", "-v", "error", "-ss", &format!("{at:.3}"), "-i"]).arg(&done.path)
+            .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]).stdin(Stdio::null()).output().ok()?;
+        Some((at, image::load_from_memory(&out.stdout).ok()?.to_rgb8()))
+    }).collect();
+    crate::film(frames)
+}
+
+/// The moments on it, at most twelve.
+fn moments(done: &Done) -> Vec<f64> {
+    const MOST: usize = 12;
+    let last = (done.seconds - 0.3).max(0.0);
+    let mut starts: Vec<f64> = done.chapters.iter().map(|c| c.at).collect();
+    if starts.len() < 2 {
+        starts = (0..6).map(|n| done.seconds * f64::from(n) / 6.0).collect();
+    }
+    let ends = starts.iter().skip(1).copied().chain([done.seconds]);
+    let mut all: Vec<f64> = std::iter::once(0.2).chain(starts.iter().zip(ends).flat_map(|(from, to)| [from + 0.6, from + (to - from) * 0.75])).map(|at| at.min(last)).collect();
+    all.sort_by(f64::total_cmp);
+    all.dedup_by(|b, a| *b - *a < 0.4);
+    let n = all.len();
+    if n <= MOST { all } else { (0..MOST).map(|k| all[k * (n - 1) / (MOST - 1)]).collect() }
+}
+
 fn rate((w, h): (u32, u32)) -> u32 {
     let points = (u64::from(w) * u64::from(h)).max(1);
     ((u64::from(RATE) * POINTS / points) as u32).clamp(RATE_LEAST, RATE)
@@ -1615,9 +1643,9 @@ impl Encoder {
         let mut out = vec!["-c:v", name];
         let more: &[&str] = match self {
             // Keeps no picture back: if it breaks off, what was given is there.
-            Encoder::X264 => &["-preset", "veryfast", "-crf", "20", "-tune", "zerolatency"],
+            Encoder::X264 => &["-preset", "veryfast", "-crf", "18", "-tune", "zerolatency"],
             Encoder::Plain => &["-q:v", "3"],
-            _ => &["-b:v", "4M"],
+            _ => &["-b:v", "8M"],
         };
         out.extend(more);
         out
@@ -2611,7 +2639,7 @@ mod tests {
         assert!(!changed(&with(0), &with(2)) && changed(&with(0), &with(40)));
         let small = shaped(&RgbImage::from_pixel(1000, 200, Rgb([9, 9, 9])), (500, 400));
         assert_eq!((small.get_pixel(250, 200)[0], small.get_pixel(250, 10)[0]), (9, 24));
-        assert_eq!([rate((1920, 1080)), rate((2560, 1440)), rate((3840, 2160))], [15, 10, 5]);
+        assert_eq!([rate((1920, 1080)), rate((2560, 1440)), rate((3840, 2160))], [30, 20, 10]);
         assert_eq!(to_rate(&[0.0, 1.0], 12_000), [0, 16_383, 32_767, 32_767]);
     }
 

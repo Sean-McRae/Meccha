@@ -114,6 +114,23 @@ pub fn left_running(pgid: i32) -> Option<String> {
     if !meccha_sys::proc::group_alive(pgid) {
         return None;
     }
+    let mut left = among(pgid)?;
+    if left.is_empty() {
+        return None;
+    }
+    let more = left.len().saturating_sub(5);
+    left.truncate(5);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    Some(format!("Still running, started by this command (stop by number): {}{more}{}", left.join(", "), if cfg!(windows) { ". If one of them has a window, Computer sees it and works in it, also where others cover it" } else { "" }))
+}
+
+#[cfg(windows)]
+fn among(pgid: i32) -> Option<Vec<String>> {
+    Some(meccha_sys::proc::in_group(pgid).into_iter().map(|(pid, name)| format!("{pid} `{name}`")).collect())
+}
+
+#[cfg(not(windows))]
+fn among(pgid: i32) -> Option<Vec<String>> {
     let listed = std::process::Command::new("ps").args(["-A", "-o", "pid=,pgid=,stat=,args="]).output().ok()?;
     let mut left = Vec::new();
     for line in String::from_utf8_lossy(&listed.stdout).lines() {
@@ -123,13 +140,7 @@ pub fn left_running(pgid: i32) -> Option<String> {
             left.push(format!("{pid} `{}`", super::truncate_text(&fields.collect::<Vec<_>>().join(" "), 120)));
         }
     }
-    if left.is_empty() {
-        return None;
-    }
-    let more = left.len().saturating_sub(5);
-    left.truncate(5);
-    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-    Some(format!("Still running, started by this command (stop by number): {}{more}", left.join(", ")))
+    Some(left)
 }
 
 #[cfg(test)]

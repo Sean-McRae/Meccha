@@ -13,7 +13,7 @@ What the `Agent` tool can do:
 - **Shared long-horizon ledger:** subagents receive the parent session's persisted mission/task ledger as context and share the same ledger state, so delegated work sees open criteria, todos, and tasks.
 - **No step limits by default:** agents and subagents run until the task is done, for as long as it takes. A custom agent's `max-turns`, an `Agent` call's `max_turns`, or `--max-turns` can opt into a cap (a subagent's cap never exceeds the session's).
 
-- **Background agents:** `run_in_background: true` returns the agent id immediately and the parent keeps working. The report arrives in the parent's conversation at its next step as an `<agent-report id=… description=… status=…>` message; `AgentWait` blocks for reports and `TaskStop` cancels one. A turn never ends while its background agents still run: if the model answers with agents outstanding, Meccha waits for the next report, delivers it, and continues. Esc stops all of them.
+- **Background agents:** `run_in_background: true` returns the agent id immediately and the parent keeps working. The report arrives in the parent's conversation at its next step as an `<agent-report id=… description=… status=…>` message; `AgentWait` waits for the next report (or, with `ids`, for all of those) and `TaskStop` cancels one. A turn never ends while its background agents still run: if the model answers with agents outstanding, Meccha waits for the next report, delivers it, and continues. Esc stops all of them.
 
 ## Agents that talk to each other
 

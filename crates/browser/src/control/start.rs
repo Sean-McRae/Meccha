@@ -265,7 +265,7 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
         cleanup_owned_profile_dir(&state);
         return raised(e);
     }
-    match launch::find_chrome(cfg.chrome_path.as_deref()) {
+    match launch::chrome(cfg.chrome_path.as_deref()).await {
         Ok(chrome) => {
             if cfg.user_agent.is_none() && headless {
                 cfg.user_agent = headless_user_agent(&state, &chrome).await;

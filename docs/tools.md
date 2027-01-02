@@ -26,7 +26,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Mark` | Show where something is in a picture: a box, circle, arrow, highlight, number, label or an enlarged part; or cover what others must not read, for good. Works on any picture file and on every picture `Computer` and `Browser` showed in this chat, also when what it showed is long gone |
 | `Record` | Film windows, the browser's page, Meccha's own terminals, one screen or all of them while Meccha works there, one after the other or side by side, as an .mp4 with chapters, close views, marks and spoken sentences. Thinking time is left out unless you want real time. What the computer plays is in it only if you ask for that; it is everything that plays, never a microphone. Needs ffmpeg |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
-| `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
+| `AgentWait` | Wait for background subagents and return their reports: the next one to come, or all of the given `ids` (optional `timeout_s`) |
 | `Tell` | Write to another agent at work on the same request (`to`: its name, or `all`). It reads it before its next step; `now` interrupts what it is thinking, `answer` waits for the answer, and `first` is held back until each has given its own view. See [Agents that talk to each other](agents.md#agents-that-talk-to-each-other) |
 | `Skill` | Load a skill's full instructions by name |
 | `Plugins` | Look for a [plugin](plugins-and-skills.md#plugins) that would make the result better, and ask before installing it |

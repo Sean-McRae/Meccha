@@ -68,6 +68,48 @@ fn mission(agent: &Agent) -> harness::Mission {
 }
 
 #[tokio::test]
+async fn what_the_person_writes_during_the_audit_comes_first_and_counts_in_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("greeting.txt", "hello\n")]);
+    let server = MockServer::start(vec![]).await;
+    let (audits, asked) = (Arc::new(std::sync::Mutex::new(Vec::<String>::new())), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (seen, steps) = (audits.clone(), asked.clone());
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let whole = body.to_string();
+        if body.get("tools").is_none() {
+            return Some(text("{}"));
+        }
+        if whole.contains("Executor's last message") {
+            let mut seen = seen.lock().unwrap();
+            seen.push(whole);
+            // The first never comes to an end by itself.
+            return Some(if seen.len() == 1 { Reply::Paced { open: None, pieces: Vec::new() } } else { text("AUDIT: MET\nVerified: greeting") });
+        }
+        let done = json!({"criteria": [{"text": "greeting says hello", "status": "done", "proof": [{"command": "grep -q hello greeting.txt"}]}], "status": "done"});
+        Some(match steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 | 3 => tool("Bash", json!({"command": "grep -q hello greeting.txt"})),
+            1 | 4 => tool("GoalUpdate", done),
+            _ => text("Done."),
+        })
+    }));
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.session_id = format!("audit-heard-{}", uuid::Uuid::new_v4().simple());
+    agent.set_mission_goal("Write the greeting").unwrap();
+    let id = agent.session_id.clone();
+    let writes = async {
+        while audits.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        crate::agent_control::steer(&id, "and let it be polite");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), async { tokio::join!(agent.run_turn("Go.", &None), writes) }).await.expect("the audit gives way");
+    let audits = audits.lock().unwrap();
+    assert!(!audits[0].contains("let it be polite") && audits.last().unwrap().contains("let it be polite"), "{}", audits.len());
+    let m = mission(&agent);
+    assert_eq!((m.status.as_str(), m.autonomy.audits.len()), ("done", 1), "the one left does not count");
+}
+
+#[tokio::test]
 async fn differential_proof_tells_the_auditor_which_checks_show_the_change() {
     let dir = tempfile::tempdir().unwrap();
     repo(dir.path(), &[("greeting.txt", "hello\n")]);

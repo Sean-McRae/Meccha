@@ -8,7 +8,7 @@ paying are asked on their own.
 
 ## Browser
 
-The `Browser` tool drives a real Chrome or Chromium. It finds an installed one by itself, a Playwright cache included, and shows a window when there is a display. The window opens behind yours and comes to the front when you ask to see it.
+The `Browser` tool drives a real Chrome or Chromium. It finds an installed one by itself, a Playwright cache included, fetches one where there is none, and shows a window when there is a display. The window opens behind yours and comes to the front when you ask to see it.
 
 - **What it can do:** navigate, search, read the page as a short list of controls and text, act on an element by number or by describing it ("Save", "Delete Invoice 47"), fill a whole form in one call, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), and play a game or test an animation with timed input, seen as a strip of pictures.
 - **Every action answers with what it changed on the page,** and says plainly when a click was blocked, a button was disabled or nothing happened.

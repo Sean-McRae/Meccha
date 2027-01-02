@@ -2,6 +2,22 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.3 (2027-01-02)
+
+Long work goes straighter to what you asked for, whatever it is about.
+
+- **Its strongest abilities are in plain view.** Working in programs with pointer and keyboard, recording the screen, looking at films, real terminals and marking pictures stood in a list that had to be looked up first, and in long work nobody did: Meccha built something makeshift instead. Where the model has room for them, they are at hand from the first step, for helpers too.
+- **Recordings are smoother and sharper**: up to 30 pictures a second instead of 15. When one ends, Meccha sees how it begins and every chapter of it, and can put right what is in the way before you get it.
+- **Your words stay your words.** A goal Meccha sets for long work keeps what you said, also every later correction, word for word. Helpers and whoever checks the result read that, and not only what was made of it, and it is held against it before the work counts as done.
+- **One first, then the rest.** Of several things that are alike, one is finished and checked against your wishes before the others are made.
+- **No false alarm about room.** Long before a conversation is full Meccha was told that it nearly was, and began to put things off and leave checks out. Now it is told only what really happens: old tool outputs are cleared, and the work goes on.
+- **A correction is heard at once, also during the final check of a long goal.** It used to wait until that check was over, which could take many minutes.
+- **Stop ends everything a helper had begun.** A command a helper ran in the background, a recording for instance, went on after you had stopped the work.
+- **A computer without Chrome is no obstacle.** Meccha fetches a browser for itself the first time it needs one.
+- **It goes on with the first report.** While helpers work, Meccha waits for the next one of them and not for the last, and begins with what can be done already.
+- **Your programs are left alone.** Windows and terminals Meccha did not open are not closed, minimised or covered to make room for its own.
+- **On Windows a command says what it left running**, and that its window can be worked in.
+
 ## v0.28.2 (2027-01-02)
 
 - **Files: everything Meccha made, and where it is.** The panel on the right has a second side: every report, picture, video, table and piece of code of the chat, by folder, also what commands and helpers left behind. A click shows it in the app, beside the chat: formatted text, code, pictures, PDFs, videos and sound, with *Open* and *Show in folder*. It works for chats from before, too.

@@ -11,8 +11,10 @@ use meccha_watch::stream::{Look, Views};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Between two pictures. A film shows more; a look does not need them.
+/// Between two pictures: of a look, and of a film, where what moves is to
+/// move smoothly.
 const APART: Duration = Duration::from_millis(80);
+const FILMED: Duration = Duration::from_millis(33);
 /// As wide as a look needs it.
 pub(super) const WIDE: u32 = 640;
 
@@ -351,7 +353,7 @@ fn cover(picture: &mut Picture, all: &Rect, window: &Rect) {
 impl Views for Shown {
     fn next(&mut self) -> Look {
         std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
-        self.next = Instant::now() + APART;
+        self.next = Instant::now() + if self.wide.is_some() { APART } else { FILMED };
         self.look()
     }
 }

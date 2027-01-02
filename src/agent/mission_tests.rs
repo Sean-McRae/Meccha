@@ -311,6 +311,24 @@ async fn an_external_action_is_held_for_the_user_not_run() {
 }
 
 #[tokio::test]
+async fn a_goal_keeps_what_the_person_said_and_is_held_against_it_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = "Film each finding on its own, and show the proxy's window.";
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Record a video", "criteria": [{"text": "a video exists"}]})),
+        tool("GoalUpdate", json!({"status": "done", "criteria": [{"text": "a video exists", "status": "done", "evidence": "made"}]})),
+        text("Done."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
+    agent.max_turns = 3;
+    agent.run_turn(asked, &None).await;
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert!(mission.ext.log.iter().any(|e| e.kind == "message" && e.by == "user" && e.text == asked), "{:?}", mission.ext.log);
+    assert!(crate::autonomy::audit::user_requests(&mission).iter().any(|r| r.contains(asked)));
+}
+
+#[tokio::test]
 async fn whatever_form_the_shell_has_for_it_an_external_action_is_held() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![]).await;

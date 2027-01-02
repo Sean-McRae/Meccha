@@ -130,8 +130,8 @@ An installed ffmpeg is given one picture after the other.
 - **A sudden end.** The pictures go into `NAME.part.mkv`, each at once: ended by
   force, it can be played up to there. With an encoder's usual settings nothing
   at all could be. Only a proper end makes the MP4 of it and takes the part away.
-- **Pace.** 15 pictures a second up to about 1920 by 1200 points, fewer for
-  larger ones, 5 at least: a slow computer must not fall behind what happens.
+- **Pace.** 30 pictures a second up to about 1920 by 1200 points, fewer for
+  larger ones, 10 at least: a slow computer must not fall behind what happens.
 - **The pointer** is drawn into the pictures where the hands say it is, with a
   ring where it presses, since the pictures of a window have none.
 - **The computer's sound** (`record/heard.rs`) is kept beside the film as it

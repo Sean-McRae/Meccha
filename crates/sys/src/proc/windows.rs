@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GenerateCo
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
@@ -49,6 +49,27 @@ fn new_job() -> io::Result<Handle> {
         }
         Ok(job)
     }
+}
+
+/// What runs in the job of a command: each process with its program.
+pub fn in_group(group: i32) -> Vec<(i32, String)> {
+    const MOST: usize = 256;
+    let mut room = vec![0usize; MOST + 1];
+    {
+        let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((_, job)) = jobs.iter().find(|(pid, _)| *pid == group) else { return Vec::new() };
+        // SAFETY: room for two counts of 32 bits and MOST ids, with its size.
+        // More than fit are left out.
+        unsafe { QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, room.as_mut_ptr().cast(), std::mem::size_of_val(&room[..]) as u32, std::ptr::null_mut()) };
+    }
+    // The counts: how many there are, and how many are listed.
+    // SAFETY: the first eight bytes of the same room.
+    let listed = unsafe { *room.as_ptr().cast::<u32>().add(1) } as usize;
+    let first = 8 / std::mem::size_of::<usize>();
+    room[first..].iter().take(listed.min(MOST)).map(|pid| *pid as i32).filter_map(|pid| {
+        let path = program(pid)?;
+        Some((pid, path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+    }).filter(|(_, name)| !name.eq_ignore_ascii_case("conhost.exe")).collect()
 }
 
 fn running_in(job: &Handle) -> u32 {

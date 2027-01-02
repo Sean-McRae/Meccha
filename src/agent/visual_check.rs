@@ -28,8 +28,9 @@ pub(crate) fn is_deliverable(path: &Path) -> bool {
 }
 
 /// The result files among changed paths: real files a person can look at,
-/// outside dependency and build-cache folders, at most six.
-pub(crate) fn deliverables(paths: &[PathBuf]) -> Vec<PathBuf> {
+/// outside dependency and build-cache folders, at most twelve. Those the
+/// answer names come first: beside them lie pictures somebody took to check.
+pub(crate) fn deliverables(paths: &[PathBuf], answer: &str) -> Vec<PathBuf> {
     let skipped = |p: &Path| {
         p.components().any(|c| {
             matches!(
@@ -45,8 +46,31 @@ pub(crate) fn deliverables(paths: &[PathBuf]) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out.dedup();
-    out.truncate(6);
+    out.sort_by_key(|p| !p.file_name().is_some_and(|name| answer.contains(&*name.to_string_lossy())));
+    out.truncate(12);
     out
+}
+
+/// What the person said, as the critic gets it: the last things first when
+/// there is no room for all, for those are what an earlier result lacked.
+pub(crate) fn words(said: &[String], prompt: &str) -> String {
+    const ROOM: usize = 6_000;
+    let mut room = ROOM;
+    let mut out: Vec<String> = Vec::new();
+    for one in said.iter().rev().map(|one| one.trim()).filter(|one| !one.is_empty()).take(12) {
+        let part: String = one.chars().take(room.min(3_000)).collect();
+        room -= part.chars().count();
+        out.push(part);
+        if room < 100 {
+            break;
+        }
+    }
+    out.reverse();
+    match out.len() {
+        0 => prompt.chars().take(ROOM).collect(),
+        1 => out.remove(0),
+        _ => format!("(what they said, first to last; a later word counts over an earlier one, and some may be about other work)\n- {}", out.join("\n- ")),
+    }
 }
 
 /// Which of the files that changed on disk are this turn's own work. A
@@ -223,7 +247,7 @@ impl VisualJob {
         }
         format!(
             "A result was just made for this request, and the maker is about to hand it to the person. Judge it before they see it.\n\nThe request, in the person's own words:\n<request>\n{}\n</request>\n\nThe result a person opens or looks at (what this turn made or changed):\n{}\n"
-            , self.request.chars().take(4_000).collect::<String>(), files
+            , self.request.chars().take(7_000).collect::<String>(), files
         ) + &format!(
             "Real examples to hold it against (already found for this work; find one yourself too, in case these are the wrong ones):\n{}\nOpen the result the way the person will: for a page, start a local server if it needs one and use Browser to open and screenshot it; for an image, Read it; for a sound, play it; for a document, open it the way the person's program shows it; for another kind, use the program that shows or runs it. Open the real examples too. Look closely at the main thing first, then run or use it the way the person will. Put it beside the real thing at the same size, measure the differences with Compare, and report the differences that matter, biggest first, at most five. What the person would neither notice nor miss is none. For each: what the real thing has, what this result has (with numbers where you can measure), and the change that closes it. If the whole approach cannot reach the result, say that first and name the right one. If you would not be able to tell the result from the real thing, or it fully does what was asked, reply exactly 'No difference that matters'. What the person gave for the work (a program, a text, a form) is as they want it: how good that is, is no finding; judge what was made with it. Do not change the result.\n\nThe person waits for this: you have about {}. Look first at what the request turns on, whether all of it is there and can be seen, and at the rest in the time that is left. As soon as you know what matters, report.\n",
             examples,
@@ -278,8 +302,24 @@ mod tests {
         let code = make("src/main.js");
         let dep = make("node_modules/lib/build/lib.js");
         let lib = make("vendor/lib.png");
-        let got = deliverables(&[page.clone(), shot.clone(), model.clone(), clip.clone(), sound.clone(), code, dep, lib]);
-        assert_eq!(got, [page, clip, model, shot, sound].into_iter().map(|p: PathBuf| p).collect::<Vec<_>>());
+        let got = deliverables(&[page.clone(), shot.clone(), model.clone(), clip.clone(), sound.clone(), code, dep, lib], "");
+        assert_eq!(got, [page, clip.clone(), model, shot.clone(), sound].into_iter().map(|p: PathBuf| p).collect::<Vec<_>>());
+        // What the answer names stands before what was left by a check.
+        let frames: Vec<PathBuf> = (10..40).map(|n| make(&format!("a/frame-{n}.jpg"))).chain([shot.clone(), clip.clone()]).collect();
+        let got = deliverables(&frames, "The film is out/demo.mp4, with a picture (shot.png).");
+        assert_eq!((got.len(), &got[..2]), (12, &[clip, shot][..]));
+    }
+
+    #[test]
+    fn the_critic_hears_what_the_person_said_later() {
+        let said = |all: &[&str]| words(&all.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "the prompt");
+        assert_eq!((said(&[]).as_str(), said(&["Make a film."]).as_str()), ("the prompt", "Make a film."));
+        let two = said(&["Make a film.", "(steering) One for each, and show the program."]);
+        assert!(two.contains("- Make a film.\n- (steering) One for each") && two.contains("later word counts"), "{two}");
+        // A long first request does not push out the correction.
+        let long = "x".repeat(9_000);
+        let all = said(&[&long, &long, "No slides."]);
+        assert!(all.ends_with("- No slides.") && all.chars().count() < 6_300, "{}", all.chars().count());
     }
 
     #[test]
@@ -334,7 +374,7 @@ mod tests {
         let bash = |command: &str| Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: "Bash".into(), input: json!({"command": command}) }]);
         let call = |name: &str, input: Value| Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: name.into(), input }]);
         let found = |turn: &[Message], answer: &str| -> Vec<String> {
-            let mut out: Vec<String> = deliverables(&Own::of(turn, answer, true).results(home, since)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            let mut out: Vec<String> = deliverables(&Own::of(turn, answer, true).results(home, since), "").iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
             out.sort();
             out
         };

@@ -648,8 +648,24 @@ pub fn find_chrome(explicit: Option<&Path>) -> Result<PathBuf> {
 const NOT_FOUND_HELP: &str = "no Chrome or Chromium found. Install one of: \
 Google Chrome (https://www.google.com/chrome/), your distribution's chromium package, \
 or Playwright's build (`npx playwright install chromium`); or point MECCHA_BROWSER_CHROME_PATH \
-(or browser.chrome_path in Meccha's config) at an existing binary. Meccha can also \
-download Chrome for Testing into its config directory.";
+(or browser.chrome_path in Meccha's config) at an existing binary.";
+
+/// The Chrome to launch; where this computer has none, Meccha fetches one for
+/// itself the first time a browser is wanted.
+pub async fn chrome(explicit: Option<&Path>) -> Result<PathBuf> {
+    static FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let missing = match find_chrome(explicit) {
+        Err(BrowserError::ChromeNotFound(why)) if explicit.is_none() => why,
+        found => return found,
+    };
+    let _turn = FETCH.lock().await;
+    // Another one may have fetched it meanwhile.
+    if let Ok(found) = find_chrome(None) {
+        return Ok(found);
+    }
+    log::info!("browser: this computer has no Chrome; fetching one");
+    download_chrome_for_testing().await.map_err(|why| BrowserError::ChromeNotFound(format!("{missing} Meccha tried to fetch one for itself: {why}")))
+}
 
 /// The binary's major version, from `<chrome> --version`.
 pub async fn chrome_major_version(chrome: &Path) -> Option<u32> {

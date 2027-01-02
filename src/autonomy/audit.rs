@@ -24,7 +24,7 @@ use crate::harness::{AuditInputs, SessionState};
 use serde::{Deserialize, Serialize};
 
 /// Marker that identifies the planning call (tests route it).
-pub const PLAN_SYSTEM: &str = "You write the pre-registered audit plan for an independent auditor. You have no tools and you have not seen the workspace or anyone's account of the work: write, from the requirements alone, what observation would show each one holds and how an auditor should look for it. Be concrete: name the command to run, the file or symbol to read, the output or behaviour expected. Never assume the work is done.";
+pub const PLAN_SYSTEM: &str = "You write the pre-registered audit plan for an independent auditor. You have no tools and you have not seen the workspace or anyone's account of the work: write, from the requirements alone, what observation would show each one holds and how an auditor should look for it. Be concrete: name the command to run, the file or symbol to read, the output or behaviour expected. Never assume the work is done. Ask for nothing the requirements do not say: no number, length, format or extra file of your own.";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Expectation {
@@ -100,7 +100,7 @@ pub fn choose_model(audit_models: &[String], session_model: &str, round: usize) 
 pub fn user_requests(mission: &crate::harness::Mission) -> Vec<String> {
     let mut out = vec![format!("goal: {}", mission.goal.trim())];
     for e in mission.ext.log.iter().filter(|e| matches!(e.kind.as_str(), "steer" | "message") && e.by == "user") {
-        out.push(format!("steer: {}", clip(&e.text, 400)));
+        out.push(format!("steer: {}", clip(&e.text, 1500)));
     }
     if let Some(charter) = &mission.ext.charter {
         for n in &charter.non_goals {

@@ -887,7 +887,8 @@ pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
 
 /// The one argument sent under a name the tool does not know, and the one
 /// required argument that is missing, where they can only be the same: both
-/// alone, of one kind, and with a word in common (`new_text`, `new_string`).
+/// alone, of one kind, and with a word in common (`new_text`, `new_string`),
+/// or what was sent is one of the words the missing one can be.
 fn misnamed(map: &serde_json::Map<String, Value>, props: &serde_json::Map<String, Value>, required: &Value) -> Option<(String, String)> {
     let mut missing = required.as_array()?.iter().filter_map(Value::as_str).filter(|k| !map.contains_key(*k));
     let mut unknown = map.iter().filter(|(k, _)| !props.contains_key(*k));
@@ -900,7 +901,9 @@ fn misnamed(map: &serde_json::Map<String, Value>, props: &serde_json::Map<String
     };
     let words = |name: &str| name.to_lowercase().split('_').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
     let shared = words(sent).iter().any(|w| words(meant).contains(w));
-    (shared && props.get(meant)?["type"] == kind).then(|| (sent.clone(), meant.to_string()))
+    let prop = props.get(meant)?;
+    let one_of_its_words = prop["enum"].as_array().is_some_and(|all| all.contains(value));
+    ((shared || one_of_its_words) && prop["type"] == kind).then(|| (sent.clone(), meant.to_string()))
 }
 
 /// `2310` → `2,310`.
@@ -1830,6 +1833,13 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         for line in crate::mission::decide::apply(ctx, verdicts) {
             report.push_str(&format!("\n{line}"));
         }
+        if input.get("status").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("done")) {
+            let guard = ctx.state.mission.lock().unwrap();
+            let said: Vec<String> = guard.iter().flat_map(|m| &m.ext.log).filter(|e| e.by == "user" && matches!(e.kind.as_str(), "message" | "steer")).map(|e| format!("- {}", truncate_text(e.text.trim(), 1_500))).collect();
+            if !said.is_empty() {
+                report.push_str(&format!("\n\nThe person's own words for this work, first to last; a later one counts over an earlier one:\n{}\nName to yourself what shows each thing they asked for. Where nothing does, it is open: do it before you hand over.", said.join("\n")));
+            }
+        }
         report
     });
     // The agent promoted the request to a mission itself: one line, once.
@@ -2296,7 +2306,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Agent",
-            "Start an agent that works beside you: on a part, or, where no check you can run would show a wrong answer, on the same question from another side. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one message run in parallel. Start as many as are useful, hundreds or thousands at once; those over the measured limit (stated below) queue by themselves. While you wait for your own, your working slot is lent to them: to get work done first, start the agent and wait for it. With run_in_background=true the call returns an agent id immediately and you keep working; the report arrives later as an <agent-report> message (AgentWait blocks for it, TaskStop cancels it). Your turn does not end while your background agents still run. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            "Start an agent that works beside you: on a part, or, where no check you can run would show a wrong answer, on the same question from another side. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one message run in parallel. Start as many as are useful, hundreds or thousands at once; those over the measured limit (stated below) queue by themselves. While you wait for your own, your working slot is lent to them. With run_in_background=true you keep working and the report arrives later as an <agent-report> message (AgentWait blocks for it, TaskStop cancels it). Your turn does not end while your background agents still run. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: the goal, the person's own words about this part, their limits and none you made up, relevant paths, and what to return.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2306,21 +2316,21 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "model": {"type": "string", "description": "Optional model override; 'small' uses the configured small/fast model."},
                     "output_schema": {"type": "object", "description": "Optional JSON Schema. The subagent's final answer must be valid JSON matching it, retried up to 2 times on mismatch."},
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional skill names to preload into this subagent's context for this run."},
-                    "max_turns": {"type": "integer", "minimum": 1, "description": "Optional cap on this subagent's model calls. Omit it (the default): subagents work until their task is done, however long that takes."},
+                    "max_turns": {"type": "integer", "minimum": 1, "description": "Optional cap on its model calls. Omitted, it works until the task is done."},
                     "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."},
-                    "run_in_background": {"type": "boolean", "description": "Start the subagent and return its agent id at once instead of waiting for its report. The report is delivered later as an <agent-report> message."},
-                    "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "worktree: run the subagent in its own git worktree (a snapshot of the workspace, uncommitted changes included), so its edits stay out of the workspace until you merge them with the Worktree tool. Use it for risky or exploratory changes, or parallel writers. Default none."}
+                    "run_in_background": {"type": "boolean", "description": "Return its agent id at once; the report comes later."},
+                    "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "worktree: its own copy of the workspace (git, uncommitted changes included); its edits stay out of yours until you merge them with the Worktree tool. For risky changes or parallel writers."}
                 },
                 "required": ["description", "subagent_type"]
             }),
         ),
         ToolDef::new(
             "AgentWait",
-            "Wait for background subagents (started with Agent run_in_background=true) to finish and return their reports. With no ids it waits for all of your running background agents. While you wait, your working slot is lent to them. Reports returned here are not delivered again.",
+            "Wait for background subagents (started with Agent run_in_background=true) and return their reports. With no ids it returns with the next that is done (of a large swarm, with an eighth), so that you go on with it while the others work; with ids it waits for all of those. Reports returned here are not delivered again.",
             json!({
                 "type": "object",
                 "properties": {
-                    "ids": {"type": "array", "items": {"type": "string"}, "description": "Agent ids to wait for (default: all of your background agents)."},
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "Wait for all of these (default: the next report)."},
                     "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional: return after this many seconds even if some are still running."}
                 }
             }),
@@ -3161,6 +3171,12 @@ pub(crate) mod tests {
         assert_eq!(typed, json!({"command": "25"}));
         let mut odd = json!({"run_in_background": "maybe", "timeout": "soon"});
         coerce_to_schema(&mut odd, &schema);
+        let choice = json!({"properties": {"do": {"type": "string", "enum": ["begin", "end"]}, "to": {"type": "string"}}, "required": ["do"]});
+        for (sent, done) in [(json!({"action": "begin", "to": "a.mp4"}), json!({"do": "begin", "to": "a.mp4"})), (json!({"action": "dance"}), json!({"action": "dance"}))] {
+            let mut sent = sent;
+            coerce_to_schema(&mut sent, &choice);
+            assert_eq!(sent, done);
+        }
         assert_eq!(odd, json!({"run_in_background": "maybe", "timeout": "soon"}));
     }
 }

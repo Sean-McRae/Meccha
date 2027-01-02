@@ -29,6 +29,8 @@ pub struct Going {
     pub progress: Mutex<Progress>,
     /// The agent that waited for it.
     pub owner: std::sync::OnceLock<String>,
+    /// The agent that began it.
+    pub by: std::sync::OnceLock<String>,
     /// How long it was waited for without a word of it, in milliseconds.
     pub waited: AtomicU64,
     /// Whether the answer needs it was asked.
@@ -260,6 +262,7 @@ where
     let _ = std::fs::write(&output_path, "");
     going.moved.store(true, Ordering::SeqCst);
     let _ = going.owner.set(ctx.session_id.clone());
+    let _ = going.by.set(ctx.session_id.clone());
     let task = BackgroundTask {
         id: id.clone(),
         command: what.to_string(),
@@ -329,6 +332,44 @@ pub fn stop_own(state: &crate::tools::AppState) {
         let group = task.child.lock().unwrap().as_ref().and_then(|c| c.id()).map(|pid| pid as i32);
         if let Some(group) = group.filter(|g| !crate::tools::shell::kept(*g)) {
             crate::tools::shell::stop_group(group);
+        }
+    }
+}
+
+/// A helper at work. Broken off, what it began in the background ends with
+/// it: nobody is left who knows of it, and whoever said stop meant that too.
+/// What a helper that is done leaves running (a server the others use) stays.
+pub struct Broken {
+    state: Arc<crate::tools::AppState>,
+    by: String,
+    done: bool,
+}
+
+impl Broken {
+    pub fn off(state: Arc<crate::tools::AppState>, by: &str) -> Broken {
+        Broken { state, by: by.to_string(), done: false }
+    }
+
+    pub fn is_done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for Broken {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let tasks: Vec<BackgroundTask> = self.state.background.lock().unwrap_or_else(|p| p.into_inner()).values().filter(|t| t.going.by.get() == Some(&self.by)).cloned().collect();
+        for task in tasks {
+            let mut status = task.status.lock().unwrap_or_else(|p| p.into_inner());
+            let group = task.child.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.id()).map(|pid| pid as i32);
+            if status.as_str() != "running" || group.is_some_and(crate::tools::shell::kept) {
+                continue;
+            }
+            task.going.told.store(true, Ordering::SeqCst);
+            *status = "stopped".into();
+            group.into_iter().for_each(crate::tools::shell::stop_group);
         }
     }
 }

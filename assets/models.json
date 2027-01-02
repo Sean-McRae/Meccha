@@ -154,6 +154,22 @@
       "catalog_names_only": false
     },
     {
+      "name": "wide",
+      "manual": false,
+      "defer_extensions": true,
+      "at_hand": ["Computer", "Record", "Watch", "Terminal", "Mark"],
+      "mcp_catalog_over": 12,
+      "keep_tools": [],
+      "keep_only": false,
+      "defer_tools": ["NotebookEdit", "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "History", "CodeMap"],
+      "defer_over_tokens": null,
+      "drop_sections": [],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
       "name": "standard",
       "manual": false,
       "defer_extensions": true,

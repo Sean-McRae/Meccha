@@ -20,6 +20,10 @@ pub struct TierSpec {
     /// The registry's extension tools (Terminal, Monitor, Script…) wait
     /// behind ToolSearch.
     pub defer_extensions: bool,
+    /// Those of them that do not wait, because there is room: what works
+    /// the computer, and shows what was done there. An agent that reads of
+    /// them in one line only takes a detour instead of looking them up.
+    pub at_hand: Vec<String>,
     /// More MCP tools than this connected: they all wait behind ToolSearch.
     pub mcp_catalog_over: Option<usize>,
     /// Tools left out of the tool list until ToolSearch loads them.
@@ -271,6 +275,7 @@ mod tests {
         let sizes = |t: &TierSpec| {
             let prefix = match t.name.as_str() {
                 "full" => 14_000,
+                "wide" => 13_000,
                 "standard" => 11_000,
                 "compact" => 9_000,
                 "lean" => 3_000,
@@ -283,8 +288,9 @@ mod tests {
         assert_eq!(pick(8_192), "minimal");
         assert_eq!(pick(24_576), "lean");
         assert_eq!(pick(65_536), "compact");
-        assert_eq!(pick(200_000), "standard");
-        assert_eq!(pick(10_000_000), "standard", "never `full` by window");
+        assert_eq!(pick(80_000), "standard");
+        assert_eq!(pick(200_000), "wide");
+        assert_eq!(pick(10_000_000), "wide", "never `full` by window");
         assert_eq!(choose(&tiers(), None, Some("compact"), 30_000, 20_000, sizes).name(), "compact", "a slow model is capped");
         // The tool list has a budget of its own (a tenth of the window).
         assert_eq!(choose(&tiers(), None, None, 200_000 * 15 / 100, 4_000, sizes).name(), "lean");
