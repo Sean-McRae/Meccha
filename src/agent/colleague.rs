@@ -227,10 +227,12 @@ impl Agent {
             None => Default::default(),
             Some(said) => {
                 let said = said.ok().flatten().unwrap_or_default();
-                let way = directly(&said).filter(|_| self.directed.is_none_or(|at| at.elapsed() >= HEARD));
-                match (wanted(&said, most), way) {
+                match (wanted(&said, most), directly(&said)) {
                     // Somebody more would only help with the means.
                     ((closed, _), Some(way)) if closed.is_empty() && !all_there(&said) && !crate::again::left_out("directly") => {
+                        if self.directed.is_some_and(|at| at.elapsed() < HEARD) {
+                            return;
+                        }
                         self.directed = Some(std::time::Instant::now());
                         self.push_harness_message(tx, format!("<seen_from_outside>\nSomebody who looked at your work from outside thinks that you have been busy with a means for a while, and that the direct way is open: {way}\nYou know more than they saw. If it holds, do that now and leave the rest.\n</seen_from_outside>"));
                         return;
