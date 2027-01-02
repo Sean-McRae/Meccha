@@ -253,8 +253,10 @@ where
             if !SENTENCE.contains(&quote.chars().count()) || quote.ends_with('?') || secret {
                 continue;
             }
-            if let Ok(Some(did)) = keep(own, global, line, quote, row) {
-                out.push(did);
+            match keep(own, global, line, quote, row) {
+                Ok(did) => out.extend(did),
+                // What could not be written down is not lost: it waits.
+                Err(_) => return false,
             }
         }
         if done_with(own, &piece).is_err() {
