@@ -142,6 +142,9 @@ pub fn wants_back(state_dir: &Path) -> bool {
 
 /// Start the daemon (detached) unless it is running. Returns its pid.
 pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
+    if crate::incognito::on() {
+        anyhow::bail!("nothing goes on after an incognito session, so this cannot be started from one; an ordinary session can");
+    }
     std::fs::create_dir_all(state_dir)?;
     let _ = std::fs::remove_file(state_dir.join(STOPPED));
     if running(state_dir) {

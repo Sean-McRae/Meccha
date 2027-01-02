@@ -51,6 +51,9 @@ pub fn describe(habit: &Habit) -> String {
 /// Add `rule` to `permissions.allow` in the project's
 /// `.meccha/settings.local.json` (created when missing; other keys kept).
 pub fn allow_in_project(cwd: &Path, rule: &str) -> anyhow::Result<PathBuf> {
+    if crate::incognito::on() {
+        return allow_for_the_person(&crate::config::config_dir(), rule);
+    }
     allow_in(cwd.join(".meccha"), "settings.local.json", rule)
 }
 

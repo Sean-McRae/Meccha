@@ -172,6 +172,7 @@ Auxiliary paths such as `--add-dir`, `--plugin-dir`, and `--mcp-config` resolve 
 | `--fork-session` | With resume/continue, copy history into a new session |
 | `--session-id <UUID>` | Set the id of a new session (or fork) |
 | `--name <TEXT>` / `-n` | Friendly session title |
+| `--incognito` | Keep nothing of this session: history, memory, screenshots and logins go when it closes (see [Incognito](sessions.md#incognito)) |
 | `--no-persist` | Do not write a transcript; resumed history can still be read |
 
 Cannot combine `--resume` with `--continue`. `--session-id` with `--resume` requires `--fork-session`. Empty sessions are hidden from listings and from `--continue`/latest lookups.

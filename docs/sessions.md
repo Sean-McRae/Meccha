@@ -18,6 +18,19 @@ Copies that no change needs any more stay until you say otherwise: Meccha mentio
 
 Subagents log to `transcript.jsonl` under the session's folder as they run, so one that was cut off can go on; the live view keeps only the recent part.
 
+## Incognito
+
+`meccha --incognito`, or **New incognito chat** in the desktop app, starts a session of which nothing stays on this computer. It gets a settings folder and a folder for temporary files of its own, and both are deleted when it closes, also after a crash.
+
+- Gone when it closes: the conversation, what Meccha noted in its memory, lessons, rules and skills made in it, screenshots and recordings it kept for itself, the browser's history and logins, permissions given with "always".
+- Goes along: your settings, connection, skills, agents, rules and plugins. What you change of them in the session goes when it closes.
+- Not there: earlier sessions, Meccha's memory, and the logins of its browser. A project's own `MECCHA.md` and shared notes are read, and nothing is written to them.
+- Stays: files Meccha makes or changes in your folders because you asked for them, and what programs other than Meccha keep.
+- The model's provider receives your messages as in every session.
+- An incognito session cannot be resumed, and nothing goes on in the background after it.
+
+Where the computer is switched off in the middle of it, what was left is deleted the next time Meccha starts.
+
 ## Memory
 
 Memory sources, in load order:

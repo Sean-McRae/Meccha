@@ -96,6 +96,10 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 /// its folder (a moved repository's records stop verifying; see
 /// [`super::Store::adopt`]).
 pub fn binding(dir: &Path) -> String {
+    // The settings of an incognito session are a copy: what the person agreed
+    // to in the real ones holds there.
+    let real = crate::incognito::from().filter(|_| dir == crate::config::config_dir());
+    let dir = real.as_deref().unwrap_or(dir);
     meccha_sys::path::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir)).to_string_lossy().to_string()
 }
 

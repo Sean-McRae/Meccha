@@ -1181,7 +1181,8 @@ pub fn default_export_path(meta: &SessionMeta) -> PathBuf {
         .collect::<Vec<_>>()
         .join("-");
     let name = if slug.is_empty() { format!("{id}.md") } else { format!("{id}-{slug}.md") };
-    config_dir().join("exports").join(name)
+    // An incognito session has no folder that stays: to where it works, then.
+    if crate::incognito::on() { PathBuf::from(name) } else { config_dir().join("exports").join(name) }
 }
 
 /// Lines of a tool result kept in an export before `… +N lines`.

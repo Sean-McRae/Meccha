@@ -253,6 +253,9 @@ impl OrgState {
 /// `.meccha/org` of the project `cwd` belongs to (the main worktree's,
 /// from inside a linked worktree too).
 pub fn orgs_root(cwd: &Path) -> PathBuf {
+    if crate::incognito::on() {
+        return crate::memory::own::dir(cwd).join("org");
+    }
     let base = worktree::main_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     base.join(".meccha").join("org")
 }

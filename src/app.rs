@@ -198,6 +198,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     crate::pace::mark("security");
     let mut loaded = load_context(&options);
     crate::pace::mark("context");
+    if crate::incognito::on() && interactive && !crate::live::on() {
+        loaded.warnings.push(crate::incognito::LINE.to_string());
+    }
     if !loaded.restricted.is_empty() {
         // The remedy names the command that works where the user is: the
         // slash command in a session, `meccha trust` (this folder) outside.
@@ -2430,6 +2433,7 @@ pub fn main() {
         std::process::exit(i32::from(!meccha_watch::camera::ask()));
     }
     meccha_sys::term::prepare_output();
+    crate::incognito::begin();
     crate::pace::mark("program");
     // Before any project settings change this process's environment.
     crate::voice::env::remember();

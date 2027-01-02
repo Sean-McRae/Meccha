@@ -52,6 +52,10 @@ pub fn books(root: &Path) -> PathBuf {
 
 /// Where memory of `cwd` is written.
 pub fn memory(cwd: &Path) -> PathBuf {
+    // Never in the project, where it would stay.
+    if crate::incognito::on() {
+        return dir(cwd).join("memory");
+    }
     let decide = || {
         super::clear::opened(cwd);
         settle(cwd);
@@ -76,6 +80,9 @@ pub fn stores(cwd: &Path) -> Vec<PathBuf> {
 
 /// `name` in Meccha's own place, or in `.meccha` where only that is there.
 pub fn place(cwd: &Path, name: &str) -> PathBuf {
+    if crate::incognito::on() {
+        return dir(cwd).join(name);
+    }
     memory(cwd);
     let (own, there) = (dir(cwd).join(name), cwd.join(".meccha").join(name));
     if !own.exists() && there.exists() { there } else { own }

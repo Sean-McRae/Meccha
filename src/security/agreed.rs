@@ -329,6 +329,11 @@ fn unknown(config_dir: &Path, book: &Book) -> Vec<Part> {
     out
 }
 
+/// Whether Meccha has not kept such a book here yet.
+pub fn never_begun(config_dir: &Path) -> bool {
+    Book::open(config_dir).kept.is_none()
+}
+
 /// What is there, not agreed to, and not yet left out by the person.
 pub fn strangers(config_dir: &Path) -> Vec<Part> {
     let book = Book::open(config_dir);

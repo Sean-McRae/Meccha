@@ -25,7 +25,7 @@ pub fn exclude_private_dir_from_git(cwd: &Path) {
     use std::process::Stdio;
     use std::sync::Mutex;
     static DONE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    if !cwd.join(".meccha").is_dir() || DONE.lock().unwrap().iter().any(|d| d == cwd) {
+    if crate::incognito::on() || !cwd.join(".meccha").is_dir() || DONE.lock().unwrap().iter().any(|d| d == cwd) {
         return;
     }
     DONE.lock().unwrap().push(cwd.to_path_buf());
@@ -2142,6 +2142,9 @@ pub fn places(cwd: &Path) -> String {
     let mut out = format!("\nWorking directory: {}", meccha_sys::path::shown(cwd));
     if let Some(scratch) = crate::permissions::scratch_dir() {
         out.push_str(&format!("\nScratch directory: {}", meccha_sys::path::shown(scratch)));
+    }
+    if crate::incognito::on() {
+        out.push_str(&format!("\n{}", crate::incognito::NOTE));
     }
     out.push_str(&format!("\nMemory directory: {}", meccha_sys::path::shown(&crate::memory::project_root(cwd))));
     out.push_str(&format!("\nSkills directory: {}", meccha_sys::path::shown(&crate::config::config_dir().join("skills"))));

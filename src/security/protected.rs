@@ -21,6 +21,12 @@ fn inside(path: &Path, base: &Path) -> Option<String> {
     lower(path).strip_prefix(lower(base)).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// Within Meccha's settings folder; from an incognito session also within the
+/// person's real one.
+fn in_settings(path: &Path) -> Option<String> {
+    inside(path, &crate::config::config_dir()).or_else(|| inside(path, &crate::config::normalize_path(&crate::incognito::from()?)))
+}
+
 /// Why `path` is protected, or `None`. `cwd` is the workspace root.
 pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
     reason_with(path, cwd, crate::security::gitcfg::hooks_dir(cwd).as_deref())
@@ -31,7 +37,7 @@ pub fn reason(path: &Path, cwd: &Path) -> Option<&'static str> {
 fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static str> {
     let path = crate::config::normalize_path(path);
     let home = crate::config::home_dir();
-    if let Some(rel) = inside(&path, &crate::config::config_dir()) {
+    if let Some(rel) = in_settings(&path) {
         if !matches!(rel.split('/').next(), Some("projects" | "daemon")) {
             return Some("Meccha's own settings and permissions");
         }
@@ -120,7 +126,7 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
 /// Full autonomy holds by these, so it does not reach them.
 pub fn own_settings(path: &Path) -> bool {
     let path = crate::config::normalize_path(path);
-    if let Some(rel) = inside(&path, &crate::config::config_dir()) {
+    if let Some(rel) = in_settings(&path) {
         return !rel.ends_with(".md") && !matches!(rel.split('/').next(), Some("projects" | "daemon" | "skills" | "agents" | "commands" | "rules"));
     }
     let path = path.to_string_lossy().replace('\\', "/");

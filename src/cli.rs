@@ -187,6 +187,10 @@ pub struct Cli {
     #[arg(long = "session-id", value_name = "UUID", help_heading = H_SESSION, hide_short_help = true)]
     pub session_id: Option<String>,
 
+    /// Keep nothing of this session: no history, no memory, no logins
+    #[arg(long = "incognito", help_heading = H_SESSION, conflicts_with_all = ["continue_session", "resume"])]
+    pub incognito: bool,
+
     /// Do not save the session transcript to disk
     #[arg(long = "no-persist", help_heading = H_SESSION, hide_short_help = true)]
     pub no_persist: bool,

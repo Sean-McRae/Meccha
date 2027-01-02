@@ -57,7 +57,7 @@ jobs:
       # What differs most from Unix, against the real system: files, processes,
       # pipes and the shell, then the binary with its daemon and one prompt.
       - run: cargo test --locked -p meccha-sys
-      - run: cargo test --locked -p meccha --test print_cli --test daemon_cli
+      - run: cargo test --locked -p meccha --test print_cli --test daemon_cli --test incognito_cli
 
   windows-browser:
     name: Browser on Windows

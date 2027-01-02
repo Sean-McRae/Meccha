@@ -30,6 +30,9 @@ pub fn feedback_path(cwd: &Path) -> PathBuf {
 }
 
 pub fn skills_root(cwd: &Path) -> PathBuf {
+    if crate::incognito::on() {
+        return crate::config::config_dir().join("skills");
+    }
     cwd.join(".meccha/skills")
 }
 
@@ -86,6 +89,10 @@ fn append_rows_to(path: &Path, rows: &str) -> Result<()> {
 /// note, once: the old file is kept with Meccha's notes. Returns
 /// how many moved.
 pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
+    // An incognito session would take them along when it goes.
+    if crate::incognito::on() {
+        return Ok(0);
+    }
     let legacy = lessons_path(cwd);
     let Ok(text) = fs::read_to_string(&legacy) else {
         return Ok(0);
