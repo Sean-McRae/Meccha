@@ -14,6 +14,9 @@ All notable changes to Meccha, newest first.
   No helper joins only to work out once more what is there already, and a
   finished answer no longer waits for one who joined by itself. Nor does it
   wait for a check that says nothing for minutes unless the answer needs it.
+- A check is the simplest one that would show a mistake. One that breaks
+  itself is replaced by a simpler one instead of being mended for longer than
+  the work took.
 - Small jobs are done alone. Others join by themselves only once the work has
   gone on for a while and has large parts to share.
 - The next step of the work no longer stands in line behind small questions
