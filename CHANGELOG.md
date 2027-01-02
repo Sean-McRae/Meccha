@@ -2,6 +2,12 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.28.5 (2027-01-02)
+
+- **Every press is seen in a recording, however fast they follow each other.** While the end of a sentence was still being written into the film, nothing was looked at for up to 14 seconds, and what was done after it ran together in a moment. Now the film goes on looking while it writes, and what comes of each press stands for a moment before the next one.
+- **Nobody waits for a recording any more.** A new chapter begins at once, where Meccha had to wait for the film before every one of them.
+- **A connection that breaks costs the connection, not the thought.** When the line to the model broke while it was thinking, all of that thought was thrown away and begun anew. Now it goes on from what had arrived, with any model.
+
 ## v0.28.4 (2027-01-02)
 
 - **A recording shows a step while it is spoken of.** Until now the sentence came first, over a picture that stood still, and the step only after it. Meccha took its own film for a failed one and made it again, up to five times.
